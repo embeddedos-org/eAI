@@ -2,7 +2,9 @@
 // Copyright (c) 2026 EoS Project
 // Tests for HAL filesystem, threading, and network subsystems
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <direct.h>
+#else
 #include <unistd.h>
 #endif
 #include <stdio.h>
