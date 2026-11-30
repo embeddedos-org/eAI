@@ -41,6 +41,8 @@ typedef struct {
 } eai_preference_store_t;
 
 eai_status_t eai_pref_init(eai_preference_store_t *store, const char *storage_path);
+/* Keys must be shorter than EAI_PREF_KEY_MAX and must not contain '|' or '\n';
+ * invalid keys return EAI_ERR_INVALID. */
 eai_status_t eai_pref_set(eai_preference_store_t *store, const char *key, const char *value,
                            eai_preference_type_t type, float weight);
 const char  *eai_pref_get(const eai_preference_store_t *store, const char *key);

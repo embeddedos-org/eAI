@@ -224,7 +224,32 @@ TEST(test_pref_long_key)
 
     got = eai_pref_get(&store, key_max);
     if (!got || strcmp(got, "v2") != 0) return 1;
+
+    /* Keys containing record/field delimiters ('|' or '\n') must be rejected. */
+    if (eai_pref_set(&store, "bad|key", "val", EAI_PREF_STRING, 0.5f) != EAI_ERR_INVALID ||
+        eai_pref_set(&store, "bad\nkey", "val", EAI_PREF_STRING, 0.5f) != EAI_ERR_INVALID ||
+        store.count != 1) {
+        return 1;
+    }
+
     if (eai_pref_delete(&store, key_max) != EAI_OK || store.count != 0) return 1;
+
+    /* Load path must skip over-long keys instead of truncating and storing them. */
+    const char *load_path = "test_prefs_long_key.dat";
+    FILE *fp = fopen(load_path, "w");
+    if (!fp) return 1;
+    fprintf(fp, "%s|bad|0|0.900000|0.980000\n", key_over);
+    fclose(fp);
+
+    eai_preference_store_t loaded;
+    eai_pref_init(&loaded, load_path);
+    if (eai_pref_load(&loaded) != EAI_OK) {
+        remove(load_path);
+        return 1;
+    }
+    remove(load_path);
+    if (loaded.count != 0) return 1;
+
     return 0;
 }
 
