@@ -46,7 +46,7 @@ FILE *eai_log_get_output(void)
 
 void eai_log_write(eai_log_level_t level, const char *module, const char *fmt, ...)
 {
-    if ((int)level < 0 || (int)level > EAI_LVL_FATAL) return;
+    if ((unsigned)level > (unsigned)EAI_LVL_FATAL) return;
     if (level < g_log_level) return;
     if (!fmt) return;
 

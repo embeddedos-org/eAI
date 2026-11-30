@@ -2,6 +2,12 @@
 // Copyright (c) 2026 EoS Project
 // ISO/IEC 25000 | ISO/IEC/IEEE 15288:2023
 
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +16,6 @@
 #define EAI_TEST_PID() _getpid()
 #else
 #include <unistd.h>
-#define EAI_TEST_PID() ((int)getpid())
 #endif
 #include "eai/common.h"
 
@@ -224,7 +229,6 @@ static void test_profile_with_connectors_free(void)
 
 static FILE *open_temp_log(char *path_buf, size_t path_cap)
 {
-    static int seq = 0;
     FILE *fp = tmpfile();
     if (fp) {
         path_buf[0] = '\0';
@@ -234,9 +238,25 @@ static FILE *open_temp_log(char *path_buf, size_t path_cap)
     if (!tmpdir || !tmpdir[0]) tmpdir = getenv("TEMP");
     if (!tmpdir || !tmpdir[0]) tmpdir = getenv("TMP");
     if (!tmpdir || !tmpdir[0]) tmpdir = ".";
-    snprintf(path_buf, path_cap, "%s/eai_log_output_%d_%d.txt",
-             tmpdir, EAI_TEST_PID(), ++seq);
+#ifdef _WIN32
+    static int seq = 0;
+    int n = snprintf(path_buf, path_cap, "%s/eai_log_output_%d_%d.txt",
+                     tmpdir, EAI_TEST_PID(), ++seq);
+    if (n < 0 || (size_t)n >= path_cap) return NULL;
     return fopen(path_buf, "w+");
+#else
+    int n = snprintf(path_buf, path_cap, "%s/eai_log_output_XXXXXX", tmpdir);
+    if (n < 0 || (size_t)n >= path_cap) return NULL;
+    int fd = mkstemp(path_buf);
+    if (fd < 0) return NULL;
+    fp = fdopen(fd, "w+");
+    if (!fp) {
+        close(fd);
+        remove(path_buf);
+        path_buf[0] = '\0';
+    }
+    return fp;
+#endif
 }
 
 static void test_log_guards(void)
