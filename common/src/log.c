@@ -29,9 +29,19 @@ void eai_log_set_level(eai_log_level_t level)
     g_log_level = level;
 }
 
+eai_log_level_t eai_log_get_level(void)
+{
+    return g_log_level;
+}
+
 void eai_log_set_output(FILE *fp)
 {
     g_log_fp = fp;
+}
+
+FILE *eai_log_get_output(void)
+{
+    return g_log_fp;
 }
 
 void eai_log_write(eai_log_level_t level, const char *module, const char *fmt, ...)

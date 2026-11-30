@@ -3,7 +3,15 @@
 // ISO/IEC 25000 | ISO/IEC/IEEE 15288:2023
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <process.h>
+#define EAI_TEST_PID() _getpid()
+#else
+#include <unistd.h>
+#define EAI_TEST_PID() ((int)getpid())
+#endif
 #include "eai/common.h"
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
@@ -214,12 +222,33 @@ static void test_profile_with_connectors_free(void)
     PASS();
 }
 
+static FILE *open_temp_log(char *path_buf, size_t path_cap)
+{
+    static int seq = 0;
+    FILE *fp = tmpfile();
+    if (fp) {
+        path_buf[0] = '\0';
+        return fp;
+    }
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !tmpdir[0]) tmpdir = getenv("TEMP");
+    if (!tmpdir || !tmpdir[0]) tmpdir = getenv("TMP");
+    if (!tmpdir || !tmpdir[0]) tmpdir = ".";
+    snprintf(path_buf, path_cap, "%s/eai_log_output_%d_%d.txt",
+             tmpdir, EAI_TEST_PID(), ++seq);
+    return fopen(path_buf, "w+");
+}
+
 static void test_log_guards(void)
 {
     TEST(log_guards);
-    const char *path = "test_log_output.txt";
-    FILE *fp = fopen(path, "w+");
+    char path[512];
+    FILE *fp = open_temp_log(path, sizeof(path));
     if (!fp) { FAIL("cannot open temp log file"); return; }
+
+    eai_log_level_t prev_level = eai_log_get_level();
+    FILE *prev_fp = eai_log_get_output();
+    const char *err = NULL;
 
     eai_log_set_level(EAI_LVL_INFO);
     eai_log_set_output(fp);
@@ -229,9 +258,8 @@ static void test_log_guards(void)
     eai_log_write((eai_log_level_t)99, "mod", "bad high");
     eai_log_write(EAI_LVL_DEBUG, "mod", "filtered");
     if (ftell(fp) != 0) {
-        eai_log_set_output(NULL); fclose(fp); remove(path);
-        FAIL("unexpected output for invalid or filtered level");
-        return;
+        err = "unexpected output for invalid or filtered level";
+        goto cleanup;
     }
 
     /* NULL module must fall back to "?" rather than passing NULL to %s. */
@@ -242,9 +270,8 @@ static void test_log_guards(void)
     size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
     buf[n] = '\0';
     if (!strstr(buf, "[INFO] ?: hello 42")) {
-        eai_log_set_output(NULL); fclose(fp); remove(path);
-        FAIL("NULL module not formatted as ?");
-        return;
+        err = "NULL module not formatted as ?";
+        goto cleanup;
     }
 
     /* NULL fmt must return early without crashing or writing a partial line. */
@@ -254,15 +281,20 @@ static void test_log_guards(void)
     fflush(fp);
     fseek(fp, 0, SEEK_END);
     if (ftell(fp) != before) {
-        eai_log_set_output(NULL); fclose(fp); remove(path);
-        FAIL("NULL fmt wrote partial output");
-        return;
+        err = "NULL fmt wrote partial output";
+        goto cleanup;
     }
 
-    eai_log_set_output(NULL);
+cleanup:
+    eai_log_set_level(prev_level);
+    eai_log_set_output(prev_fp);
     fclose(fp);
-    remove(path);
-    PASS();
+    if (path[0]) remove(path);
+    if (err) {
+        FAIL(err);
+    } else {
+        PASS();
+    }
 }
 
 int main(void)
