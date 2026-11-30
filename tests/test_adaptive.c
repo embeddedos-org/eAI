@@ -193,6 +193,41 @@ TEST(test_pref_eviction)
     return 0;
 }
 
+TEST(test_pref_long_key)
+{
+    eai_preference_store_t store;
+    eai_pref_init(&store, NULL);
+
+    char key_max[EAI_PREF_KEY_MAX];
+    char key_over[EAI_PREF_KEY_MAX + 8];
+    memset(key_max, 'k', sizeof(key_max) - 1);
+    key_max[sizeof(key_max) - 1] = '\0';
+    memset(key_over, 'k', sizeof(key_over) - 1);
+    key_over[sizeof(key_over) - 1] = '\0';
+
+    /* Longest key that fits (63 chars) must round-trip, update in place, and delete. */
+    if (eai_pref_set(&store, key_max, "v1", EAI_PREF_STRING, 0.5f) != EAI_OK ||
+        eai_pref_set(&store, key_max, "v2", EAI_PREF_STRING, 0.8f) != EAI_OK ||
+        store.count != 1) {
+        return 1;
+    }
+    const char *got = eai_pref_get(&store, key_max);
+    if (!got || strcmp(got, "v2") != 0) return 1;
+
+    /* Key >= EAI_PREF_KEY_MAX must be rejected rather than stored truncated & unreachable. */
+    for (int i = 0; i < 3; i++) {
+        if (eai_pref_set(&store, key_over, "bad", EAI_PREF_STRING, 0.9f) != EAI_ERR_INVALID) {
+            return 1;
+        }
+    }
+    if (store.count != 1 || eai_pref_get(&store, key_over) != NULL) return 1;
+
+    got = eai_pref_get(&store, key_max);
+    if (!got || strcmp(got, "v2") != 0) return 1;
+    if (eai_pref_delete(&store, key_max) != EAI_OK || store.count != 0) return 1;
+    return 0;
+}
+
 /* ========== Feedback Buffer Tests ========== */
 
 TEST(test_feedback_init)
@@ -365,6 +400,7 @@ int main(void)
     RUN(test_pref_save_load_any_value);
     RUN(test_pref_clear);
     RUN(test_pref_eviction);
+    RUN(test_pref_long_key);
 
     printf("\n[Feedback Buffer]\n");
     RUN(test_feedback_init);

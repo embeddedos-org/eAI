@@ -34,6 +34,11 @@ eai_status_t eai_pref_set(eai_preference_store_t *store, const char *key, const 
 {
     if (!store || !key || !value) return EAI_ERR_INVALID;
 
+    /* Key is stored cut to EAI_PREF_KEY_MAX - 1 characters, while
+     * pref_find_index() compares the whole key. Refuse longer keys
+     * instead of storing an unreachable entry that each set() duplicates. */
+    if (strlen(key) >= EAI_PREF_KEY_MAX) return EAI_ERR_INVALID;
+
     int idx = pref_find_index(store, key);
     if (idx >= 0) {
         strncpy(store->entries[idx].value, value, EAI_PREF_VALUE_MAX - 1);
