@@ -23,11 +23,30 @@ eai_status_t eai_fw_mem_set(eai_fw_memory_t *mem, const char *ns, const char *ke
 {
     if (!mem || !ns || !key || !value) return EAI_ERR_INVALID;
 
+    size_t ns_len  = strlen(ns);
+    size_t key_len = strlen(key);
+    size_t val_len = strlen(value);
+
+    /* Persist format is "ns|key|value\n" in fixed-size buffers; refuse empty
+     * ns/key, oversized fields, or embedded record delimiters rather than
+     * storing unreachable, truncated, or corrupted entries. */
+    if (ns_len == 0 || ns_len >= EAI_FW_MEM_NS_MAX ||
+        key_len == 0 || key_len >= EAI_FW_MEM_KEY_MAX ||
+        val_len >= EAI_FW_MEM_VALUE_MAX) {
+        return EAI_ERR_INVALID;
+    }
+    if (strcspn(ns, "|\n") != ns_len ||
+        strcspn(key, "|\n") != key_len ||
+        strcspn(value, "\n") != val_len) {
+        return EAI_ERR_INVALID;
+    }
+
     /* update existing */
     for (int i = 0; i < mem->count; i++) {
         if (strcmp(mem->entries[i].namespace_name, ns) == 0 &&
             strcmp(mem->entries[i].key, key) == 0) {
             strncpy(mem->entries[i].value, value, EAI_FW_MEM_VALUE_MAX - 1);
+            mem->entries[i].value[EAI_FW_MEM_VALUE_MAX - 1] = '\0';
             mem->entries[i].timestamp = (uint64_t)time(NULL);
             mem->entries[i].ttl_sec = ttl_sec;
             mem->entries[i].persistent = (ttl_sec == 0);
@@ -42,8 +61,11 @@ eai_status_t eai_fw_mem_set(eai_fw_memory_t *mem, const char *ns, const char *ke
 
     eai_fw_mem_entry_t *e = &mem->entries[mem->count];
     strncpy(e->namespace_name, ns, EAI_FW_MEM_NS_MAX - 1);
+    e->namespace_name[EAI_FW_MEM_NS_MAX - 1] = '\0';
     strncpy(e->key, key, EAI_FW_MEM_KEY_MAX - 1);
+    e->key[EAI_FW_MEM_KEY_MAX - 1] = '\0';
     strncpy(e->value, value, EAI_FW_MEM_VALUE_MAX - 1);
+    e->value[EAI_FW_MEM_VALUE_MAX - 1] = '\0';
     e->timestamp = (uint64_t)time(NULL);
     e->ttl_sec = ttl_sec;
     e->persistent = (ttl_sec == 0);
@@ -145,15 +167,27 @@ eai_status_t eai_fw_mem_load(eai_fw_memory_t *mem)
     FILE *fp = fopen(path, "r");
     if (!fp) return EAI_ERR_IO;
 
+    int rejected = 0;
     char line[EAI_FW_MEM_NS_MAX + EAI_FW_MEM_KEY_MAX + EAI_FW_MEM_VALUE_MAX + 4];
     while (fgets(line, sizeof(line), fp)) {
+        if (line[0] == '\n' || line[0] == '\r' || line[0] == '\0') {
+            continue;
+        }
         char ns[EAI_FW_MEM_NS_MAX], key[EAI_FW_MEM_KEY_MAX], val[EAI_FW_MEM_VALUE_MAX];
         if (sscanf(line, "%31[^|]|%127[^|]|%2047[^\n]", ns, key, val) == 3) {
-            eai_fw_mem_set(mem, ns, key, val, 0);
+            if (eai_fw_mem_set(mem, ns, key, val, 0) != EAI_OK) {
+                rejected++;
+            }
+        } else {
+            rejected++;
         }
     }
 
     fclose(fp);
+    if (rejected > 0) {
+        EAI_LOG_ERROR(LOG_MOD, "failed to load %d entries from %s", rejected, path);
+        return EAI_ERR_FORMAT;
+    }
     EAI_LOG_INFO(LOG_MOD, "loaded memory from %s", path);
     return EAI_OK;
 }

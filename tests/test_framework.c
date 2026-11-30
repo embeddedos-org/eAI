@@ -200,6 +200,201 @@ static void test_fw_mem_update_to_ttl_is_not_saved(void)
     PASS();
 }
 
+static void test_fw_mem_long_namespace_and_key(void)
+{
+    TEST(fw_mem_long_namespace_and_key);
+    eai_fw_mem_init(&g_mem, NULL);
+
+    char ns_max[EAI_FW_MEM_NS_MAX];
+    char ns_over[EAI_FW_MEM_NS_MAX + 8];
+    char key_max[EAI_FW_MEM_KEY_MAX];
+    char key_over[EAI_FW_MEM_KEY_MAX + 8];
+
+    memset(ns_max, 'n', sizeof(ns_max) - 1);
+    ns_max[sizeof(ns_max) - 1] = '\0';
+    memset(ns_over, 'n', sizeof(ns_over) - 1);
+    ns_over[sizeof(ns_over) - 1] = '\0';
+
+    memset(key_max, 'k', sizeof(key_max) - 1);
+    key_max[sizeof(key_max) - 1] = '\0';
+    memset(key_over, 'k', sizeof(key_over) - 1);
+    key_over[sizeof(key_over) - 1] = '\0';
+
+    /* Exact maximum lengths (NS=31, KEY=127) must round-trip, update, and delete. */
+    if (eai_fw_mem_set(&g_mem, ns_max, key_max, "v1", 0) != EAI_OK) {
+        FAIL("max-length ns/key set failed"); return;
+    }
+    if (eai_fw_mem_set(&g_mem, ns_max, key_max, "v2", 0) != EAI_OK || g_mem.count != 1) {
+        FAIL("max-length ns/key update failed or duplicated"); return;
+    }
+    const char *v = eai_fw_mem_get(&g_mem, ns_max, key_max);
+    if (!v || strcmp(v, "v2") != 0) {
+        FAIL("max-length ns/key get failed"); return;
+    }
+
+    /* Oversized namespace (>= EAI_FW_MEM_NS_MAX) must be rejected without leaking entries. */
+    for (int i = 0; i < 3; i++) {
+        if (eai_fw_mem_set(&g_mem, ns_over, "ok_key", "bad", 0) != EAI_ERR_INVALID) {
+            FAIL("oversized namespace returned OK instead of EAI_ERR_INVALID"); return;
+        }
+    }
+    if (g_mem.count != 1 || eai_fw_mem_get(&g_mem, ns_over, "ok_key") != NULL) {
+        FAIL("oversized namespace added or exposed an entry"); return;
+    }
+
+    /* Oversized key (>= EAI_FW_MEM_KEY_MAX) must be rejected without leaking entries. */
+    for (int i = 0; i < 3; i++) {
+        if (eai_fw_mem_set(&g_mem, "ok_ns", key_over, "bad", 0) != EAI_ERR_INVALID) {
+            FAIL("oversized key returned OK instead of EAI_ERR_INVALID"); return;
+        }
+    }
+    if (g_mem.count != 1 || eai_fw_mem_get(&g_mem, "ok_ns", key_over) != NULL) {
+        FAIL("oversized key added or exposed an entry"); return;
+    }
+
+    /* Empty ns/key must also be rejected since persistence requires non-empty fields. */
+    if (eai_fw_mem_set(&g_mem, "", "ok_key", "bad", 0) != EAI_ERR_INVALID ||
+        eai_fw_mem_set(&g_mem, "ok_ns", "", "bad", 0) != EAI_ERR_INVALID ||
+        g_mem.count != 1) {
+        FAIL("empty ns or key was accepted"); return;
+    }
+
+    if (eai_fw_mem_delete(&g_mem, ns_max, key_max) != EAI_OK || g_mem.count != 0) {
+        FAIL("max-length ns/key delete failed"); return;
+    }
+    PASS();
+}
+
+static void test_fw_mem_value_bounds_and_nul_terminated(void)
+{
+    TEST(fw_mem_value_bounds_and_nul_terminated);
+    eai_fw_mem_init(&g_mem, NULL);
+
+    char val_max_a[EAI_FW_MEM_VALUE_MAX];
+    char val_max_b[EAI_FW_MEM_VALUE_MAX];
+    char val_over[EAI_FW_MEM_VALUE_MAX + 32];
+    memset(val_max_a, 'a', sizeof(val_max_a) - 1);
+    val_max_a[sizeof(val_max_a) - 1] = '\0';
+    memset(val_max_b, 'b', sizeof(val_max_b) - 1);
+    val_max_b[sizeof(val_max_b) - 1] = '\0';
+    memset(val_over, 'c', sizeof(val_over) - 1);
+    val_over[sizeof(val_over) - 1] = '\0';
+
+    /* Dirty slot 0 tail byte, then insert exact-max (2047) value. */
+    memset(g_mem.entries[0].value, 'X', sizeof(g_mem.entries[0].value));
+    if (eai_fw_mem_set(&g_mem, "ns", "k", val_max_a, 0) != EAI_OK) {
+        FAIL("insert of exact-max value failed"); return;
+    }
+    if (g_mem.entries[0].value[EAI_FW_MEM_VALUE_MAX - 1] != '\0' ||
+        strcmp(g_mem.entries[0].value, val_max_a) != 0) {
+        FAIL("inserted exact-max value mismatched or not NUL-terminated"); return;
+    }
+
+    /* Oversized value (>= EAI_FW_MEM_VALUE_MAX) must return EAI_ERR_INVALID without modifying store. */
+    if (eai_fw_mem_set(&g_mem, "ns", "k2", val_over, 0) != EAI_ERR_INVALID ||
+        g_mem.count != 1) {
+        FAIL("oversized value insert was not rejected cleanly"); return;
+    }
+    if (eai_fw_mem_set(&g_mem, "ns", "k", val_over, 0) != EAI_ERR_INVALID ||
+        strcmp(g_mem.entries[0].value, val_max_a) != 0) {
+        FAIL("oversized value update was not rejected or mutated entry"); return;
+    }
+
+    /* Dirty slot 0 tail byte again before updating in place with exact-max value. */
+    g_mem.entries[0].value[EAI_FW_MEM_VALUE_MAX - 1] = 'Z';
+    if (eai_fw_mem_set(&g_mem, "ns", "k", val_max_b, 0) != EAI_OK) {
+        FAIL("update of exact-max value failed"); return;
+    }
+    if (g_mem.entries[0].value[EAI_FW_MEM_VALUE_MAX - 1] != '\0' ||
+        strcmp(g_mem.entries[0].value, val_max_b) != 0) {
+        FAIL("updated exact-max value mismatched or not NUL-terminated"); return;
+    }
+    PASS();
+}
+
+static void test_fw_mem_delimiters_and_roundtrip(void)
+{
+    TEST(fw_mem_delimiters_and_roundtrip);
+    const char *dir = ".";
+    eai_fw_mem_init(&g_mem, dir);
+
+    /* Delimiters '|' and '\n' in ns/key and '\n' in value must be rejected. */
+    const char *bad_names[] = { "a|b", "a\nb", "|lead", "trail\n" };
+    for (int i = 0; i < 4; i++) {
+        if (eai_fw_mem_set(&g_mem, bad_names[i], "k", "v", 0) != EAI_ERR_INVALID ||
+            eai_fw_mem_set(&g_mem, "ns", bad_names[i], "v", 0) != EAI_ERR_INVALID) {
+            FAIL("delimiter in ns or key was accepted"); return;
+        }
+    }
+    if (eai_fw_mem_set(&g_mem, "ns", "k", "line1\nline2", 0) != EAI_ERR_INVALID ||
+        g_mem.count != 0) {
+        FAIL("newline in value was accepted"); return;
+    }
+
+    /* Valid plain names and '|' inside value must round-trip across save/load. */
+    char val_max[EAI_FW_MEM_VALUE_MAX];
+    memset(val_max, 'm', sizeof(val_max) - 1);
+    val_max[sizeof(val_max) - 1] = '\0';
+
+    if (eai_fw_mem_set(&g_mem, "agent", "pipe_val", "x|y|z", 0) != EAI_OK ||
+        eai_fw_mem_set(&g_mem, "agent", "max_val", val_max, 0) != EAI_OK) {
+        FAIL("valid insert failed"); return;
+    }
+    if (mem_roundtrip(dir) != 0) {
+        remove("./memory.dat");
+        FAIL("save/load failed"); return;
+    }
+    remove("./memory.dat");
+
+    const char *v_pipe = eai_fw_mem_get(&g_mem_reloaded, "agent", "pipe_val");
+    const char *v_max  = eai_fw_mem_get(&g_mem_reloaded, "agent", "max_val");
+    if (!v_pipe || strcmp(v_pipe, "x|y|z") != 0 ||
+        !v_max || strcmp(v_max, val_max) != 0) {
+        FAIL("reloaded entry mismatched after save/load"); return;
+    }
+    PASS();
+}
+
+static void test_fw_mem_load_reports_rejected(void)
+{
+    TEST(fw_mem_load_reports_rejected);
+    const char *dir = ".";
+    FILE *fp = fopen("./memory.dat", "w");
+    if (!fp) { FAIL("cannot create test memory.dat"); return; }
+    fprintf(fp, "agent|good|ok\n");
+    fprintf(fp, "corrupt_line_missing_delimiters\n");
+    fclose(fp);
+
+    eai_fw_mem_init(&g_mem_reloaded, dir);
+    eai_status_t st = eai_fw_mem_load(&g_mem_reloaded);
+    remove("./memory.dat");
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("load did not report EAI_ERR_FORMAT on malformed line"); return;
+    }
+
+    /* Also verify EAI_ERR_NOMEM rejection during load surfaces as EAI_ERR_FORMAT. */
+    fp = fopen("./memory.dat", "w");
+    if (!fp) { FAIL("cannot create full-store test memory.dat"); return; }
+    fprintf(fp, "extra|overflow|val\n");
+    fclose(fp);
+
+    eai_fw_mem_init(&g_mem_reloaded, dir);
+    for (int i = 0; i < EAI_FW_MEM_MAX_ENTRIES; i++) {
+        char k[32];
+        snprintf(k, sizeof(k), "k%d", i);
+        if (eai_fw_mem_set(&g_mem_reloaded, "fill", k, "v", 0) != EAI_OK) {
+            remove("./memory.dat");
+            FAIL("pre-fill failed"); return;
+        }
+    }
+    st = eai_fw_mem_load(&g_mem_reloaded);
+    remove("./memory.dat");
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("load did not report EAI_ERR_FORMAT when entry exceeded capacity"); return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -213,6 +408,10 @@ int main(void)
     test_fed_aggregate_skips_removed_participant();
     test_fw_mem_update_to_no_ttl_is_saved();
     test_fw_mem_update_to_ttl_is_not_saved();
+    test_fw_mem_long_namespace_and_key();
+    test_fw_mem_value_bounds_and_nul_terminated();
+    test_fw_mem_delimiters_and_roundtrip();
+    test_fw_mem_load_reports_rejected();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
