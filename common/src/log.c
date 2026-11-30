@@ -37,8 +37,8 @@ void eai_log_set_output(FILE *fp)
 void eai_log_write(eai_log_level_t level, const char *module, const char *fmt, ...)
 {
     if ((int)level < 0 || (int)level > EAI_LVL_FATAL) return;
-    if ((int)level < 0 || (int)level > EAI_LVL_FATAL) return;
     if (level < g_log_level) return;
+    if (!fmt) return;
 
     FILE *out = g_log_fp ? g_log_fp : stderr;
     char timebuf[16];
@@ -52,7 +52,8 @@ void eai_log_write(eai_log_level_t level, const char *module, const char *fmt, .
     }
 
     fprintf(out, "%s%s [%s] %s: ",
-            level_colors[level], timebuf, level_names[level], module);
+            level_colors[level], timebuf, level_names[level],
+            module ? module : "?");
 
     va_list args;
     va_start(args, fmt);

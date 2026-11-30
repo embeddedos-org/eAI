@@ -214,6 +214,57 @@ static void test_profile_with_connectors_free(void)
     PASS();
 }
 
+static void test_log_guards(void)
+{
+    TEST(log_guards);
+    const char *path = "test_log_output.txt";
+    FILE *fp = fopen(path, "w+");
+    if (!fp) { FAIL("cannot open temp log file"); return; }
+
+    eai_log_set_level(EAI_LVL_INFO);
+    eai_log_set_output(fp);
+
+    /* Out-of-range and below-threshold levels must produce no output. */
+    eai_log_write((eai_log_level_t)-1, "mod", "bad low");
+    eai_log_write((eai_log_level_t)99, "mod", "bad high");
+    eai_log_write(EAI_LVL_DEBUG, "mod", "filtered");
+    if (ftell(fp) != 0) {
+        eai_log_set_output(NULL); fclose(fp); remove(path);
+        FAIL("unexpected output for invalid or filtered level");
+        return;
+    }
+
+    /* NULL module must fall back to "?" rather than passing NULL to %s. */
+    eai_log_write(EAI_LVL_INFO, NULL, "hello %d", 42);
+    fflush(fp);
+    rewind(fp);
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    buf[n] = '\0';
+    if (!strstr(buf, "[INFO] ?: hello 42")) {
+        eai_log_set_output(NULL); fclose(fp); remove(path);
+        FAIL("NULL module not formatted as ?");
+        return;
+    }
+
+    /* NULL fmt must return early without crashing or writing a partial line. */
+    fseek(fp, 0, SEEK_END);
+    long before = ftell(fp);
+    eai_log_write(EAI_LVL_INFO, "mod", NULL);
+    fflush(fp);
+    fseek(fp, 0, SEEK_END);
+    if (ftell(fp) != before) {
+        eai_log_set_output(NULL); fclose(fp); remove(path);
+        FAIL("NULL fmt wrote partial output");
+        return;
+    }
+
+    eai_log_set_output(NULL);
+    fclose(fp);
+    remove(path);
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Common Tests ===\n\n");
@@ -222,6 +273,7 @@ int main(void)
     test_bci_assistive_profile();
     test_config_file_list_sections();
     test_profile_with_connectors_free();
+    test_log_guards();
     test_tool_registry();
     test_tool_exec();
     test_security_ctx();

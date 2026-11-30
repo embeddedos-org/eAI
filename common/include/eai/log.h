@@ -10,6 +10,7 @@
 
 void eai_log_set_level(eai_log_level_t level);
 void eai_log_set_output(FILE *fp);
+/* Write a formatted log line (no-op if fmt is NULL or level is invalid; NULL module prints "?"). */
 void eai_log_write(eai_log_level_t level, const char *module, const char *fmt, ...);
 
 #define EAI_LOG_TRACE(mod, ...) eai_log_write(EAI_LVL_TRACE, mod, __VA_ARGS__)
