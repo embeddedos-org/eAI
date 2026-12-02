@@ -67,6 +67,7 @@ typedef struct {
 } eai_sensor_registry_t;
 
 eai_status_t eai_sensor_registry_init(eai_sensor_registry_t *reg);
+/* `name` must be shorter than EAI_SENSOR_NAME_MAX (64) characters; longer names are refused with EAI_ERR_INVALID. */
 eai_status_t eai_sensor_register(eai_sensor_registry_t *reg, const char *name,
                                   eai_sensor_type_t type, eai_sensor_read_fn read_fn,
                                   void *user_data);
