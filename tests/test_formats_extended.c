@@ -512,6 +512,147 @@ static void test_onnx_empty_file(void)
     PASS();
 }
 
+static eai_status_t load_onnx_bytes(const char *path, const uint8_t *bytes, size_t nbytes, onnx_context_t *ctx)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return EAI_ERR_IO;
+    fwrite(bytes, 1, nbytes, fp);
+    fclose(fp);
+    eai_status_t st = eai_onnx_load(path, ctx);
+    remove(path);
+    return st;
+}
+
+static void test_onnx_len_overflow(void)
+{
+    TEST(onnx_len_overflow);
+    /* Field 7 (LEN), slen = UINT64_MAX (10-byte varint) would wrap pos + slen */
+    const uint8_t data[] = {
+        0x3A,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01
+    };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_overflow.onnx", data, sizeof(data), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on UINT64_MAX length");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_len_past_eof(void)
+{
+    TEST(onnx_len_past_eof);
+    const uint8_t data[] = { 0x3A, 0x64, 0x01, 0x02 }; /* slen=100, only 2 bytes follow */
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_past_eof.onnx", data, sizeof(data), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error when LEN exceeds EOF");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_truncated_varint(void)
+{
+    TEST(onnx_truncated_varint);
+    const uint8_t data[] = { 0x08, 0x80 }; /* continuation bit set at EOF */
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_trunc_varint.onnx", data, sizeof(data), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on truncated varint");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_overlong_varint(void)
+{
+    TEST(onnx_overlong_varint);
+    const uint8_t data[] = {
+        0x08,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02 /* >64-bit */
+    };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_overlong_varint.onnx", data, sizeof(data), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on overlong varint");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_truncated_fixed_wires(void)
+{
+    TEST(onnx_truncated_fixed_wires);
+    /* Field 3 wire 5 (32-bit): 0x1D with only 2 trailing bytes */
+    const uint8_t d32[] = { 0x08, 0x07, 0x1D, 0x01, 0x02 };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_trunc32.onnx", d32, sizeof(d32), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on truncated 32-bit field");
+        eai_onnx_free(&ctx);
+        return;
+    }
+
+    /* Field 3 wire 1 (64-bit): 0x19 with only 4 trailing bytes */
+    const uint8_t d64[] = { 0x08, 0x07, 0x19, 0x01, 0x02, 0x03, 0x04 };
+    st = load_onnx_bytes("test_onnx_trunc64.onnx", d64, sizeof(d64), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on truncated 64-bit field");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_unknown_wire_type_and_zero_field(void)
+{
+    TEST(onnx_unknown_wire_type_and_zero_field);
+    /* Invalid wire type 6 for field 2: (2<<3)|6 = 0x16 */
+    const uint8_t bad_wire[] = { 0x08, 0x07, 0x16 };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_bad_wire.onnx", bad_wire, sizeof(bad_wire), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on unknown wire type");
+        eai_onnx_free(&ctx);
+        return;
+    }
+
+    /* Field 0 wire 0: tag = 0x00 */
+    const uint8_t zero_field[] = { 0x00, 0x01 };
+    st = load_onnx_bytes("test_onnx_zero_field.onnx", zero_field, sizeof(zero_field), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on field 0");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_valid_fixed_wire_types(void)
+{
+    TEST(onnx_valid_fixed_wire_types);
+    const uint8_t data[] = {
+        0x08, 0x09,                                     /* field 1 (ir_version) = 9 */
+        0x1D, 0x01, 0x02, 0x03, 0x04,                   /* field 3 (32-bit) */
+        0x19, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 /* field 3 (64-bit) */
+    };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_fixed_ok.onnx", data, sizeof(data), &ctx);
+    if (st != EAI_OK || ctx.ir_version != 9) {
+        FAIL("expected valid fixed-width fields to load with ir_version=9");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    eai_onnx_free(&ctx);
+    PASS();
+}
+
 /* ========== format_load() end-to-end ========== */
 
 static void test_format_load_gguf(void)
@@ -619,6 +760,13 @@ int main(void)
     printf("\n--- ONNX extended ---\n");
     test_onnx_multi_field();
     test_onnx_empty_file();
+    test_onnx_len_overflow();
+    test_onnx_len_past_eof();
+    test_onnx_truncated_varint();
+    test_onnx_overlong_varint();
+    test_onnx_truncated_fixed_wires();
+    test_onnx_unknown_wire_type_and_zero_field();
+    test_onnx_valid_fixed_wire_types();
 
     printf("\n--- format_load() ---\n");
     test_format_load_gguf();
