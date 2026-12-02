@@ -11,6 +11,7 @@
 #ifdef __linux__
 #include <signal.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -615,6 +616,41 @@ static void test_sec_verify_boot_traced_fails_closed(void)
     }
     PASS();
 }
+
+/* A boot check that cannot read /proc/self/status must refuse (#123):
+ * with no file descriptors available fopen fails, so the TracerPid check
+ * cannot run -- fail closed, never permit. The child drops its fd limit
+ * to zero (RLIMIT_NOFILE) so fopen fails with EMFILE; exit 2 means the
+ * limit could not be set, so the parent treats the case as skipped
+ * rather than failed. */
+static void test_sec_verify_boot_status_unreadable_fails_closed(void)
+{
+    TEST(sec_verify_boot_status_unreadable_fails_closed);
+    pid_t pid = fork();
+    if (pid < 0) { FAIL("fork failed"); return; }
+    if (pid == 0) {
+        /* Child: exhaust the fd limit so fopen("/proc/self/status")
+         * fails, then run the check. */
+        struct rlimit rl = { 0, 0 };
+        if (setrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(2);
+        eai_min_security_lite_t sec;
+        eai_min_sec_init(&sec, NULL);
+        _exit(eai_min_sec_verify_boot(&sec) == EAI_OK ? 1 : 0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) { FAIL("waitpid failed"); return; }
+    if (!WIFEXITED(status)) { FAIL("unreadable-status child did not exit normally"); return; }
+    if (WEXITSTATUS(status) == 2) {
+        printf("(skipped: rlimit refused) ");
+        PASS();
+        return;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        FAIL("verify_boot returned OK with /proc/self/status unreadable (fail-open)");
+        return;
+    }
+    PASS();
+}
 #endif
 
 int main(void)
@@ -639,6 +675,7 @@ int main(void)
     test_sec_verify_boot_passes_when_untraced();
 #ifdef __linux__
     test_sec_verify_boot_traced_fails_closed();
+    test_sec_verify_boot_status_unreadable_fails_closed();
 #endif
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);

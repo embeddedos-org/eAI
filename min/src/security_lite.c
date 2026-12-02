@@ -126,8 +126,10 @@ eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec) {
         FILE *f = fopen("/proc/self/status", "r");
         if (f) {
             char line[256];
+            bool tracer_found = false;
             while (fgets(line, sizeof(line), f)) {
                 if (strncmp(line, "TracerPid:", 10) == 0) {
+                    tracer_found = true;
                     int tracer_pid = atoi(line + 10);
                     if (tracer_pid != 0) {
                         /* Fail closed: a traced process is tamper evidence,
@@ -143,6 +145,22 @@ eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec) {
                 }
             }
             fclose(f);
+            if (!tracer_found) {
+                /* Fail closed: no TracerPid line means the check could not
+                 * be performed (truncated status or read error) -- an
+                 * unverifiable process is refused, never permitted. */
+                EAI_LOG_ERROR(MOD, "TracerPid not found in /proc/self/status, boot chain unverifiable");
+                eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
+                                  "TracerPid check inconclusive during boot verification");
+                boot_ok = false;
+            }
+        } else {
+            /* Fail closed: /proc/self/status could not be opened (e.g. fd
+             * exhaustion), so the anti-tamper check cannot run. */
+            EAI_LOG_ERROR(MOD, "cannot open /proc/self/status, boot chain unverifiable");
+            eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
+                              "TracerPid check unavailable during boot verification");
+            boot_ok = false;
         }
     }
 #endif
