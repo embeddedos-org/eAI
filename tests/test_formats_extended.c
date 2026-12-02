@@ -514,9 +514,14 @@ static void test_onnx_empty_file(void)
 
 static eai_status_t load_onnx_bytes(const char *path, const uint8_t *bytes, size_t nbytes, onnx_context_t *ctx)
 {
+    memset(ctx, 0, sizeof(*ctx));
     FILE *fp = fopen(path, "wb");
     if (!fp) return EAI_ERR_IO;
-    fwrite(bytes, 1, nbytes, fp);
+    if (fwrite(bytes, 1, nbytes, fp) != nbytes) {
+        fclose(fp);
+        remove(path);
+        return EAI_ERR_IO;
+    }
     fclose(fp);
     eai_status_t st = eai_onnx_load(path, ctx);
     remove(path);
@@ -569,20 +574,51 @@ static void test_onnx_truncated_varint(void)
     PASS();
 }
 
-static void test_onnx_overlong_varint(void)
+static void test_onnx_varint_64bit_overflow(void)
 {
-    TEST(onnx_overlong_varint);
+    TEST(onnx_varint_64bit_overflow);
     const uint8_t data[] = {
         0x08,
-        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02 /* >64-bit */
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02 /* >64-bit at shift == 63 */
     };
     onnx_context_t ctx;
-    eai_status_t st = load_onnx_bytes("test_onnx_overlong_varint.onnx", data, sizeof(data), &ctx);
+    eai_status_t st = load_onnx_bytes("test_onnx_varint_64bit_overflow.onnx", data, sizeof(data), &ctx);
     if (st != EAI_ERR_FORMAT) {
-        FAIL("expected FORMAT error on overlong varint");
+        FAIL("expected FORMAT error on 64-bit varint overflow");
         eai_onnx_free(&ctx);
         return;
     }
+    PASS();
+}
+
+static void test_onnx_varint_zero_padded(void)
+{
+    TEST(onnx_varint_zero_padded);
+    /* Non-minimal zero-padded varint for ir_version = 0 (protobuf decoders accept this) */
+    const uint8_t data[] = { 0x08, 0x80, 0x00 };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_zero_padded_varint.onnx", data, sizeof(data), &ctx);
+    if (st != EAI_OK || ctx.ir_version != 0) {
+        FAIL("expected OK with ir_version=0 for zero-padded varint");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    eai_onnx_free(&ctx);
+    PASS();
+}
+
+static void test_onnx_short_read(void)
+{
+    TEST(onnx_short_read);
+    onnx_context_t ctx = {0};
+    /* A directory cannot be read as an ONNX file (on POSIX fopen succeeds and fread fails). */
+    eai_status_t st = eai_onnx_load(".", &ctx);
+    if (st != EAI_ERR_IO && st != EAI_ERR_FORMAT) {
+        FAIL("expected IO/FORMAT error when the path cannot be read");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    eai_onnx_free(&ctx);
     PASS();
 }
 
@@ -763,7 +799,9 @@ int main(void)
     test_onnx_len_overflow();
     test_onnx_len_past_eof();
     test_onnx_truncated_varint();
-    test_onnx_overlong_varint();
+    test_onnx_varint_64bit_overflow();
+    test_onnx_varint_zero_padded();
+    test_onnx_short_read();
     test_onnx_truncated_fixed_wires();
     test_onnx_unknown_wire_type_and_zero_field();
     test_onnx_valid_fixed_wire_types();
