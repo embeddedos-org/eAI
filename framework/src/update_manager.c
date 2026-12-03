@@ -40,6 +40,14 @@ eai_status_t eai_fw_updmgr_init(eai_fw_update_manager_t *mgr, const eai_updmgr_c
     return EAI_OK;
 }
 
+eai_status_t eai_fw_updmgr_set_authenticator(eai_fw_update_manager_t *mgr,
+                                              eai_updmgr_verify_fn fn, void *user_data) {
+    if (!mgr) return EAI_ERR_INVALID;
+    mgr->authenticator = fn;
+    mgr->authenticator_ctx = user_data;
+    return EAI_OK;
+}
+
 eai_status_t eai_fw_updmgr_set_partitions(eai_fw_update_manager_t *mgr,
                                             const char *path_a, const char *path_b) {
     if (!mgr || !path_a || !path_b) return EAI_ERR_INVALID;
@@ -59,54 +67,93 @@ eai_status_t eai_fw_updmgr_set_partitions(eai_fw_update_manager_t *mgr,
 eai_status_t eai_fw_updmgr_check_update(eai_fw_update_manager_t *mgr,
                                           const char *version, const char *hash) {
     if (!mgr || !version || version[0] == '\0') return EAI_ERR_INVALID;
-    if (strlen(version) >= sizeof(mgr->pending_version)) return EAI_ERR_INVALID;
-    if (hash && strlen(hash) >= EAI_UPDMGR_HASH_MAX) return EAI_ERR_INVALID;
+    size_t vlen = strlen(version);
+    if (vlen >= sizeof(mgr->pending_version)) return EAI_ERR_INVALID;
+    size_t hlen = 0;
+    if (hash) {
+        if (hash[0] == '\0') return EAI_ERR_INVALID;
+        hlen = strlen(hash);
+        if (hlen >= EAI_UPDMGR_HASH_MAX) return EAI_ERR_INVALID;
+    }
+
+    /* Copy inputs before mutating mgr in case version/hash alias mgr buffers. */
+    char next_ver[32];
+    char next_hash[EAI_UPDMGR_HASH_MAX];
+    memcpy(next_ver, version, vlen + 1);
+    if (hash) {
+        memcpy(next_hash, hash, hlen + 1);
+    } else {
+        next_hash[0] = '\0';
+    }
 
     mgr->state = EAI_UPDMGR_CHECKING;
     mgr->last_check_ts = updmgr_now();
+    mgr->verified = false;
+    mgr->staged_path[0] = '\0';
     mgr->pending_hash[0] = '\0';
 
-    if (strcmp(version, mgr->current_version) == 0) {
-        EAI_LOG_INFO(MOD, "already up to date: %s", version);
+    if (strcmp(next_ver, mgr->current_version) == 0) {
+        EAI_LOG_INFO(MOD, "already up to date: %s", next_ver);
         mgr->pending_version[0] = '\0';
         mgr->state = EAI_UPDMGR_IDLE;
         return EAI_OK;
     }
 
-    strncpy(mgr->pending_version, version, sizeof(mgr->pending_version) - 1);
-    mgr->pending_version[sizeof(mgr->pending_version) - 1] = '\0';
+    memcpy(mgr->pending_version, next_ver, vlen + 1);
     if (hash) {
-        strncpy(mgr->pending_hash, hash, EAI_UPDMGR_HASH_MAX - 1);
-        mgr->pending_hash[EAI_UPDMGR_HASH_MAX - 1] = '\0';
+        memcpy(mgr->pending_hash, next_hash, hlen + 1);
     }
 
     mgr->state = EAI_UPDMGR_DOWNLOADING;
-    EAI_LOG_INFO(MOD, "update available: %s -> %s", mgr->current_version, version);
+    EAI_LOG_INFO(MOD, "update available: %s -> %s", mgr->current_version, next_ver);
     return EAI_OK;
 }
 
 eai_status_t eai_fw_updmgr_stage(eai_fw_update_manager_t *mgr, const char *update_path) {
     if (!mgr || !update_path || update_path[0] == '\0') return EAI_ERR_INVALID;
     if (mgr->pending_version[0] == '\0') return EAI_ERR_INVALID;
+    size_t plen = strlen(update_path);
+    if (plen >= EAI_UPDMGR_PATH_MAX) return EAI_ERR_INVALID;
 
+    memcpy(mgr->staged_path, update_path, plen + 1);
+    mgr->verified = false;
     mgr->state = EAI_UPDMGR_STAGING;
-    EAI_LOG_INFO(MOD, "staging update to partition %c",
+    EAI_LOG_INFO(MOD, "staging update %s to partition %c",
+                 mgr->staged_path,
                  mgr->staging_partition == EAI_PARTITION_A ? 'A' : 'B');
-    mgr->state = EAI_UPDMGR_VERIFYING;
     return EAI_OK;
 }
 
 eai_status_t eai_fw_updmgr_verify(eai_fw_update_manager_t *mgr) {
     if (!mgr || mgr->pending_version[0] == '\0') return EAI_ERR_INVALID;
 
+    mgr->verified = false;
     mgr->state = EAI_UPDMGR_VERIFYING;
 
-    if (mgr->config.require_signature && strlen(mgr->pending_hash) == 0) {
-        EAI_LOG_ERROR(MOD, "signature required but no hash provided");
+    if (mgr->config.require_signature) {
+        if (mgr->pending_hash[0] == '\0') {
+            EAI_LOG_ERROR(MOD, "signature required but no hash provided");
+            mgr->state = EAI_UPDMGR_FAILED;
+            return EAI_ERR_PERMISSION;
+        }
+        if (!mgr->authenticator) {
+            EAI_LOG_ERROR(MOD, "signature required but no authenticator configured");
+            mgr->state = EAI_UPDMGR_FAILED;
+            return EAI_ERR_PERMISSION;
+        }
+    }
+
+    if (mgr->authenticator &&
+        !mgr->authenticator(mgr->pending_version,
+                            mgr->pending_hash[0] ? mgr->pending_hash : NULL,
+                            mgr->staged_path[0] ? mgr->staged_path : NULL,
+                            mgr->authenticator_ctx)) {
+        EAI_LOG_ERROR(MOD, "authenticator rejected update %s", mgr->pending_version);
         mgr->state = EAI_UPDMGR_FAILED;
         return EAI_ERR_PERMISSION;
     }
 
+    mgr->verified = true;
     EAI_LOG_INFO(MOD, "verification passed for version %s", mgr->pending_version);
     return EAI_OK;
 }
@@ -115,8 +162,13 @@ eai_status_t eai_fw_updmgr_apply(eai_fw_update_manager_t *mgr) {
     if (!mgr || mgr->pending_version[0] == '\0') return EAI_ERR_INVALID;
     if (mgr->state == EAI_UPDMGR_FAILED) return EAI_ERR_PERMISSION;
 
-    if (mgr->config.require_signature && strlen(mgr->pending_hash) == 0) {
+    if (mgr->config.require_signature && mgr->pending_hash[0] == '\0') {
         EAI_LOG_ERROR(MOD, "cannot apply unverified update: signature required");
+        mgr->state = EAI_UPDMGR_FAILED;
+        return EAI_ERR_PERMISSION;
+    }
+    if (mgr->config.require_signature && !mgr->verified) {
+        EAI_LOG_ERROR(MOD, "cannot apply: update not verified");
         mgr->state = EAI_UPDMGR_FAILED;
         return EAI_ERR_PERMISSION;
     }
@@ -142,12 +194,16 @@ eai_status_t eai_fw_updmgr_apply(eai_fw_update_manager_t *mgr) {
         h->success = true;
         h->partition = mgr->active_partition;
         mgr->history_count++;
+    } else {
+        mgr->dropped_history++;
     }
 
     strncpy(mgr->current_version, mgr->pending_version, sizeof(mgr->current_version) - 1);
     mgr->current_version[sizeof(mgr->current_version) - 1] = '\0';
     mgr->pending_version[0] = '\0';
     mgr->pending_hash[0] = '\0';
+    mgr->staged_path[0] = '\0';
+    mgr->verified = false;
     mgr->consecutive_failures = 0;
     mgr->state = EAI_UPDMGR_DONE;
 
@@ -217,5 +273,8 @@ void eai_fw_updmgr_report(const eai_fw_update_manager_t *mgr) {
                i, h->version,
                h->partition == EAI_PARTITION_A ? 'A' : 'B',
                h->success ? "yes" : "no");
+    }
+    if (mgr->dropped_history > 0) {
+        printf("  (%u older entries dropped)\n", mgr->dropped_history);
     }
 }
