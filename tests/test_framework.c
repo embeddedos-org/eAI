@@ -200,6 +200,177 @@ static void test_fw_mem_update_to_ttl_is_not_saved(void)
     PASS();
 }
 
+static void test_updmgr_clears_stale_hash_on_new_check(void)
+{
+    TEST(updmgr_clears_stale_hash_on_new_check);
+    eai_fw_update_manager_t mgr;
+    eai_fw_updmgr_init(&mgr, NULL);
+
+    if (eai_fw_updmgr_check_update(&mgr, "1.1.0", "sha256:aaa") != EAI_OK) {
+        FAIL("initial check_update failed");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_OK) {
+        FAIL("verify with valid hash failed");
+        return;
+    }
+
+    /* A subsequent update with no hash must not inherit 1.1.0's pending_hash. */
+    if (eai_fw_updmgr_check_update(&mgr, "1.2.0", NULL) != EAI_OK) {
+        FAIL("second check_update failed");
+        return;
+    }
+    if (mgr.pending_hash[0] != '\0') {
+        FAIL("stale pending_hash was not cleared");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_PERMISSION) {
+        FAIL("verify succeeded using stale hash from previous update");
+        return;
+    }
+    PASS();
+}
+
+static void test_updmgr_refuses_unverified_or_empty_apply(void)
+{
+    TEST(updmgr_refuses_unverified_or_empty_apply);
+    eai_fw_update_manager_t mgr;
+    eai_fw_updmgr_init(&mgr, NULL);
+
+    /* Nothing pending yet: stage, verify, and apply must all refuse. */
+    if (eai_fw_updmgr_stage(&mgr, "/mnt/staging/pkg.bin") != EAI_ERR_INVALID) {
+        FAIL("stage succeeded with no pending update");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_INVALID) {
+        FAIL("verify succeeded with no pending update");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_INVALID) {
+        FAIL("apply succeeded with no pending update");
+        return;
+    }
+
+    /* Failed verification must block apply and leave partition/version intact. */
+    eai_fw_updmgr_check_update(&mgr, "1.1.0", NULL);
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_PERMISSION) {
+        FAIL("expected permission error for missing signature");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION) {
+        FAIL("apply succeeded after failed verification");
+        return;
+    }
+    if (mgr.active_partition != EAI_PARTITION_A || mgr.history_count != 0 ||
+        mgr.current_version[0] != '\0') {
+        FAIL("failed apply mutated partition/history/current_version");
+        return;
+    }
+
+    /* Direct apply without verify still enforces require_signature. */
+    eai_fw_updmgr_check_update(&mgr, "1.1.0", NULL);
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION) {
+        FAIL("apply bypassed require_signature");
+        return;
+    }
+
+    /* Valid check + verify + apply succeeds once and clears pending state. */
+    eai_fw_updmgr_check_update(&mgr, "1.1.0", "sha256:valid");
+    if (eai_fw_updmgr_stage(&mgr, "/mnt/staging/1.1.0.bin") != EAI_OK ||
+        eai_fw_updmgr_verify(&mgr) != EAI_OK ||
+        eai_fw_updmgr_apply(&mgr) != EAI_OK) {
+        FAIL("valid update sequence failed");
+        return;
+    }
+    if (mgr.active_partition != EAI_PARTITION_B ||
+        strcmp(mgr.current_version, "1.1.0") != 0 ||
+        mgr.history_count != 1) {
+        FAIL("valid apply did not update state");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_INVALID ||
+        mgr.active_partition != EAI_PARTITION_B) {
+        FAIL("repeat apply was not refused");
+        return;
+    }
+    PASS();
+}
+
+static void test_updmgr_rejects_oversized_and_empty_inputs(void)
+{
+    TEST(updmgr_rejects_oversized_and_empty_inputs);
+    eai_fw_update_manager_t mgr;
+    eai_fw_updmgr_init(&mgr, NULL);
+
+    if (eai_fw_updmgr_set_partitions(&mgr, "/dev/mmcblk0p1", "/dev/mmcblk0p2") != EAI_OK) {
+        FAIL("valid set_partitions failed");
+        return;
+    }
+
+    char long_path[EAI_UPDMGR_PATH_MAX + 4];
+    memset(long_path, 'a', sizeof(long_path) - 1);
+    long_path[sizeof(long_path) - 1] = '\0';
+
+    if (eai_fw_updmgr_set_partitions(&mgr, "", "/dev/mmcblk0p2") != EAI_ERR_INVALID ||
+        eai_fw_updmgr_set_partitions(&mgr, long_path, "/dev/mmcblk0p2") != EAI_ERR_INVALID ||
+        eai_fw_updmgr_set_partitions(&mgr, "/dev/mmcblk0p1", long_path) != EAI_ERR_INVALID) {
+        FAIL("set_partitions accepted empty or oversized path");
+        return;
+    }
+    if (strcmp(mgr.partition_a_path, "/dev/mmcblk0p1") != 0 ||
+        strcmp(mgr.partition_b_path, "/dev/mmcblk0p2") != 0) {
+        FAIL("rejected set_partitions overwrote existing paths");
+        return;
+    }
+
+    char long_ver[36];
+    memset(long_ver, '1', sizeof(long_ver) - 1);
+    long_ver[sizeof(long_ver) - 1] = '\0';
+
+    char long_hash[EAI_UPDMGR_HASH_MAX + 4];
+    memset(long_hash, 'f', sizeof(long_hash) - 1);
+    long_hash[sizeof(long_hash) - 1] = '\0';
+
+    if (eai_fw_updmgr_check_update(&mgr, "", "sha256:abc") != EAI_ERR_INVALID ||
+        eai_fw_updmgr_check_update(&mgr, long_ver, "sha256:abc") != EAI_ERR_INVALID ||
+        eai_fw_updmgr_check_update(&mgr, "1.0.0", long_hash) != EAI_ERR_INVALID) {
+        FAIL("check_update accepted empty/oversized version or oversized hash");
+        return;
+    }
+
+    /* Empty stage path must also be refused. */
+    eai_fw_updmgr_check_update(&mgr, "1.0.0", "sha256:abc");
+    if (eai_fw_updmgr_stage(&mgr, "") != EAI_ERR_INVALID) {
+        FAIL("stage accepted empty update_path");
+        return;
+    }
+    PASS();
+}
+
+static void test_updmgr_up_to_date_clears_pending(void)
+{
+    TEST(updmgr_up_to_date_clears_pending);
+    eai_fw_update_manager_t mgr;
+    eai_fw_updmgr_init(&mgr, NULL);
+
+    eai_fw_updmgr_check_update(&mgr, "1.0.0", "sha256:v1");
+    eai_fw_updmgr_apply(&mgr);
+
+    /* Stage 2.0.0, then check against already-running 1.0.0. */
+    eai_fw_updmgr_check_update(&mgr, "2.0.0", "sha256:v2");
+    if (eai_fw_updmgr_check_update(&mgr, "1.0.0", NULL) != EAI_OK) {
+        FAIL("check_update for current version failed");
+        return;
+    }
+    if (mgr.state != EAI_UPDMGR_IDLE ||
+        mgr.pending_version[0] != '\0' ||
+        mgr.pending_hash[0] != '\0') {
+        FAIL("already-up-to-date check left stale pending update");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -213,6 +384,10 @@ int main(void)
     test_fed_aggregate_skips_removed_participant();
     test_fw_mem_update_to_no_ttl_is_saved();
     test_fw_mem_update_to_ttl_is_not_saved();
+    test_updmgr_clears_stale_hash_on_new_check();
+    test_updmgr_refuses_unverified_or_empty_apply();
+    test_updmgr_rejects_oversized_and_empty_inputs();
+    test_updmgr_up_to_date_clears_pending();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
