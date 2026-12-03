@@ -607,11 +607,11 @@ static void test_onnx_varint_zero_padded(void)
     PASS();
 }
 
-static void test_onnx_short_read(void)
+static void test_onnx_unreadable_path(void)
 {
-    TEST(onnx_short_read);
+    TEST(onnx_unreadable_path);
     onnx_context_t ctx = {0};
-    /* A directory cannot be read as an ONNX file (on POSIX fopen succeeds and fread fails). */
+    /* A directory cannot be read as an ONNX file (fopen fails on Windows; fseek fails on glibc). */
     eai_status_t st = eai_onnx_load(".", &ctx);
     if (st != EAI_ERR_IO && st != EAI_ERR_FORMAT) {
         FAIL("expected IO/FORMAT error when the path cannot be read");
@@ -619,6 +619,30 @@ static void test_onnx_short_read(void)
         return;
     }
     eai_onnx_free(&ctx);
+    PASS();
+}
+
+static void test_onnx_truncated_tag_and_len_varint(void)
+{
+    TEST(onnx_truncated_tag_and_len_varint);
+    /* Truncated tag varint (EOF with continuation bit set) */
+    const uint8_t trunc_tag[] = { 0x80 };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_trunc_tag.onnx", trunc_tag, sizeof(trunc_tag), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on truncated tag varint");
+        eai_onnx_free(&ctx);
+        return;
+    }
+
+    /* Truncated LEN varint (field 7 LEN tag followed by EOF mid-length) */
+    const uint8_t trunc_len[] = { 0x3A, 0x80 };
+    st = load_onnx_bytes("test_onnx_trunc_len.onnx", trunc_len, sizeof(trunc_len), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on truncated LEN varint");
+        eai_onnx_free(&ctx);
+        return;
+    }
     PASS();
 }
 
@@ -801,7 +825,8 @@ int main(void)
     test_onnx_truncated_varint();
     test_onnx_varint_64bit_overflow();
     test_onnx_varint_zero_padded();
-    test_onnx_short_read();
+    test_onnx_unreadable_path();
+    test_onnx_truncated_tag_and_len_varint();
     test_onnx_truncated_fixed_wires();
     test_onnx_unknown_wire_type_and_zero_field();
     test_onnx_valid_fixed_wire_types();

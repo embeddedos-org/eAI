@@ -32,10 +32,9 @@ static bool pb_read_varint(const uint8_t *data, size_t len, size_t *pos, uint64_
             *out = val;
             return true;
         }
+        /* The shift == 63 guard above returns on any byte with bit 0x80 set,
+         * so shift stays <= 63 here and cannot reach 64+. */
         shift += 7;
-        if (shift >= 64) {
-            return false;
-        }
     }
     return false;
 }
