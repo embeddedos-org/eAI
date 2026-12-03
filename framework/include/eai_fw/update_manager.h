@@ -99,7 +99,7 @@ eai_status_t eai_fw_updmgr_check_update(eai_fw_update_manager_t *mgr,
 eai_status_t eai_fw_updmgr_stage(eai_fw_update_manager_t *mgr, const char *update_path);
 /* Verify pending update via configured authenticator/signature policy; sets verified=true only on EAI_OK. */
 eai_status_t eai_fw_updmgr_verify(eai_fw_update_manager_t *mgr);
-/* Apply pending update (requires verified=true when require_signature is true) and clear pending state. */
+/* Apply pending update (requires staged artifact when ab_partition_enabled and verified=true when require_signature) and clear pending state. */
 eai_status_t eai_fw_updmgr_apply(eai_fw_update_manager_t *mgr);
 eai_status_t eai_fw_updmgr_rollback(eai_fw_update_manager_t *mgr);
 eai_status_t eai_fw_updmgr_confirm_boot(eai_fw_update_manager_t *mgr);

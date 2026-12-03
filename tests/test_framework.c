@@ -321,6 +321,18 @@ static void test_updmgr_refuses_unverified_or_empty_apply(void)
         return;
     }
 
+    /* Apply without staging when ab_partition_enabled must fail even if verified. */
+    if (eai_fw_updmgr_check_update(&mgr, "1.1.0", "sha256:valid") != EAI_OK ||
+        eai_fw_updmgr_verify(&mgr) != EAI_OK) {
+        FAIL("check/verify failed");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION ||
+        mgr.active_partition != EAI_PARTITION_A) {
+        FAIL("apply succeeded without stage() under A/B partitions");
+        return;
+    }
+
     /* Valid check + stage + verify + apply succeeds once and clears pending state. */
     if (eai_fw_updmgr_check_update(&mgr, "1.1.0", "sha256:valid") != EAI_OK ||
         eai_fw_updmgr_stage(&mgr, "pkg_1.1.0.bin") != EAI_OK ||
@@ -412,6 +424,7 @@ static void test_updmgr_up_to_date_clears_pending(void)
     eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_auth_cb, (void *)"sha256:v1");
 
     if (eai_fw_updmgr_check_update(&mgr, "1.0.0", "sha256:v1") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.0.0.bin") != EAI_OK ||
         eai_fw_updmgr_verify(&mgr) != EAI_OK ||
         eai_fw_updmgr_apply(&mgr) != EAI_OK) {
         FAIL("initial 1.0.0 apply failed");
@@ -457,6 +470,8 @@ static void test_updmgr_history_overflow_tracks_drops(void)
         char ver[16];
         snprintf(ver, sizeof(ver), "1.0.%d", i);
         if (eai_fw_updmgr_check_update(&mgr, ver, NULL) != EAI_OK ||
+            eai_fw_updmgr_stage(&mgr, "pkg_loop.bin") != EAI_OK ||
+            eai_fw_updmgr_verify(&mgr) != EAI_OK ||
             eai_fw_updmgr_apply(&mgr) != EAI_OK) {
             FAIL("unsigned apply failed when require_signature=false");
             return;

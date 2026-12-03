@@ -77,7 +77,7 @@ eai_status_t eai_fw_updmgr_check_update(eai_fw_update_manager_t *mgr,
     }
 
     /* Copy inputs before mutating mgr in case version/hash alias mgr buffers. */
-    char next_ver[32];
+    char next_ver[sizeof(mgr->pending_version)];
     char next_hash[EAI_UPDMGR_HASH_MAX];
     memcpy(next_ver, version, vlen + 1);
     if (hash) {
@@ -154,7 +154,12 @@ eai_status_t eai_fw_updmgr_verify(eai_fw_update_manager_t *mgr) {
     }
 
     mgr->verified = true;
-    EAI_LOG_INFO(MOD, "verification passed for version %s", mgr->pending_version);
+    if (mgr->authenticator || mgr->config.require_signature) {
+        EAI_LOG_INFO(MOD, "verification passed for version %s", mgr->pending_version);
+    } else {
+        EAI_LOG_INFO(MOD, "verification skipped for version %s (require_signature=false)",
+                     mgr->pending_version);
+    }
     return EAI_OK;
 }
 
@@ -169,6 +174,11 @@ eai_status_t eai_fw_updmgr_apply(eai_fw_update_manager_t *mgr) {
     }
     if (mgr->config.require_signature && !mgr->verified) {
         EAI_LOG_ERROR(MOD, "cannot apply: update not verified");
+        mgr->state = EAI_UPDMGR_FAILED;
+        return EAI_ERR_PERMISSION;
+    }
+    if (mgr->config.ab_partition_enabled && mgr->staged_path[0] == '\0') {
+        EAI_LOG_ERROR(MOD, "cannot apply: nothing staged");
         mgr->state = EAI_UPDMGR_FAILED;
         return EAI_ERR_PERMISSION;
     }
@@ -275,6 +285,6 @@ void eai_fw_updmgr_report(const eai_fw_update_manager_t *mgr) {
                h->success ? "yes" : "no");
     }
     if (mgr->dropped_history > 0) {
-        printf("  (%u older entries dropped)\n", mgr->dropped_history);
+        printf("  (%u newer entries dropped)\n", mgr->dropped_history);
     }
 }
