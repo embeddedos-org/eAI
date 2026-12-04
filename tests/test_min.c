@@ -551,14 +551,29 @@ static void test_sec_verify_boot_passes_when_untraced(void)
     eai_min_security_lite_t sec;
     eai_min_sec_init(&sec, NULL);
 
+#if defined(__linux__) || defined(_WIN32)
+    /* Platforms with a verification backend: an untraced process passes. */
     if (eai_min_sec_verify_boot(&sec) != EAI_OK) {
-        FAIL("verify_boot failed on an untraced Linux process");
+        FAIL("verify_boot failed on an untraced process");
         return;
     }
     if (!sec.boot_verified) {
         FAIL("boot not marked verified after a passing check");
         return;
     }
+#else
+    /* No verification backend on this platform: the fail-closed contract
+     * (#123) refuses with EAI_ERR_NOT_IMPLEMENTED instead of reporting
+     * success for a check that never ran. */
+    if (eai_min_sec_verify_boot(&sec) != EAI_ERR_NOT_IMPLEMENTED) {
+        FAIL("verify_boot did not refuse on a platform with no backend");
+        return;
+    }
+    if (sec.boot_verified) {
+        FAIL("boot marked verified on a platform with no backend");
+        return;
+    }
+#endif
     PASS();
 }
 
