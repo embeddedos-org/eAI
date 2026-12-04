@@ -8,9 +8,10 @@
 #include "eai/types.h"
 #include "eai/manifest.h"
 
-#define EAI_UPDMGR_PATH_MAX     256
-#define EAI_UPDMGR_HASH_MAX     72
-#define EAI_UPDMGR_HISTORY_MAX  16
+#define EAI_UPDMGR_PATH_MAX      256
+#define EAI_UPDMGR_HASH_MAX      72
+#define EAI_UPDMGR_VERSION_MAX   32
+#define EAI_UPDMGR_HISTORY_MAX   16
 #define EAI_UPDMGR_CHANGELOG_MAX 512
 
 typedef enum {
@@ -41,7 +42,7 @@ typedef enum {
 } eai_partition_t;
 
 typedef struct {
-    char               version[32];
+    char               version[EAI_UPDMGR_VERSION_MAX];
     char               hash[EAI_UPDMGR_HASH_MAX];
     char               changelog[EAI_UPDMGR_CHANGELOG_MAX];
     eai_updmgr_type_t  type;
@@ -70,9 +71,9 @@ typedef struct {
     eai_partition_t      staging_partition;
     char                 partition_a_path[EAI_UPDMGR_PATH_MAX];
     char                 partition_b_path[EAI_UPDMGR_PATH_MAX];
-    char                 pending_version[32];
+    char                 pending_version[EAI_UPDMGR_VERSION_MAX];
     char                 pending_hash[EAI_UPDMGR_HASH_MAX];
-    char                 current_version[32];
+    char                 current_version[EAI_UPDMGR_VERSION_MAX];
     uint32_t             consecutive_failures;
     eai_update_history_t history[EAI_UPDMGR_HISTORY_MAX];
     int                  history_count;
