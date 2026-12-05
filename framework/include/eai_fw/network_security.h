@@ -66,7 +66,8 @@ typedef struct {
     bool                initialized;
 } eai_fw_network_security_t;
 
-/* Initialize network security context (defaults to TLS >= 1.2, cert pinning enabled). */
+/* Initialize network security context (defaults to version floor 1.2, cert pinning flag enabled).
+ * Note: min_tls_version enforces protocol version rank (1.2 vs 1.3) only; transport family (TLS vs DTLS) is not policed. */
 eai_status_t eai_fw_netsec_init(eai_fw_network_security_t *ns, const eai_netsec_config_t *cfg);
 /* Register a certificate; rejects NULL, empty, oversized, inverted window (not_before > not_after), or duplicate CN. */
 eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
@@ -76,7 +77,10 @@ eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
 eai_status_t eai_fw_netsec_pin_cert(eai_fw_network_security_t *ns, const char *cn);
 eai_status_t eai_fw_netsec_revoke_cert(eai_fw_network_security_t *ns, const char *cn);
 eai_status_t eai_fw_netsec_check_cert(eai_fw_network_security_t *ns, const char *cn);
-/* Open a session enforcing TLS minimum rank, mTLS, cert validity/revocation, and cert pinning (reuses closed slots). */
+/* Open a session (reusing closed slots). Enforces version floor, mTLS, and locally recorded certificate status
+ * (propagating eai_fw_netsec_check_cert(): EAI_ERR_PERMISSION revoked, EAI_ERR_TIMEOUT expired, EAI_ERR_INVALID not yet valid).
+ * NOTE: no peer certificate is presented to this API; enable_cert_pinning gates on local registration and pinned==true only,
+ * and fingerprint is not compared against peer material. Status per §28: Experimental. */
 eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
                                          const char *endpoint, eai_tls_version_t version,
                                          bool mtls);

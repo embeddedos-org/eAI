@@ -44,8 +44,8 @@ static int find_cert_index(const eai_fw_network_security_t *ns, const char *cn) 
 
 eai_status_t eai_fw_netsec_init(eai_fw_network_security_t *ns, const eai_netsec_config_t *cfg) {
     if (!ns) return EAI_ERR_INVALID;
-    if (cfg && tls_version_rank(cfg->min_tls_version) < 0) return EAI_ERR_INVALID;
     memset(ns, 0, sizeof(*ns));
+    if (cfg && tls_version_rank(cfg->min_tls_version) < 0) return EAI_ERR_INVALID;
 
     if (cfg) {
         ns->config = *cfg;

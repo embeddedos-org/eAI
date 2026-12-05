@@ -212,6 +212,13 @@ static void test_netsec_dtls_does_not_bypass_tls13_min(void)
         .session_timeout_ms = 30000,
     };
     eai_fw_network_security_t ns;
+    ns.initialized = true;
+    eai_netsec_config_t bad_cfg = cfg;
+    bad_cfg.min_tls_version = (eai_tls_version_t)99;
+    if (eai_fw_netsec_init(&ns, &bad_cfg) != EAI_ERR_INVALID || ns.initialized) {
+        FAIL("init did not reject invalid min_tls_version or left ns dirty");
+        return;
+    }
     if (eai_fw_netsec_init(&ns, &cfg) != EAI_OK) {
         FAIL("netsec init failed");
         return;
@@ -297,7 +304,10 @@ static void test_netsec_add_cert_validation_and_duplicates(void)
     TEST(netsec_add_cert_validation_and_duplicates);
     uint64_t now = (uint64_t)time(NULL);
     eai_fw_network_security_t ns;
-    eai_fw_netsec_init(&ns, NULL);
+    if (eai_fw_netsec_init(&ns, NULL) != EAI_OK) {
+        FAIL("netsec init failed");
+        return;
+    }
 
     char long_cn[sizeof(((eai_certificate_t *)0)->common_name) + 4];
     memset(long_cn, 'c', sizeof(long_cn) - 1);
@@ -342,7 +352,10 @@ static void test_netsec_session_slots_reused_after_close(void)
         .session_timeout_ms = 30000,
     };
     eai_fw_network_security_t ns;
-    eai_fw_netsec_init(&ns, &cfg);
+    if (eai_fw_netsec_init(&ns, &cfg) != EAI_OK) {
+        FAIL("netsec init failed");
+        return;
+    }
 
     /* Opening and closing more than EAI_NETSEC_MAX_SESSIONS sequentially must succeed. */
     for (int i = 0; i < EAI_NETSEC_MAX_SESSIONS + 5; i++) {
@@ -379,7 +392,10 @@ static void test_netsec_expiring_certs_accuracy(void)
     TEST(netsec_expiring_certs_accuracy);
     uint64_t now = (uint64_t)time(NULL);
     eai_fw_network_security_t ns;
-    eai_fw_netsec_init(&ns, NULL);
+    if (eai_fw_netsec_init(&ns, NULL) != EAI_OK) {
+        FAIL("netsec init failed");
+        return;
+    }
 
     /* 1 expiring in 10 days, 1 expiring in 60 days, 1 expired, 1 revoked. */
     if (eai_fw_netsec_add_cert(&ns, "soon.local", "sha256:1", now - 60, now + 10ULL * 86400ULL, false) != EAI_OK ||
