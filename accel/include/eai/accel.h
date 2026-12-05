@@ -66,7 +66,8 @@ int64_t      eai_tensor_numel(const eai_tensor_t *t);
  *                        out=(...,Sq,Dv) with matching leading batch dims (ndim >= 2).
  *                        Attrs: "causal" ("0"|"false"|"1"|"true", default "false").
  *   - EAI_OP_ADD / MUL:  in=[A(...), B(...)], out=same numel as A and B.
- *   - EAI_OP_RESHAPE:    in=[X(...)], out=same numel as X (in-place allowed if data == data).
+ *   - EAI_OP_RESHAPE:    in=[X(...)], out=same numel as X (in-place allowed only if
+ *                        out->data == in->data; partial overlap is refused).
  *   - EAI_OP_TRANSPOSE:  in=[X(...)], out=shape[d] == X.shape[perm[d]].
  *                        Attrs: "perm" (comma-separated axis permutation of 0..ndim-1 where
  *                               output dim d reads input dim perm[d]; default reverses dims).
