@@ -318,25 +318,27 @@ static void test_fw_mem_delimiters_and_roundtrip(void)
     const char *dir = ".";
     eai_fw_mem_init(&g_mem, dir);
 
-    /* Delimiters '|' and '\n' in ns/key and '\n' in value must be rejected. */
-    const char *bad_names[] = { "a|b", "a\nb", "|lead", "trail\n" };
-    for (int i = 0; i < 4; i++) {
+    /* Delimiters '|', '\n', and '\r' in ns/key and '\n'/'\r' in value must be rejected. */
+    const char *bad_names[] = { "a|b", "a\nb", "|lead", "trail\n", "\rlead", "trail\r" };
+    for (int i = 0; i < 6; i++) {
         if (eai_fw_mem_set(&g_mem, bad_names[i], "k", "v", 0) != EAI_ERR_INVALID ||
             eai_fw_mem_set(&g_mem, "ns", bad_names[i], "v", 0) != EAI_ERR_INVALID) {
             FAIL("delimiter in ns or key was accepted"); return;
         }
     }
     if (eai_fw_mem_set(&g_mem, "ns", "k", "line1\nline2", 0) != EAI_ERR_INVALID ||
+        eai_fw_mem_set(&g_mem, "ns", "k", "line1\rline2", 0) != EAI_ERR_INVALID ||
         g_mem.count != 0) {
-        FAIL("newline in value was accepted"); return;
+        FAIL("newline or CR in value was accepted"); return;
     }
 
-    /* Valid plain names and '|' inside value must round-trip across save/load. */
+    /* Empty value, valid plain names, and '|' inside value must round-trip across save/load. */
     char val_max[EAI_FW_MEM_VALUE_MAX];
     memset(val_max, 'm', sizeof(val_max) - 1);
     val_max[sizeof(val_max) - 1] = '\0';
 
-    if (eai_fw_mem_set(&g_mem, "agent", "pipe_val", "x|y|z", 0) != EAI_OK ||
+    if (eai_fw_mem_set(&g_mem, "agent", "empty_val", "", 0) != EAI_OK ||
+        eai_fw_mem_set(&g_mem, "agent", "pipe_val", "x|y|z", 0) != EAI_OK ||
         eai_fw_mem_set(&g_mem, "agent", "max_val", val_max, 0) != EAI_OK) {
         FAIL("valid insert failed"); return;
     }
@@ -346,9 +348,11 @@ static void test_fw_mem_delimiters_and_roundtrip(void)
     }
     remove("./memory.dat");
 
-    const char *v_pipe = eai_fw_mem_get(&g_mem_reloaded, "agent", "pipe_val");
-    const char *v_max  = eai_fw_mem_get(&g_mem_reloaded, "agent", "max_val");
-    if (!v_pipe || strcmp(v_pipe, "x|y|z") != 0 ||
+    const char *v_empty = eai_fw_mem_get(&g_mem_reloaded, "agent", "empty_val");
+    const char *v_pipe  = eai_fw_mem_get(&g_mem_reloaded, "agent", "pipe_val");
+    const char *v_max   = eai_fw_mem_get(&g_mem_reloaded, "agent", "max_val");
+    if (!v_empty || strcmp(v_empty, "") != 0 ||
+        !v_pipe || strcmp(v_pipe, "x|y|z") != 0 ||
         !v_max || strcmp(v_max, val_max) != 0) {
         FAIL("reloaded entry mismatched after save/load"); return;
     }
@@ -391,6 +395,49 @@ static void test_fw_mem_load_reports_rejected(void)
     remove("./memory.dat");
     if (st != EAI_ERR_FORMAT) {
         FAIL("load did not report EAI_ERR_FORMAT when entry exceeded capacity"); return;
+    }
+
+    /* CR-leading namespace on disk must be rejected, not silently skipped as blank. */
+    fp = fopen("./memory.dat", "w");
+    if (!fp) { FAIL("cannot create cr-ns test memory.dat"); return; }
+    fprintf(fp, "\rns|k|v\n");
+    fclose(fp);
+    eai_fw_mem_init(&g_mem_reloaded, dir);
+    st = eai_fw_mem_load(&g_mem_reloaded);
+    remove("./memory.dat");
+    if (st != EAI_ERR_FORMAT || g_mem_reloaded.count != 0) {
+        FAIL("load silently skipped or accepted CR-leading namespace"); return;
+    }
+
+    /* Overlong value that still fits in the line buffer (2048 chars) must be rejected, not truncated. */
+    char val_2048[EAI_FW_MEM_VALUE_MAX + 1];
+    memset(val_2048, 'y', EAI_FW_MEM_VALUE_MAX);
+    val_2048[EAI_FW_MEM_VALUE_MAX] = '\0';
+    fp = fopen("./memory.dat", "w");
+    if (!fp) { FAIL("cannot create 2048-val test memory.dat"); return; }
+    fprintf(fp, "ns|k|%s\n", val_2048);
+    fclose(fp);
+    eai_fw_mem_init(&g_mem_reloaded, dir);
+    st = eai_fw_mem_load(&g_mem_reloaded);
+    remove("./memory.dat");
+    if (st != EAI_ERR_FORMAT || g_mem_reloaded.count != 0) {
+        FAIL("load truncated 2048-char value instead of rejecting"); return;
+    }
+
+    /* Overlong value (>= EAI_FW_MEM_VALUE_MAX) and buffer-exceeding line with '|' tail
+     * must be rejected without truncating or fabricating a trailing entry. */
+    char long_val[3000];
+    memset(long_val, 'x', sizeof(long_val) - 1);
+    long_val[sizeof(long_val) - 1] = '\0';
+    fp = fopen("./memory.dat", "w");
+    if (!fp) { FAIL("cannot create overlong test memory.dat"); return; }
+    fprintf(fp, "ns|k|%s|fake_ns|fake_key|fake_val\n", long_val);
+    fclose(fp);
+    eai_fw_mem_init(&g_mem_reloaded, dir);
+    st = eai_fw_mem_load(&g_mem_reloaded);
+    remove("./memory.dat");
+    if (st != EAI_ERR_FORMAT || g_mem_reloaded.count != 0) {
+        FAIL("load truncated overlong line or fabricated entry from tail"); return;
     }
     PASS();
 }

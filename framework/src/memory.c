@@ -35,9 +35,9 @@ eai_status_t eai_fw_mem_set(eai_fw_memory_t *mem, const char *ns, const char *ke
         val_len >= EAI_FW_MEM_VALUE_MAX) {
         return EAI_ERR_INVALID;
     }
-    if (strcspn(ns, "|\n") != ns_len ||
-        strcspn(key, "|\n") != key_len ||
-        strcspn(value, "\n") != val_len) {
+    if (strcspn(ns, "|\n\r") != ns_len ||
+        strcspn(key, "|\n\r") != key_len ||
+        strcspn(value, "\n\r") != val_len) {
         return EAI_ERR_INVALID;
     }
 
@@ -170,15 +170,53 @@ eai_status_t eai_fw_mem_load(eai_fw_memory_t *mem)
     int rejected = 0;
     char line[EAI_FW_MEM_NS_MAX + EAI_FW_MEM_KEY_MAX + EAI_FW_MEM_VALUE_MAX + 4];
     while (fgets(line, sizeof(line), fp)) {
-        if (line[0] == '\n' || line[0] == '\r' || line[0] == '\0') {
+        size_t len = strlen(line);
+        if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+            int ch;
+            while ((ch = fgetc(fp)) != '\n' && ch != EOF) {}
+            rejected++;
             continue;
         }
-        char ns[EAI_FW_MEM_NS_MAX], key[EAI_FW_MEM_KEY_MAX], val[EAI_FW_MEM_VALUE_MAX];
-        if (sscanf(line, "%31[^|]|%127[^|]|%2047[^\n]", ns, key, val) == 3) {
-            if (eai_fw_mem_set(mem, ns, key, val, 0) != EAI_OK) {
-                rejected++;
-            }
-        } else {
+        if (line[0] == '\n' || (line[0] == '\r' && line[1] == '\n')) {
+            continue;
+        }
+        if (len > 0 && line[len - 1] == '\n') {
+            line[--len] = '\0';
+        }
+
+        const char *p1 = strchr(line, '|');
+        if (!p1 || p1 == line) {
+            rejected++;
+            continue;
+        }
+        const char *p2 = strchr(p1 + 1, '|');
+        if (!p2 || p2 == p1 + 1) {
+            rejected++;
+            continue;
+        }
+
+        size_t ns_len  = (size_t)(p1 - line);
+        size_t key_len = (size_t)(p2 - (p1 + 1));
+        const char *val_ptr = p2 + 1;
+        size_t val_len = strlen(val_ptr);
+
+        if (ns_len >= EAI_FW_MEM_NS_MAX ||
+            key_len >= EAI_FW_MEM_KEY_MAX ||
+            val_len >= EAI_FW_MEM_VALUE_MAX) {
+            rejected++;
+            continue;
+        }
+
+        char ns[EAI_FW_MEM_NS_MAX];
+        char key[EAI_FW_MEM_KEY_MAX];
+        char val[EAI_FW_MEM_VALUE_MAX];
+        memcpy(ns, line, ns_len);
+        ns[ns_len] = '\0';
+        memcpy(key, p1 + 1, key_len);
+        key[key_len] = '\0';
+        memcpy(val, val_ptr, val_len + 1);
+
+        if (eai_fw_mem_set(mem, ns, key, val, 0) != EAI_OK) {
             rejected++;
         }
     }
