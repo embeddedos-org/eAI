@@ -41,6 +41,7 @@ typedef SOCKET sock_t;
 #define sock_close closesocket
 #else
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -58,13 +59,15 @@ typedef int sock_t;
 #define MODBUS_FC_WRITE_SINGLE  0x06
 #define MODBUS_FC_WRITE_MULTI   0x10
 
-/* Modbus TCP MBAP header size */
+/* Modbus TCP MBAP header size (includes Unit ID) */
 #define MBAP_HEADER_SIZE 7
+#define MODBUS_DEFAULT_TIMEOUT_MS 5000
 
 typedef struct {
     char host[256];
     int  port;
     int  slave_id;
+    int  timeout_ms;
     bool connected;
     sock_t sock;
     uint16_t transaction_id;
@@ -94,6 +97,16 @@ static int modbus_recv_raw(modbus_ctx_t *ctx, uint8_t *buf, size_t len)
     return 0;
 }
 
+static void modbus_drop_connection(eai_fw_connector_t *conn, modbus_ctx_t *ctx)
+{
+    if (ctx->sock != SOCK_INVALID) {
+        sock_close(ctx->sock);
+        ctx->sock = SOCK_INVALID;
+    }
+    ctx->connected = false;
+    conn->state = EAI_CONN_DISCONNECTED;
+}
+
 static eai_status_t modbus_connect(eai_fw_connector_t *conn,
                                     const eai_kv_t *params, int param_count)
 {
@@ -103,6 +116,7 @@ static eai_status_t modbus_connect(eai_fw_connector_t *conn,
     strncpy(ctx->host, "localhost", sizeof(ctx->host) - 1);
     ctx->port = 502;
     ctx->slave_id = 1;
+    ctx->timeout_ms = MODBUS_DEFAULT_TIMEOUT_MS;
 
     for (int i = 0; i < param_count; i++) {
         if (strcmp(params[i].key, "host") == 0)
@@ -111,6 +125,11 @@ static eai_status_t modbus_connect(eai_fw_connector_t *conn,
             ctx->port = atoi(params[i].value);
         if (strcmp(params[i].key, "slave_id") == 0)
             ctx->slave_id = atoi(params[i].value);
+        /* Positive timeout_ms overrides default 5000 ms for socket send/recv I/O; TCP connect uses OS default */
+        if (strcmp(params[i].key, "timeout_ms") == 0) {
+            int t = atoi(params[i].value);
+            if (t > 0) ctx->timeout_ms = t;
+        }
     }
 
     conn->ctx = ctx;
@@ -148,6 +167,24 @@ static eai_status_t modbus_connect(eai_fw_connector_t *conn,
     }
     freeaddrinfo(res);
 
+#ifdef _WIN32
+    DWORD tv_ms = (DWORD)ctx->timeout_ms;
+    if (setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_ms, sizeof(tv_ms)) != 0 ||
+        setsockopt(ctx->sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv_ms, sizeof(tv_ms)) != 0) {
+        modbus_drop_connection(conn, ctx);
+        return EAI_ERR_CONNECT;
+    }
+#else
+    struct timeval tv;
+    tv.tv_sec = ctx->timeout_ms / 1000;
+    tv.tv_usec = (ctx->timeout_ms % 1000) * 1000;
+    if (setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+        setsockopt(ctx->sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+        modbus_drop_connection(conn, ctx);
+        return EAI_ERR_CONNECT;
+    }
+#endif
+
     ctx->connected = true;
     conn->state = EAI_CONN_CONNECTED;
     EAI_LOG_INFO(LOG_MOD, "connected to %s:%d slave=%d", ctx->host, ctx->port, ctx->slave_id);
@@ -157,13 +194,58 @@ static eai_status_t modbus_connect(eai_fw_connector_t *conn,
 static eai_status_t modbus_disconnect(eai_fw_connector_t *conn)
 {
     modbus_ctx_t *ctx = (modbus_ctx_t *)conn->ctx;
-    if (ctx && ctx->connected) {
-        sock_close(ctx->sock);
-        ctx->sock = SOCK_INVALID;
-        ctx->connected = false;
-    }
-    conn->state = EAI_CONN_DISCONNECTED;
+    if (ctx && ctx->connected)
+        modbus_drop_connection(conn, ctx);
+    else
+        conn->state = EAI_CONN_DISCONNECTED;
     EAI_LOG_INFO(LOG_MOD, "disconnected");
+    return EAI_OK;
+}
+
+static eai_status_t modbus_recv_pdu(eai_fw_connector_t *conn, modbus_ctx_t *ctx,
+                                    uint8_t expected_fc,
+                                    uint8_t pdu[256], size_t *out_pdu_len)
+{
+    uint8_t resp_hdr[MBAP_HEADER_SIZE];
+    if (modbus_recv_raw(ctx, resp_hdr, MBAP_HEADER_SIZE) != 0) {
+        modbus_drop_connection(conn, ctx);
+        return EAI_ERR_CONNECT;
+    }
+
+    uint16_t resp_tid = ((uint16_t)resp_hdr[0] << 8) | resp_hdr[1];
+    uint16_t resp_pid = ((uint16_t)resp_hdr[2] << 8) | resp_hdr[3];
+    uint16_t resp_len = ((uint16_t)resp_hdr[4] << 8) | resp_hdr[5];
+    uint8_t  resp_uid = resp_hdr[6];
+
+    /* MBAP Length counts Unit ID (already read in resp_hdr[6]) + PDU (1..253 bytes) */
+    if (resp_len < 2 || resp_len > 254) {
+        modbus_drop_connection(conn, ctx);
+        return EAI_ERR_PROTOCOL;
+    }
+
+    if (resp_tid != ctx->transaction_id || resp_pid != 0 ||
+        resp_uid != (uint8_t)ctx->slave_id) {
+        EAI_LOG_ERROR(LOG_MOD, "MBAP mismatch: tid=0x%04x pid=0x%04x uid=%u",
+                      resp_tid, resp_pid, resp_uid);
+        modbus_drop_connection(conn, ctx);
+        return EAI_ERR_PROTOCOL;
+    }
+
+    size_t pdu_len = (size_t)(resp_len - 1);
+    if (modbus_recv_raw(ctx, pdu, pdu_len) != 0) {
+        modbus_drop_connection(conn, ctx);
+        return EAI_ERR_CONNECT;
+    }
+
+    if (pdu[0] & 0x80) {
+        if ((pdu[0] & 0x7F) != expected_fc || pdu_len != 2)
+            return EAI_ERR_PROTOCOL;
+        EAI_LOG_ERROR(LOG_MOD, "Modbus error: fc=0x%02x exception=%u",
+                      (unsigned)pdu[0], (unsigned)pdu[1]);
+        return EAI_ERR_INVALID;
+    }
+
+    *out_pdu_len = pdu_len;
     return EAI_OK;
 }
 
@@ -172,6 +254,7 @@ static eai_status_t modbus_read(eai_fw_connector_t *conn, const char *register_a
 {
     modbus_ctx_t *ctx = (modbus_ctx_t *)conn->ctx;
     if (!ctx || !ctx->connected) return EAI_ERR_CONNECT;
+    if (!register_addr || !buf || buf_size == 0) return EAI_ERR_INVALID;
 
     uint16_t reg_addr = (uint16_t)strtoul(register_addr, NULL, 0);
     uint16_t reg_count = 1;
@@ -193,37 +276,33 @@ static eai_status_t modbus_read(eai_fw_connector_t *conn, const char *register_a
     request[10] = (uint8_t)(reg_count >> 8);
     request[11] = (uint8_t)(reg_count);
 
-    if (modbus_send_raw(ctx, request, 12) != 0)
+    if (modbus_send_raw(ctx, request, 12) != 0) {
+        modbus_drop_connection(conn, ctx);
         return EAI_ERR_CONNECT;
+    }
 
-    /* Read MBAP header of response */
-    uint8_t resp_hdr[MBAP_HEADER_SIZE];
-    if (modbus_recv_raw(ctx, resp_hdr, MBAP_HEADER_SIZE) != 0)
-        return EAI_ERR_CONNECT;
-
-    uint16_t resp_len = ((uint16_t)resp_hdr[4] << 8) | resp_hdr[5];
-    if (resp_len > 253) return EAI_ERR_INVALID;
-
-    /* Read PDU */
     uint8_t pdu[256];
-    if (modbus_recv_raw(ctx, pdu, resp_len) != 0)
-        return EAI_ERR_CONNECT;
+    size_t pdu_len = 0;
+    eai_status_t st = modbus_recv_pdu(conn, ctx, MODBUS_FC_READ_HOLDING, pdu, &pdu_len);
+    if (st != EAI_OK)
+        return st;
 
-    /* Check for error response */
-    if (pdu[0] & 0x80) {
-        EAI_LOG_ERROR(LOG_MOD, "Modbus error: fc=0x%02x exception=%d", pdu[0], pdu[1]);
+    /* Validate Read Holding Registers response: FC (1) + byte_count (1) + data */
+    if (pdu[0] != MODBUS_FC_READ_HOLDING || pdu_len < 4)
+        return EAI_ERR_PROTOCOL;
+
+    uint8_t byte_count = pdu[1];
+    if (byte_count != (uint8_t)(reg_count * 2) || (size_t)byte_count + 2 != pdu_len)
+        return EAI_ERR_PROTOCOL;
+
+    uint16_t reg_val = ((uint16_t)pdu[2] << 8) | pdu[3];
+    int written = snprintf((char *)buf, buf_size, "%u", reg_val);
+    if (written < 0 || (size_t)written >= buf_size)
         return EAI_ERR_INVALID;
-    }
 
-    /* Parse response: FC (1) + byte_count (1) + data */
-    if (resp_len >= 4) {
-        uint8_t byte_count = pdu[1];
-        uint16_t reg_val = ((uint16_t)pdu[2] << 8) | pdu[3];
-        int written = snprintf((char *)buf, buf_size, "%u", reg_val);
-        if (bytes_read) *bytes_read = (size_t)written;
-        EAI_LOG_DEBUG(LOG_MOD, "read register=%s value=%u (%d bytes)",
-                      register_addr, reg_val, byte_count);
-    }
+    if (bytes_read) *bytes_read = (size_t)written;
+    EAI_LOG_DEBUG(LOG_MOD, "read register=%s value=%u (%u bytes)",
+                  register_addr, reg_val, byte_count);
 
     return EAI_OK;
 }
@@ -233,6 +312,7 @@ static eai_status_t modbus_write(eai_fw_connector_t *conn, const char *register_
 {
     modbus_ctx_t *ctx = (modbus_ctx_t *)conn->ctx;
     if (!ctx || !ctx->connected) return EAI_ERR_CONNECT;
+    if (!register_addr || !data || data_len == 0) return EAI_ERR_INVALID;
 
     uint16_t reg_addr = (uint16_t)strtoul(register_addr, NULL, 0);
     uint16_t value = 0;
@@ -242,7 +322,14 @@ static eai_status_t modbus_write(eai_fw_connector_t *conn, const char *register_
         value = ((uint16_t)((const uint8_t *)data)[0] << 8) |
                 ((const uint8_t *)data)[1];
     } else {
-        value = (uint16_t)strtoul((const char *)data, NULL, 0);
+        const uint8_t *nul = (const uint8_t *)memchr(data, '\0', data_len);
+        size_t str_len = nul ? (size_t)(nul - (const uint8_t *)data) : data_len;
+        char tmp[32];
+        if (str_len == 0 || str_len >= sizeof(tmp))
+            return EAI_ERR_INVALID;
+        memcpy(tmp, data, str_len);
+        tmp[str_len] = '\0';
+        value = (uint16_t)strtoul(tmp, NULL, 0);
     }
 
     ctx->transaction_id++;
@@ -260,13 +347,25 @@ static eai_status_t modbus_write(eai_fw_connector_t *conn, const char *register_
     request[10] = (uint8_t)(value >> 8);
     request[11] = (uint8_t)(value);
 
-    if (modbus_send_raw(ctx, request, 12) != 0)
+    if (modbus_send_raw(ctx, request, 12) != 0) {
+        modbus_drop_connection(conn, ctx);
         return EAI_ERR_CONNECT;
+    }
 
-    /* Read response (echo of request for write single) */
-    uint8_t response[12];
-    if (modbus_recv_raw(ctx, response, 12) != 0)
-        return EAI_ERR_CONNECT;
+    uint8_t pdu[256];
+    size_t pdu_len = 0;
+    eai_status_t st = modbus_recv_pdu(conn, ctx, MODBUS_FC_WRITE_SINGLE, pdu, &pdu_len);
+    if (st != EAI_OK)
+        return st;
+
+    /* Write Single Register echoes FC (1) + reg_addr (2) + value (2) */
+    if (pdu[0] != MODBUS_FC_WRITE_SINGLE || pdu_len != 5)
+        return EAI_ERR_PROTOCOL;
+
+    uint16_t echo_addr = ((uint16_t)pdu[1] << 8) | pdu[2];
+    uint16_t echo_val  = ((uint16_t)pdu[3] << 8) | pdu[4];
+    if (echo_addr != reg_addr || echo_val != value)
+        return EAI_ERR_PROTOCOL;
 
     EAI_LOG_INFO(LOG_MOD, "write register=%s value=%u", register_addr, value);
     return EAI_OK;

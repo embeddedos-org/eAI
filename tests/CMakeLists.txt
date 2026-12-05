@@ -104,6 +104,17 @@ if(EAI_BUILD_FRAMEWORK)
         target_link_libraries(eai_test_sensor_fusion PRIVATE m)
     endif()
     add_test(NAME eai_sensor_fusion_tests COMMAND eai_test_sensor_fusion)
+
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
+        add_executable(eai_test_modbus test_modbus.c)
+        target_link_libraries(eai_test_modbus PRIVATE eai_common eai_framework)
+        if(WIN32)
+            target_link_libraries(eai_test_modbus PRIVATE ws2_32)
+        elseif(UNIX AND NOT ANDROID)
+            target_link_libraries(eai_test_modbus PRIVATE pthread)
+        endif()
+        add_test(NAME eai_modbus_tests COMMAND eai_test_modbus)
+    endif()
 endif()
 
 # --- test_tool: Tool registry ---
