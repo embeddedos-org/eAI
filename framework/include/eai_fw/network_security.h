@@ -66,7 +66,9 @@ typedef struct {
     bool                initialized;
 } eai_fw_network_security_t;
 
+/* Initialize network security context (defaults to TLS >= 1.2, cert pinning enabled). */
 eai_status_t eai_fw_netsec_init(eai_fw_network_security_t *ns, const eai_netsec_config_t *cfg);
+/* Register a certificate; rejects NULL, empty, oversized, inverted window (not_before > not_after), or duplicate CN. */
 eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
                                      const char *cn, const char *fingerprint,
                                      uint64_t not_before, uint64_t not_after,
@@ -74,12 +76,14 @@ eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
 eai_status_t eai_fw_netsec_pin_cert(eai_fw_network_security_t *ns, const char *cn);
 eai_status_t eai_fw_netsec_revoke_cert(eai_fw_network_security_t *ns, const char *cn);
 eai_status_t eai_fw_netsec_check_cert(eai_fw_network_security_t *ns, const char *cn);
+/* Open a session enforcing TLS minimum rank, mTLS, cert validity/revocation, and cert pinning (reuses closed slots). */
 eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
                                          const char *endpoint, eai_tls_version_t version,
                                          bool mtls);
 eai_status_t eai_fw_netsec_close_session(eai_fw_network_security_t *ns, const char *endpoint);
 eai_status_t eai_fw_netsec_rotate_keys(eai_fw_network_security_t *ns);
 bool         eai_fw_netsec_key_rotation_due(const eai_fw_network_security_t *ns);
+/* Count currently valid (non-revoked, within [not_before, not_after]) certs expiring within `days`. */
 int          eai_fw_netsec_expiring_certs(const eai_fw_network_security_t *ns, uint32_t days);
 void         eai_fw_netsec_report(const eai_fw_network_security_t *ns);
 
