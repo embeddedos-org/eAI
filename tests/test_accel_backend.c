@@ -495,9 +495,26 @@ static void test_cpu_can_handle_only_implemented_ops(void)
     TEST(cpu_can_handle_only_implemented_ops);
     eai_accel_backend_t backend;
     memset(&backend, 0, sizeof(backend));
-    eai_op_t conv = { .type = EAI_OP_CONV2D };
-    if (eai_accel_cpu_ops.can_handle(&backend, &conv)) {
-        FAIL("CPU backend has no CONV2D kernel"); return;
+
+    eai_op_type_t supported[] = {
+        EAI_OP_MATMUL, EAI_OP_CONV2D, EAI_OP_RELU, EAI_OP_SOFTMAX,
+        EAI_OP_LAYERNORM, EAI_OP_EMBEDDING, EAI_OP_ATTENTION,
+        EAI_OP_ADD, EAI_OP_MUL, EAI_OP_RESHAPE, EAI_OP_TRANSPOSE,
+    };
+    for (size_t i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
+        eai_op_t op = { .type = supported[i] };
+        if (!eai_accel_cpu_ops.can_handle(&backend, &op)) {
+            FAIL("CPU backend should handle built-in op"); return;
+        }
+    }
+
+    eai_op_t custom = { .type = EAI_OP_CUSTOM };
+    if (eai_accel_cpu_ops.can_handle(&backend, &custom)) {
+        FAIL("CPU backend has no CUSTOM kernel"); return;
+    }
+    eai_op_t invalid = { .type = (eai_op_type_t)999 };
+    if (eai_accel_cpu_ops.can_handle(&backend, &invalid)) {
+        FAIL("CPU backend should reject unknown op type"); return;
     }
     PASS();
 }
@@ -521,14 +538,14 @@ static void test_cpu_refuses_unimplemented_op(void)
     int in_idx[] = {0};
     int out_idx[] = {1};
     eai_op_t op = {
-        .type = EAI_OP_CONV2D, .input_count = 1, .output_count = 1,
+        .type = EAI_OP_CUSTOM, .input_count = 1, .output_count = 1,
         .input_indices = in_idx, .output_indices = out_idx,
     };
     eai_tensor_t tensors[] = {in, out};
     eai_compute_graph_t graph = { .ops = &op, .op_count = 1, .tensors = tensors, .tensor_count = 2 };
 
     eai_status_t st = eai_accel_dispatch(&graph);
-    if (st != EAI_ERR_UNSUPPORTED) { FAIL("expected UNSUPPORTED for CONV2D"); goto cleanup; }
+    if (st != EAI_ERR_UNSUPPORTED) { FAIL("expected UNSUPPORTED for CUSTOM"); goto cleanup; }
     for (int i = 0; i < 4; i++) {
         if (((float *)tensors[1].data)[i] != -7.0f) { FAIL("output was written"); goto cleanup; }
     }
@@ -667,7 +684,7 @@ static void test_cpu_runs_no_op_of_a_graph_it_refuses(void)
     eai_op_t ops[] = {
         { .type = EAI_OP_RELU, .input_count = 1, .output_count = 1,
           .input_indices = relu_in, .output_indices = relu_out },
-        { .type = EAI_OP_CONV2D, .input_count = 1, .output_count = 1,
+        { .type = EAI_OP_CUSTOM, .input_count = 1, .output_count = 1,
           .input_indices = conv_in, .output_indices = conv_out },
     };
     eai_tensor_t tensors[] = {in, mid, out};
@@ -1229,6 +1246,709 @@ cleanup:
     eai_tensor_destroy(&out);
 }
 
+/* ---- New CPU kernels: RESHAPE, TRANSPOSE, EMBEDDING, CONV2D, ATTENTION ---- */
+
+static void test_cpu_reshape(void)
+{
+    TEST(cpu_reshape);
+    ensure_cpu_registered();
+
+    int64_t s_in[] = {2, 3}, s_out[] = {3, 2};
+    eai_tensor_t in, out;
+    eai_tensor_create(&in, EAI_DTYPE_F32, s_in, 2);
+    eai_tensor_create(&out, EAI_DTYPE_F32, s_out, 2);
+    for (int i = 0; i < 6; i++)
+        ((float *)in.data)[i] = (float)(i + 1);
+
+    eai_tensor_t tensors[] = {in, out};
+    if (dispatch_unary(EAI_OP_RESHAPE, tensors, 2, 0, 1) != EAI_OK) {
+        FAIL("reshape dispatch failed"); goto cleanup;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (fabsf(((float *)tensors[1].data)[i] - (float)(i + 1)) > 1e-6f) {
+            FAIL("wrong reshaped output"); goto cleanup;
+        }
+    }
+    PASS();
+cleanup:
+    eai_tensor_destroy(&tensors[0]);
+    eai_tensor_destroy(&tensors[1]);
+}
+
+static void test_cpu_reshape_inplace_and_errors(void)
+{
+    TEST(cpu_reshape_inplace_and_errors);
+    ensure_cpu_registered();
+
+    int64_t s_in[] = {2, 3}, s_bad[] = {2, 4};
+    eai_tensor_t in, bad_out;
+    eai_tensor_create(&in, EAI_DTYPE_F32, s_in, 2);
+    eai_tensor_create(&bad_out, EAI_DTYPE_F32, s_bad, 2);
+    for (int i = 0; i < 6; i++)
+        ((float *)in.data)[i] = (float)(i + 10);
+
+    /* Exact aliasing (in-place) succeeds and preserves elements. */
+    eai_tensor_t in_place_t[] = {in};
+    if (dispatch_unary(EAI_OP_RESHAPE, in_place_t, 1, 0, 0) != EAI_OK) {
+        FAIL("in-place reshape failed"); goto cleanup;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (fabsf(((float *)in.data)[i] - (float)(i + 10)) > 1e-6f) {
+            FAIL("in-place reshape altered values"); goto cleanup;
+        }
+    }
+
+    /* Element count mismatch must fail. */
+    eai_tensor_t mismatch_t[] = {in, bad_out};
+    if (dispatch_unary(EAI_OP_RESHAPE, mismatch_t, 2, 0, 1) != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for reshape numel mismatch"); goto cleanup;
+    }
+
+    /* Partial overlapping views must be rejected. */
+    eai_tensor_t v_a, v_b;
+    int64_t off_a[] = {0, 0}, off_b[] = {0, 1}, vs[] = {1, 2};
+    eai_tensor_create_view(&v_a, &in, off_a, vs, 2);
+    eai_tensor_create_view(&v_b, &in, off_b, vs, 2);
+    eai_tensor_t overlap_t[] = {v_a, v_b};
+    eai_status_t st = dispatch_unary(EAI_OP_RESHAPE, overlap_t, 2, 0, 1);
+    eai_tensor_destroy(&v_a);
+    eai_tensor_destroy(&v_b);
+    if (st != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for overlapping reshape views"); goto cleanup;
+    }
+    PASS();
+cleanup:
+    eai_tensor_destroy(&in);
+    eai_tensor_destroy(&bad_out);
+}
+
+static void test_cpu_transpose_2d_and_3d(void)
+{
+    TEST(cpu_transpose_2d_and_3d);
+    ensure_cpu_registered();
+
+    /* Default perm (no attrs) on 2D [2, 3] -> [3, 2]. */
+    int64_t s2_in[] = {2, 3}, s2_out[] = {3, 2};
+    eai_tensor_t in2, out2;
+    eai_tensor_create(&in2, EAI_DTYPE_F32, s2_in, 2);
+    eai_tensor_create(&out2, EAI_DTYPE_F32, s2_out, 2);
+    for (int i = 0; i < 6; i++)
+        ((float *)in2.data)[i] = (float)(i + 1);
+
+    eai_tensor_t t2[] = {in2, out2};
+    if (dispatch_unary(EAI_OP_TRANSPOSE, t2, 2, 0, 1) != EAI_OK) {
+        FAIL("2D transpose failed"); goto cleanup_2d;
+    }
+    /* [[1,2,3],[4,5,6]]^T == [[1,4],[2,5],[3,6]] */
+    const float exp2[] = {1, 4, 2, 5, 3, 6};
+    for (int i = 0; i < 6; i++) {
+        if (fabsf(((float *)t2[1].data)[i] - exp2[i]) > 1e-6f) {
+            FAIL("wrong 2D transpose value"); goto cleanup_2d;
+        }
+    }
+
+    /* 3D [2, 3, 4] with perm="2,0,1" -> [4, 2, 3]. */
+    int64_t s3_in[] = {2, 3, 4}, s3_out[] = {4, 2, 3};
+    eai_tensor_t in3, out3;
+    eai_tensor_create(&in3, EAI_DTYPE_F32, s3_in, 3);
+    eai_tensor_create(&out3, EAI_DTYPE_F32, s3_out, 3);
+    for (int i = 0; i < 24; i++)
+        ((float *)in3.data)[i] = (float)i;
+
+    int in_idx[] = {0}, out_idx[] = {1};
+    eai_kv_t attr = { .key = "perm", .value = "2,0,1" };
+    eai_op_t op = {
+        .type = EAI_OP_TRANSPOSE, .input_count = 1, .output_count = 1,
+        .input_indices = in_idx, .output_indices = out_idx,
+        .attrs = &attr, .attr_count = 1,
+    };
+    eai_tensor_t t3[] = {in3, out3};
+    eai_compute_graph_t g = { .ops = &op, .op_count = 1, .tensors = t3, .tensor_count = 2 };
+    if (eai_accel_dispatch(&g) != EAI_OK) {
+        eai_tensor_destroy(&t3[0]);
+        eai_tensor_destroy(&t3[1]);
+        FAIL("3D transpose failed"); goto cleanup_2d;
+    }
+    for (int d0 = 0; d0 < 4; d0++) {
+        for (int d1 = 0; d1 < 2; d1++) {
+            for (int d2 = 0; d2 < 3; d2++) {
+                float got = ((float *)t3[1].data)[(d0 * 2 + d1) * 3 + d2];
+                float want = ((float *)t3[0].data)[(d1 * 3 + d2) * 4 + d0];
+                if (fabsf(got - want) > 1e-6f) {
+                    eai_tensor_destroy(&t3[0]);
+                    eai_tensor_destroy(&t3[1]);
+                    FAIL("wrong 3D transpose element"); goto cleanup_2d;
+                }
+            }
+        }
+    }
+    eai_tensor_destroy(&t3[0]);
+    eai_tensor_destroy(&t3[1]);
+    PASS();
+cleanup_2d:
+    eai_tensor_destroy(&t2[0]);
+    eai_tensor_destroy(&t2[1]);
+}
+
+static void test_cpu_transpose_refuses_invalid(void)
+{
+    TEST(cpu_transpose_refuses_invalid);
+    ensure_cpu_registered();
+
+    int64_t s_in[] = {2, 3}, s_out[] = {3, 2};
+    eai_tensor_t in, out, same_shape;
+    eai_tensor_create(&in, EAI_DTYPE_F32, s_in, 2);
+    eai_tensor_create(&out, EAI_DTYPE_F32, s_out, 2);
+    eai_tensor_create(&same_shape, EAI_DTYPE_F32, s_in, 2);
+
+    const char *bad_perms[] = {"0,0", "0,2", "1,a", "1", "1,0,2", ""};
+    int in_idx[] = {0}, out_idx[] = {1};
+    eai_tensor_t tensors[] = {in, out};
+    for (size_t i = 0; i < sizeof(bad_perms) / sizeof(bad_perms[0]); i++) {
+        eai_kv_t attr = { .key = "perm", .value = bad_perms[i] };
+        eai_op_t op = {
+            .type = EAI_OP_TRANSPOSE, .input_count = 1, .output_count = 1,
+            .input_indices = in_idx, .output_indices = out_idx,
+            .attrs = &attr, .attr_count = 1,
+        };
+        eai_compute_graph_t g = { .ops = &op, .op_count = 1, .tensors = tensors, .tensor_count = 2 };
+        if (eai_accel_dispatch(&g) != EAI_ERR_INVALID) {
+            FAIL("expected INVALID for malformed perm"); goto cleanup;
+        }
+    }
+
+    /* Output shape mismatch for default reverse perm. */
+    eai_tensor_t bad_t[] = {in, same_shape};
+    if (dispatch_unary(EAI_OP_TRANSPOSE, bad_t, 2, 0, 1) != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for output shape mismatch"); goto cleanup;
+    }
+
+    /* In-place overlap must fail for square transpose [2,2]. */
+    int64_t s_sq[] = {2, 2};
+    eai_tensor_t sq;
+    eai_tensor_create(&sq, EAI_DTYPE_F32, s_sq, 2);
+    eai_tensor_t sq_t[] = {sq};
+    eai_status_t st = dispatch_unary(EAI_OP_TRANSPOSE, sq_t, 1, 0, 0);
+    eai_tensor_destroy(&sq);
+    if (st != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for in-place transpose"); goto cleanup;
+    }
+    PASS();
+cleanup:
+    eai_tensor_destroy(&in);
+    eai_tensor_destroy(&out);
+    eai_tensor_destroy(&same_shape);
+}
+
+static void test_cpu_embedding(void)
+{
+    TEST(cpu_embedding);
+    ensure_cpu_registered();
+
+    int64_t s_tbl[] = {4, 3}, s_idx[] = {2, 2}, s_out[] = {2, 2, 3};
+    eai_tensor_t tbl, idx, out;
+    eai_tensor_create(&tbl, EAI_DTYPE_F32, s_tbl, 2);
+    eai_tensor_create(&idx, EAI_DTYPE_INT32, s_idx, 2);
+    eai_tensor_create(&out, EAI_DTYPE_F32, s_out, 3);
+
+    for (int i = 0; i < 12; i++)
+        ((float *)tbl.data)[i] = (float)(i + 1) * 0.5f;
+    int32_t ids[] = {3, 0, 2, 3};
+    memcpy(idx.data, ids, sizeof(ids));
+
+    eai_tensor_t tensors[] = {tbl, idx, out};
+    if (dispatch_binary(EAI_OP_EMBEDDING, tensors, 3, 0, 1, 2) != EAI_OK) {
+        FAIL("embedding dispatch failed"); goto cleanup;
+    }
+    for (int i = 0; i < 4; i++) {
+        for (int d = 0; d < 3; d++) {
+            float got = ((float *)tensors[2].data)[i * 3 + d];
+            float want = ((float *)tbl.data)[ids[i] * 3 + d];
+            if (fabsf(got - want) > 1e-6f) {
+                FAIL("wrong embedding row"); goto cleanup;
+            }
+        }
+    }
+    PASS();
+cleanup:
+    eai_tensor_destroy(&tensors[0]);
+    eai_tensor_destroy(&tensors[1]);
+    eai_tensor_destroy(&tensors[2]);
+}
+
+static void test_cpu_embedding_refuses_invalid(void)
+{
+    TEST(cpu_embedding_refuses_invalid);
+    ensure_cpu_registered();
+
+    int64_t s_tbl[] = {4, 3}, s_idx[] = {2}, s_out[] = {2, 3}, s_bad_out[] = {2, 4};
+    eai_tensor_t tbl, idx, fidx, out, bad_out;
+    eai_tensor_create(&tbl, EAI_DTYPE_F32, s_tbl, 2);
+    eai_tensor_create(&idx, EAI_DTYPE_INT32, s_idx, 1);
+    eai_tensor_create(&fidx, EAI_DTYPE_F32, s_idx, 1);
+    eai_tensor_create(&out, EAI_DTYPE_F32, s_out, 2);
+    eai_tensor_create(&bad_out, EAI_DTYPE_F32, s_bad_out, 2);
+    for (int i = 0; i < 6; i++)
+        ((float *)out.data)[i] = -9.0f;
+
+    /* Float32 indices must return UNSUPPORTED. */
+    eai_tensor_t t_fidx[] = {tbl, fidx, out};
+    if (dispatch_binary(EAI_OP_EMBEDDING, t_fidx, 3, 0, 1, 2) != EAI_ERR_UNSUPPORTED) {
+        FAIL("expected UNSUPPORTED for F32 indices"); goto cleanup;
+    }
+
+    /* Out-of-bounds positive index. */
+    ((int32_t *)idx.data)[0] = 0;
+    ((int32_t *)idx.data)[1] = 4;
+    eai_tensor_t t_oob[] = {tbl, idx, out};
+    if (dispatch_binary(EAI_OP_EMBEDDING, t_oob, 3, 0, 1, 2) != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for index == vocab"); goto cleanup;
+    }
+
+    /* Negative index must refuse and leave output untouched. */
+    ((int32_t *)idx.data)[0] = -1;
+    ((int32_t *)idx.data)[1] = 1;
+    if (dispatch_binary(EAI_OP_EMBEDDING, t_oob, 3, 0, 1, 2) != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for negative index"); goto cleanup;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (((float *)out.data)[i] != -9.0f) { FAIL("output mutated on error"); goto cleanup; }
+    }
+
+    /* Output shape mismatch. */
+    ((int32_t *)idx.data)[0] = 0;
+    ((int32_t *)idx.data)[1] = 1;
+    eai_tensor_t t_bad_out[] = {tbl, idx, bad_out};
+    if (dispatch_binary(EAI_OP_EMBEDDING, t_bad_out, 3, 0, 1, 2) != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for embedding output shape mismatch"); goto cleanup;
+    }
+    PASS();
+cleanup:
+    eai_tensor_destroy(&tbl);
+    eai_tensor_destroy(&idx);
+    eai_tensor_destroy(&fidx);
+    eai_tensor_destroy(&out);
+    eai_tensor_destroy(&bad_out);
+}
+
+static void test_cpu_conv2d(void)
+{
+    TEST(cpu_conv2d);
+    ensure_cpu_registered();
+
+    /* Basic 1x1x3x3 * 1x1x2x2 -> 1x1x2x2 with default stride=1, padding=0. */
+    int64_t si1[] = {1, 1, 3, 3}, sw1[] = {1, 1, 2, 2}, so1[] = {1, 1, 2, 2};
+    eai_tensor_t in1, w1, out1;
+    eai_tensor_create(&in1, EAI_DTYPE_F32, si1, 4);
+    eai_tensor_create(&w1, EAI_DTYPE_F32, sw1, 4);
+    eai_tensor_create(&out1, EAI_DTYPE_F32, so1, 4);
+    for (int i = 0; i < 9; i++) ((float *)in1.data)[i] = (float)(i + 1);
+    const float kern1[] = {1, 0, 0, -1};
+    memcpy(w1.data, kern1, sizeof(kern1));
+
+    eai_tensor_t t1[] = {in1, w1, out1};
+    if (dispatch_binary(EAI_OP_CONV2D, t1, 3, 0, 1, 2) != EAI_OK) {
+        FAIL("conv2d basic failed"); goto cleanup1;
+    }
+    /* Top-left: 1 - 5 = -4; Top-right: 2 - 6 = -4; Bot-left: 4 - 8 = -4; Bot-right: 5 - 9 = -4 */
+    for (int i = 0; i < 4; i++) {
+        if (fabsf(((float *)t1[2].data)[i] - (-4.0f)) > 1e-5f) {
+            FAIL("wrong basic conv2d result"); goto cleanup1;
+        }
+    }
+
+    /* Multi-batch/channel with stride=2, padding=1: [2,2,4,4] * [3,2,3,3] -> [2,3,2,2]. */
+    int64_t si2[] = {2, 2, 4, 4}, sw2[] = {3, 2, 3, 3}, so2[] = {2, 3, 2, 2};
+    eai_tensor_t in2, w2, out2;
+    eai_tensor_create(&in2, EAI_DTYPE_F32, si2, 4);
+    eai_tensor_create(&w2, EAI_DTYPE_F32, sw2, 4);
+    eai_tensor_create(&out2, EAI_DTYPE_F32, so2, 4);
+    for (int i = 0; i < 2 * 2 * 4 * 4; i++) ((float *)in2.data)[i] = (float)((i % 7) - 3) * 0.25f;
+    for (int i = 0; i < 3 * 2 * 3 * 3; i++) ((float *)w2.data)[i] = (float)((i % 5) - 2) * 0.5f;
+
+    int in_idx[] = {0, 1}, out_idx[] = {2};
+    eai_kv_t attrs[] = {
+        { .key = "stride", .value = "2" },
+        { .key = "padding", .value = "1" },
+    };
+    eai_op_t op = {
+        .type = EAI_OP_CONV2D, .input_count = 2, .output_count = 1,
+        .input_indices = in_idx, .output_indices = out_idx,
+        .attrs = attrs, .attr_count = 2,
+    };
+    eai_tensor_t t2[] = {in2, w2, out2};
+    eai_compute_graph_t g = { .ops = &op, .op_count = 1, .tensors = t2, .tensor_count = 3 };
+    if (eai_accel_dispatch(&g) != EAI_OK) {
+        eai_tensor_destroy(&t2[0]); eai_tensor_destroy(&t2[1]); eai_tensor_destroy(&t2[2]);
+        FAIL("strided padded conv2d failed"); goto cleanup1;
+    }
+    for (int n = 0; n < 2; n++) {
+        for (int co = 0; co < 3; co++) {
+            for (int oh = 0; oh < 2; oh++) {
+                for (int ow = 0; ow < 2; ow++) {
+                    float expected = 0.0f;
+                    for (int ci = 0; ci < 2; ci++) {
+                        for (int kh = 0; kh < 3; kh++) {
+                            int ih = oh * 2 - 1 + kh;
+                            if (ih < 0 || ih >= 4) continue;
+                            for (int kw = 0; kw < 3; kw++) {
+                                int iw = ow * 2 - 1 + kw;
+                                if (iw < 0 || iw >= 4) continue;
+                                expected += ((float *)t2[0].data)[((n * 2 + ci) * 4 + ih) * 4 + iw] *
+                                            ((float *)t2[1].data)[((co * 2 + ci) * 3 + kh) * 3 + kw];
+                            }
+                        }
+                    }
+                    float got = ((float *)t2[2].data)[((n * 3 + co) * 2 + oh) * 2 + ow];
+                    if (fabsf(got - expected) > 1e-5f) {
+                        eai_tensor_destroy(&t2[0]); eai_tensor_destroy(&t2[1]); eai_tensor_destroy(&t2[2]);
+                        FAIL("strided padded conv2d value mismatch"); goto cleanup1;
+                    }
+                }
+            }
+        }
+    }
+    eai_tensor_destroy(&t2[0]);
+    eai_tensor_destroy(&t2[1]);
+    eai_tensor_destroy(&t2[2]);
+    PASS();
+cleanup1:
+    eai_tensor_destroy(&t1[0]);
+    eai_tensor_destroy(&t1[1]);
+    eai_tensor_destroy(&t1[2]);
+}
+
+static void test_cpu_conv2d_refuses_invalid(void)
+{
+    TEST(cpu_conv2d_refuses_invalid);
+    ensure_cpu_registered();
+
+    int64_t si[] = {1, 1, 3, 3}, sw[] = {1, 1, 2, 2}, so[] = {1, 1, 2, 2}, sbad[] = {1, 1, 3, 3};
+    eai_tensor_t in, w, out, bad_out;
+    eai_tensor_create(&in, EAI_DTYPE_F32, si, 4);
+    eai_tensor_create(&w, EAI_DTYPE_F32, sw, 4);
+    eai_tensor_create(&out, EAI_DTYPE_F32, so, 4);
+    eai_tensor_create(&bad_out, EAI_DTYPE_F32, sbad, 4);
+
+    int in_idx[] = {0, 1}, out_idx[] = {2};
+    eai_tensor_t tensors[] = {in, w, out};
+
+    eai_kv_t bad_attrs[] = {
+        { .key = "stride", .value = "0" },
+        { .key = "padding", .value = "-1" },
+        { .key = "stride", .value = "2,x" },
+    };
+    for (size_t i = 0; i < sizeof(bad_attrs) / sizeof(bad_attrs[0]); i++) {
+        eai_op_t op = {
+            .type = EAI_OP_CONV2D, .input_count = 2, .output_count = 1,
+            .input_indices = in_idx, .output_indices = out_idx,
+            .attrs = &bad_attrs[i], .attr_count = 1,
+        };
+        eai_compute_graph_t g = { .ops = &op, .op_count = 1, .tensors = tensors, .tensor_count = 3 };
+        if (eai_accel_dispatch(&g) != EAI_ERR_INVALID) {
+            FAIL("expected INVALID for bad conv2d attr"); goto cleanup;
+        }
+    }
+
+    eai_tensor_t bad_t[] = {in, w, bad_out};
+    if (dispatch_binary(EAI_OP_CONV2D, bad_t, 3, 0, 1, 2) != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for conv2d output shape mismatch"); goto cleanup;
+    }
+
+    /* Output aliasing input must be refused. */
+    int64_t sk1[] = {1, 1, 1, 1};
+    eai_tensor_t k1;
+    eai_tensor_create(&k1, EAI_DTYPE_F32, sk1, 4);
+    eai_tensor_t alias_t[] = {in, k1};
+    int a_in[] = {0, 1}, a_out[] = {0};
+    eai_op_t a_op = {
+        .type = EAI_OP_CONV2D, .input_count = 2, .output_count = 1,
+        .input_indices = a_in, .output_indices = a_out,
+    };
+    eai_compute_graph_t g_alias = { .ops = &a_op, .op_count = 1, .tensors = alias_t, .tensor_count = 2 };
+    eai_status_t st = eai_accel_dispatch(&g_alias);
+    eai_tensor_destroy(&k1);
+    if (st != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for conv2d overlapping output"); goto cleanup;
+    }
+    PASS();
+cleanup:
+    eai_tensor_destroy(&in);
+    eai_tensor_destroy(&w);
+    eai_tensor_destroy(&out);
+    eai_tensor_destroy(&bad_out);
+}
+
+static void test_cpu_attention_and_causal(void)
+{
+    TEST(cpu_attention_and_causal);
+    ensure_cpu_registered();
+
+    /* 2D non-causal [2, 2]. */
+    int64_t s2[] = {2, 2};
+    eai_tensor_t q, k, v, out;
+    eai_tensor_create(&q, EAI_DTYPE_F32, s2, 2);
+    eai_tensor_create(&k, EAI_DTYPE_F32, s2, 2);
+    eai_tensor_create(&v, EAI_DTYPE_F32, s2, 2);
+    eai_tensor_create(&out, EAI_DTYPE_F32, s2, 2);
+    const float qk_vals[] = {1.0f, 0.0f, 0.0f, 1.0f};
+    const float v_vals[]  = {10.0f, 0.0f, 0.0f, 20.0f};
+    memcpy(q.data, qk_vals, sizeof(qk_vals));
+    memcpy(k.data, qk_vals, sizeof(qk_vals));
+    memcpy(v.data, v_vals, sizeof(v_vals));
+
+    int in3[] = {0, 1, 2}, out1[] = {3};
+    eai_op_t op = {
+        .type = EAI_OP_ATTENTION, .input_count = 3, .output_count = 1,
+        .input_indices = in3, .output_indices = out1,
+    };
+    eai_tensor_t t2[] = {q, k, v, out};
+    eai_compute_graph_t g = { .ops = &op, .op_count = 1, .tensors = t2, .tensor_count = 4 };
+    if (eai_accel_dispatch(&g) != EAI_OK) {
+        FAIL("2D attention failed"); goto cleanup;
+    }
+    float s_diag = 1.0f / sqrtf(2.0f);
+    float e_diag = expf(s_diag);
+    float w_self = e_diag / (e_diag + 1.0f);
+    float w_other = 1.0f / (e_diag + 1.0f);
+    if (fabsf(((float *)t2[3].data)[0] - 10.0f * w_self) > 1e-5f ||
+        fabsf(((float *)t2[3].data)[1] - 20.0f * w_other) > 1e-5f ||
+        fabsf(((float *)t2[3].data)[2] - 10.0f * w_other) > 1e-5f ||
+        fabsf(((float *)t2[3].data)[3] - 20.0f * w_self) > 1e-5f) {
+        FAIL("wrong 2D attention weights"); goto cleanup;
+    }
+
+    /* Causal 3D [2, 3, 2]: row q=0 only attends to k=0 so out[b,0,:] == V[b,0,:]. */
+    int64_t s3[] = {2, 3, 2};
+    eai_tensor_t qb, kb, vb, ob;
+    eai_tensor_create(&qb, EAI_DTYPE_F32, s3, 3);
+    eai_tensor_create(&kb, EAI_DTYPE_F32, s3, 3);
+    eai_tensor_create(&vb, EAI_DTYPE_F32, s3, 3);
+    eai_tensor_create(&ob, EAI_DTYPE_F32, s3, 3);
+    for (int i = 0; i < 12; i++) {
+        ((float *)qb.data)[i] = 0.5f * (float)((i % 3) + 1);
+        ((float *)kb.data)[i] = 0.25f * (float)((i % 4) + 1);
+        ((float *)vb.data)[i] = (float)(i + 100);
+    }
+    eai_kv_t causal_attr = { .key = "causal", .value = "true" };
+    eai_op_t op_c = {
+        .type = EAI_OP_ATTENTION, .input_count = 3, .output_count = 1,
+        .input_indices = in3, .output_indices = out1,
+        .attrs = &causal_attr, .attr_count = 1,
+    };
+    eai_tensor_t t3[] = {qb, kb, vb, ob};
+    eai_compute_graph_t g_c = { .ops = &op_c, .op_count = 1, .tensors = t3, .tensor_count = 4 };
+    eai_status_t st = eai_accel_dispatch(&g_c);
+    if (st == EAI_OK) {
+        for (int b = 0; b < 2; b++) {
+            for (int d = 0; d < 2; d++) {
+                float got = ((float *)t3[3].data)[b * 6 + d];
+                float want = ((float *)t3[2].data)[b * 6 + d];
+                if (fabsf(got - want) > 1e-5f) st = EAI_ERR_INVALID;
+            }
+        }
+    }
+    eai_tensor_destroy(&qb); eai_tensor_destroy(&kb);
+    eai_tensor_destroy(&vb); eai_tensor_destroy(&ob);
+    if (st != EAI_OK) { FAIL("causal batched attention check failed"); goto cleanup; }
+
+    /* Skv > 256 exercises heap scratch allocation cleanly. */
+    int64_t sq_l[] = {1, 2}, sk_l[] = {300, 2}, sv_l[] = {300, 2};
+    eai_tensor_t ql, kl, vl, ol;
+    eai_tensor_create(&ql, EAI_DTYPE_F32, sq_l, 2);
+    eai_tensor_create(&kl, EAI_DTYPE_F32, sk_l, 2);
+    eai_tensor_create(&vl, EAI_DTYPE_F32, sv_l, 2);
+    eai_tensor_create(&ol, EAI_DTYPE_F32, sq_l, 2);
+    for (int i = 0; i < 300; i++) {
+        ((float *)vl.data)[i * 2] = 3.0f;
+        ((float *)vl.data)[i * 2 + 1] = -2.0f;
+    }
+    eai_tensor_t tl[] = {ql, kl, vl, ol};
+    eai_compute_graph_t gl = { .ops = &op, .op_count = 1, .tensors = tl, .tensor_count = 4 };
+    st = eai_accel_dispatch(&gl);
+    if (st == EAI_OK &&
+        (fabsf(((float *)tl[3].data)[0] - 3.0f) > 1e-4f ||
+         fabsf(((float *)tl[3].data)[1] - (-2.0f)) > 1e-4f)) {
+        st = EAI_ERR_INVALID;
+    }
+    eai_tensor_destroy(&ql); eai_tensor_destroy(&kl);
+    eai_tensor_destroy(&vl); eai_tensor_destroy(&ol);
+    if (st != EAI_OK) { FAIL("long-seq attention failed"); goto cleanup; }
+
+    PASS();
+cleanup:
+    eai_tensor_destroy(&q);
+    eai_tensor_destroy(&k);
+    eai_tensor_destroy(&v);
+    eai_tensor_destroy(&out);
+}
+
+static void test_cpu_attention_refuses_invalid(void)
+{
+    TEST(cpu_attention_refuses_invalid);
+    ensure_cpu_registered();
+
+    int64_t s_q[] = {2, 2}, s_kbad_d[] = {2, 3}, s_vbad_s[] = {3, 2};
+    eai_tensor_t q, k, v, out, k_bad, v_bad;
+    eai_tensor_create(&q, EAI_DTYPE_F32, s_q, 2);
+    eai_tensor_create(&k, EAI_DTYPE_F32, s_q, 2);
+    eai_tensor_create(&v, EAI_DTYPE_F32, s_q, 2);
+    eai_tensor_create(&out, EAI_DTYPE_F32, s_q, 2);
+    eai_tensor_create(&k_bad, EAI_DTYPE_F32, s_kbad_d, 2);
+    eai_tensor_create(&v_bad, EAI_DTYPE_F32, s_vbad_s, 2);
+
+    int in3[] = {0, 1, 2}, out1[] = {3};
+    eai_tensor_t t_kd[] = {q, k_bad, v, out};
+    eai_op_t op = {
+        .type = EAI_OP_ATTENTION, .input_count = 3, .output_count = 1,
+        .input_indices = in3, .output_indices = out1,
+    };
+    eai_compute_graph_t g = { .ops = &op, .op_count = 1, .tensors = t_kd, .tensor_count = 4 };
+    if (eai_accel_dispatch(&g) != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for K dim mismatch"); goto cleanup;
+    }
+
+    eai_tensor_t t_vs[] = {q, k, v_bad, out};
+    g.tensors = t_vs;
+    if (eai_accel_dispatch(&g) != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for V seq mismatch"); goto cleanup;
+    }
+
+    eai_kv_t bad_causal = { .key = "causal", .value = "maybe" };
+    eai_op_t op_bc = {
+        .type = EAI_OP_ATTENTION, .input_count = 3, .output_count = 1,
+        .input_indices = in3, .output_indices = out1,
+        .attrs = &bad_causal, .attr_count = 1,
+    };
+    eai_tensor_t t_ok[] = {q, k, v, out};
+    g.ops = &op_bc;
+    g.tensors = t_ok;
+    if (eai_accel_dispatch(&g) != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for malformed causal attr"); goto cleanup;
+    }
+
+    /* Output aliasing Q must fail. */
+    int out_alias[] = {0};
+    op.output_indices = out_alias;
+    g.ops = &op;
+    if (eai_accel_dispatch(&g) != EAI_ERR_INVALID) {
+        FAIL("expected INVALID for attention output aliasing Q"); goto cleanup;
+    }
+    PASS();
+cleanup:
+    eai_tensor_destroy(&q); eai_tensor_destroy(&k);
+    eai_tensor_destroy(&v); eai_tensor_destroy(&out);
+    eai_tensor_destroy(&k_bad); eai_tensor_destroy(&v_bad);
+}
+
+static void test_cpu_multiop_pipeline(void)
+{
+    TEST(cpu_multiop_pipeline);
+    ensure_cpu_registered();
+
+    /* Graph: EMBEDDING -> RESHAPE -> ATTENTION -> RELU.
+     * Table [2, 2], ids [2], emb [2, 2] -> reshape [1, 2, 2]
+     * -> attention(Q=reshaped, K=reshaped, V=reshaped) -> relu. */
+    int64_t s_tbl[] = {2, 2}, s_ids[] = {2}, s_2d[] = {2, 2}, s_3d[] = {1, 2, 2};
+    eai_tensor_t tbl, ids, emb, rsh, att, rel;
+    eai_tensor_create(&tbl, EAI_DTYPE_F32, s_tbl, 2);
+    eai_tensor_create(&ids, EAI_DTYPE_INT32, s_ids, 1);
+    eai_tensor_create(&emb, EAI_DTYPE_F32, s_2d, 2);
+    eai_tensor_create(&rsh, EAI_DTYPE_F32, s_3d, 3);
+    eai_tensor_create(&att, EAI_DTYPE_F32, s_3d, 3);
+    eai_tensor_create(&rel, EAI_DTYPE_F32, s_3d, 3);
+
+    ((float *)tbl.data)[0] = 2.0f; ((float *)tbl.data)[1] = -4.0f;
+    ((float *)tbl.data)[2] = 0.0f; ((float *)tbl.data)[3] = 2.0f;
+    ((int32_t *)ids.data)[0] = 0;
+    ((int32_t *)ids.data)[1] = 1;
+
+    int i0[] = {0, 1}, o0[] = {2};
+    int i1[] = {2},    o1[] = {3};
+    int i2[] = {3, 3, 3}, o2[] = {4};
+    int i3[] = {4},    o3[] = {5};
+    eai_op_t ops[] = {
+        { .type = EAI_OP_EMBEDDING, .input_count = 2, .output_count = 1,
+          .input_indices = i0, .output_indices = o0 },
+        { .type = EAI_OP_RESHAPE, .input_count = 1, .output_count = 1,
+          .input_indices = i1, .output_indices = o1 },
+        { .type = EAI_OP_ATTENTION, .input_count = 3, .output_count = 1,
+          .input_indices = i2, .output_indices = o2 },
+        { .type = EAI_OP_RELU, .input_count = 1, .output_count = 1,
+          .input_indices = i3, .output_indices = o3 },
+    };
+    eai_tensor_t tensors[] = {tbl, ids, emb, rsh, att, rel};
+    eai_compute_graph_t g = { .ops = ops, .op_count = 4, .tensors = tensors, .tensor_count = 6 };
+    if (eai_accel_dispatch(&g) != EAI_OK) {
+        FAIL("multiop pipeline failed"); goto cleanup;
+    }
+    /* Every RELU output must be >= 0 and non-trivial. */
+    for (int i = 0; i < 4; i++) {
+        if (((float *)tensors[5].data)[i] < 0.0f) {
+            FAIL("negative value after RELU"); goto cleanup;
+        }
+    }
+    PASS();
+cleanup:
+    for (int i = 0; i < 6; i++) eai_tensor_destroy(&tensors[i]);
+}
+
+/* Regression test: op 0 overwrites a buffer aliased by EMBEDDING's INT32 index
+ * tensor after cpu_check_graph() already passed with in-bounds initial indices. */
+static void test_cpu_embedding_aliasing_midgraph_refuses_oob(void)
+{
+    TEST(cpu_embedding_aliasing_midgraph_refuses_oob);
+    ensure_cpu_registered();
+
+    int64_t s2[] = {2}, s_tbl[] = {4, 2}, s_out[] = {2, 2};
+    eai_tensor_t src, tbl, emb_out;
+    eai_tensor_create(&src, EAI_DTYPE_F32, s2, 1);
+    eai_tensor_create(&tbl, EAI_DTYPE_F32, s_tbl, 2);
+    eai_tensor_create(&emb_out, EAI_DTYPE_F32, s_out, 2);
+
+    int32_t shared_buf[2] = {1, 2};
+    int32_t oob = 1000000;
+    float oob_bits = 0.0f;
+    memcpy(&oob_bits, &oob, sizeof(oob));
+    ((float *)src.data)[0] = oob_bits;
+    ((float *)src.data)[1] = oob_bits;
+    for (int i = 0; i < 4; i++) ((float *)emb_out.data)[i] = -5.0f;
+
+    eai_tensor_t rsh_out = {
+        .dtype = EAI_DTYPE_F32, .ndim = 1, .shape = {2}, .strides = {1},
+        .data = shared_buf, .data_size = sizeof(shared_buf), .owns_data = false,
+    };
+    eai_tensor_t ids = {
+        .dtype = EAI_DTYPE_INT32, .ndim = 1, .shape = {2}, .strides = {1},
+        .data = shared_buf, .data_size = sizeof(shared_buf), .owns_data = false,
+    };
+
+    int i0[] = {0}, o0[] = {1};
+    int i1[] = {2, 3}, o1[] = {4};
+    eai_op_t ops[] = {
+        { .type = EAI_OP_RESHAPE, .input_count = 1, .output_count = 1,
+          .input_indices = i0, .output_indices = o0 },
+        { .type = EAI_OP_EMBEDDING, .input_count = 2, .output_count = 1,
+          .input_indices = i1, .output_indices = o1 },
+    };
+    eai_tensor_t tensors[] = {src, rsh_out, tbl, ids, emb_out};
+    eai_compute_graph_t g = { .ops = ops, .op_count = 2, .tensors = tensors, .tensor_count = 5 };
+
+    if (eai_accel_dispatch(&g) != EAI_ERR_INVALID) {
+        FAIL("expected INVALID when prior op mutates embedding index out of range"); goto cleanup;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (((float *)emb_out.data)[i] != -5.0f) {
+            FAIL("out-of-bounds embedding wrote output"); goto cleanup;
+        }
+    }
+    PASS();
+cleanup:
+    eai_tensor_destroy(&src);
+    eai_tensor_destroy(&tbl);
+    eai_tensor_destroy(&emb_out);
+}
+
 int main(void)
 {
     printf("=== EAI Accel Backend Tests (Comprehensive) ===\n\n");
@@ -1276,6 +1996,18 @@ int main(void)
     test_cpu_still_runs_well_formed_graphs();
     test_cpu_refuses_strided_view();
     test_cpu_allows_contiguous_view();
+    test_cpu_reshape();
+    test_cpu_reshape_inplace_and_errors();
+    test_cpu_transpose_2d_and_3d();
+    test_cpu_transpose_refuses_invalid();
+    test_cpu_embedding();
+    test_cpu_embedding_refuses_invalid();
+    test_cpu_conv2d();
+    test_cpu_conv2d_refuses_invalid();
+    test_cpu_attention_and_causal();
+    test_cpu_attention_refuses_invalid();
+    test_cpu_multiop_pipeline();
+    test_cpu_embedding_aliasing_midgraph_refuses_oob();
     test_graph_destroy_null();
     test_graph_destroy_empty();
 
