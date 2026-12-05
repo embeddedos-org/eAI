@@ -243,6 +243,34 @@ static bool cpu_parse_bool_attr(const eai_op_t *op, const char *key, bool def, b
     return false;
 }
 
+typedef struct {
+    int  stride_h;
+    int  stride_w;
+    int  pad_h;
+    int  pad_w;
+    int  perm[EAI_TENSOR_MAX_DIMS];
+    bool causal;
+} cpu_op_attrs_t;
+
+static bool cpu_parse_op_attrs(const eai_op_t *op, int in0_ndim, cpu_op_attrs_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->stride_h = 1;
+    out->stride_w = 1;
+
+    switch (op->type) {
+        case EAI_OP_TRANSPOSE:
+            return cpu_parse_perm_attr(op, in0_ndim, out->perm);
+        case EAI_OP_CONV2D:
+            return cpu_parse_pair_attr(op, "stride", 1, 1, 1, &out->stride_h, &out->stride_w) &&
+                   cpu_parse_pair_attr(op, "padding", 0, 0, 0, &out->pad_h, &out->pad_w);
+        case EAI_OP_ATTENTION:
+            return cpu_parse_bool_attr(op, "causal", false, &out->causal);
+        default:
+            return true;
+    }
+}
+
 static void cpu_conv2d_f32(const eai_tensor_t *in_t, const eai_tensor_t *w_t,
                            eai_tensor_t *out_t, int sh, int sw, int ph, int pw)
 {
@@ -284,18 +312,22 @@ static void cpu_conv2d_f32(const eai_tensor_t *in_t, const eai_tensor_t *w_t,
     }
 }
 
-static void cpu_embedding_f32(const eai_tensor_t *table_t, const eai_tensor_t *idx_t,
-                              eai_tensor_t *out_t, int n_idx)
+static eai_status_t cpu_embedding_f32(const eai_tensor_t *table_t, const eai_tensor_t *idx_t,
+                                      eai_tensor_t *out_t, int n_idx)
 {
     const float *table = (const float *)table_t->data;
     const int32_t *ids = (const int32_t *)idx_t->data;
     float *out = (float *)out_t->data;
+    int64_t vocab = table_t->shape[0];
     size_t dim = (size_t)table_t->shape[1];
 
     for (int i = 0; i < n_idx; i++) {
-        size_t row = (size_t)ids[i];
-        memcpy(out + (size_t)i * dim, table + row * dim, dim * sizeof(float));
+        int32_t id = ids[i];
+        if (id < 0 || (int64_t)id >= vocab)
+            return EAI_ERR_INVALID;
+        memcpy(out + (size_t)i * dim, table + (size_t)id * dim, dim * sizeof(float));
     }
+    return EAI_OK;
 }
 
 static void cpu_transpose_f32(const eai_tensor_t *in_t, eai_tensor_t *out_t,
@@ -572,13 +604,13 @@ static eai_status_t cpu_check_op_shapes(const eai_compute_graph_t *graph,
                 return EAI_ERR_INVALID;
             return EAI_OK;
         case EAI_OP_TRANSPOSE: {
-            int perm[EAI_TENSOR_MAX_DIMS];
-            if (!cpu_parse_perm_attr(op, in0->ndim, perm))
+            cpu_op_attrs_t attrs;
+            if (!cpu_parse_op_attrs(op, in0->ndim, &attrs))
                 return EAI_ERR_INVALID;
             if (out->ndim != in0->ndim)
                 return EAI_ERR_INVALID;
             for (int d = 0; d < in0->ndim; d++) {
-                if (out->shape[d] != in0->shape[perm[d]])
+                if (out->shape[d] != in0->shape[attrs.perm[d]])
                     return EAI_ERR_INVALID;
             }
             if (cpu_ranges_overlap(out, in0))
@@ -620,19 +652,17 @@ static eai_status_t cpu_check_op_shapes(const eai_compute_graph_t *graph,
                 out->shape[1] != w->shape[0])
                 return EAI_ERR_INVALID;
 
-            int sh = 1, sw = 1, ph = 0, pw = 0;
-            if (!cpu_parse_pair_attr(op, "stride", 1, 1, 1, &sh, &sw))
-                return EAI_ERR_INVALID;
-            if (!cpu_parse_pair_attr(op, "padding", 0, 0, 0, &ph, &pw))
+            cpu_op_attrs_t attrs;
+            if (!cpu_parse_op_attrs(op, in0->ndim, &attrs))
                 return EAI_ERR_INVALID;
 
-            int64_t h_padded = in0->shape[2] + 2 * (int64_t)ph;
-            int64_t w_padded = in0->shape[3] + 2 * (int64_t)pw;
+            int64_t h_padded = in0->shape[2] + 2 * (int64_t)attrs.pad_h;
+            int64_t w_padded = in0->shape[3] + 2 * (int64_t)attrs.pad_w;
             if (h_padded < w->shape[2] || w_padded < w->shape[3])
                 return EAI_ERR_INVALID;
 
-            int64_t exp_h = (h_padded - w->shape[2]) / sh + 1;
-            int64_t exp_w = (w_padded - w->shape[3]) / sw + 1;
+            int64_t exp_h = (h_padded - w->shape[2]) / attrs.stride_h + 1;
+            int64_t exp_w = (w_padded - w->shape[3]) / attrs.stride_w + 1;
             if (out->shape[2] != exp_h || out->shape[3] != exp_w)
                 return EAI_ERR_INVALID;
             if (cpu_ranges_overlap(out, in0) || cpu_ranges_overlap(out, w))
@@ -662,8 +692,8 @@ static eai_status_t cpu_check_op_shapes(const eai_compute_graph_t *graph,
                 out->shape[sq_ax] != in0->shape[sq_ax] ||
                 out->shape[d_ax] != v->shape[d_ax])
                 return EAI_ERR_INVALID;
-            bool causal = false;
-            if (!cpu_parse_bool_attr(op, "causal", false, &causal))
+            cpu_op_attrs_t attrs;
+            if (!cpu_parse_op_attrs(op, in0->ndim, &attrs))
                 return EAI_ERR_INVALID;
             if (cpu_ranges_overlap(out, in0) ||
                 cpu_ranges_overlap(out, k) ||
@@ -677,8 +707,11 @@ static eai_status_t cpu_check_op_shapes(const eai_compute_graph_t *graph,
     }
 }
 
-/* Check the whole graph before any kernel runs, so a graph that is refused
- * has had none of its tensors written. */
+/* Check the whole graph for structural, metadata, and initial-content errors
+ * before any kernel runs. Graph refusal is atomic for structural/metadata
+ * violations (and static index checks); runtime checks inside kernels
+ * (dynamic embedding index mutations or attention scratch OOM) still fail
+ * safely when reached. */
 static eai_status_t cpu_check_graph(const eai_compute_graph_t *graph)
 {
     for (int i = 0; i < graph->op_count; i++) {
@@ -786,28 +819,29 @@ static eai_status_t cpu_execute(eai_accel_backend_t *backend, const eai_compute_
             case EAI_OP_TRANSPOSE: {
                 eai_tensor_t *in = &graph->tensors[op->input_indices[0]];
                 eai_tensor_t *out = &graph->tensors[op->output_indices[0]];
-                int perm[EAI_TENSOR_MAX_DIMS];
-                if (!cpu_parse_perm_attr(op, in->ndim, perm))
+                cpu_op_attrs_t attrs;
+                if (!cpu_parse_op_attrs(op, in->ndim, &attrs))
                     return EAI_ERR_INVALID;
-                cpu_transpose_f32(in, out, perm, (int)eai_tensor_numel(out));
+                cpu_transpose_f32(in, out, attrs.perm, (int)eai_tensor_numel(out));
                 break;
             }
             case EAI_OP_EMBEDDING: {
                 eai_tensor_t *table = &graph->tensors[op->input_indices[0]];
                 eai_tensor_t *idx = &graph->tensors[op->input_indices[1]];
                 eai_tensor_t *out = &graph->tensors[op->output_indices[0]];
-                cpu_embedding_f32(table, idx, out, (int)eai_tensor_numel(idx));
+                eai_status_t st = cpu_embedding_f32(table, idx, out, (int)eai_tensor_numel(idx));
+                if (st != EAI_OK) return st;
                 break;
             }
             case EAI_OP_CONV2D: {
                 eai_tensor_t *in = &graph->tensors[op->input_indices[0]];
                 eai_tensor_t *w = &graph->tensors[op->input_indices[1]];
                 eai_tensor_t *out = &graph->tensors[op->output_indices[0]];
-                int sh = 1, sw = 1, ph = 0, pw = 0;
-                if (!cpu_parse_pair_attr(op, "stride", 1, 1, 1, &sh, &sw) ||
-                    !cpu_parse_pair_attr(op, "padding", 0, 0, 0, &ph, &pw))
+                cpu_op_attrs_t attrs;
+                if (!cpu_parse_op_attrs(op, in->ndim, &attrs))
                     return EAI_ERR_INVALID;
-                cpu_conv2d_f32(in, w, out, sh, sw, ph, pw);
+                cpu_conv2d_f32(in, w, out, attrs.stride_h, attrs.stride_w,
+                               attrs.pad_h, attrs.pad_w);
                 break;
             }
             case EAI_OP_ATTENTION: {
@@ -815,10 +849,10 @@ static eai_status_t cpu_execute(eai_accel_backend_t *backend, const eai_compute_
                 eai_tensor_t *k = &graph->tensors[op->input_indices[1]];
                 eai_tensor_t *v = &graph->tensors[op->input_indices[2]];
                 eai_tensor_t *out = &graph->tensors[op->output_indices[0]];
-                bool causal = false;
-                if (!cpu_parse_bool_attr(op, "causal", false, &causal))
+                cpu_op_attrs_t attrs;
+                if (!cpu_parse_op_attrs(op, q->ndim, &attrs))
                     return EAI_ERR_INVALID;
-                eai_status_t st = cpu_attention_f32(q, k, v, out, causal);
+                eai_status_t st = cpu_attention_f32(q, k, v, out, attrs.causal);
                 if (st != EAI_OK) return st;
                 break;
             }

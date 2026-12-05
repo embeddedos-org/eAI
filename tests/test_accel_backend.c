@@ -1893,6 +1893,62 @@ cleanup:
     for (int i = 0; i < 6; i++) eai_tensor_destroy(&tensors[i]);
 }
 
+/* Regression test: op 0 overwrites a buffer aliased by EMBEDDING's INT32 index
+ * tensor after cpu_check_graph() already passed with in-bounds initial indices. */
+static void test_cpu_embedding_aliasing_midgraph_refuses_oob(void)
+{
+    TEST(cpu_embedding_aliasing_midgraph_refuses_oob);
+    ensure_cpu_registered();
+
+    int64_t s2[] = {2}, s_tbl[] = {4, 2}, s_out[] = {2, 2};
+    eai_tensor_t src, tbl, emb_out;
+    eai_tensor_create(&src, EAI_DTYPE_F32, s2, 1);
+    eai_tensor_create(&tbl, EAI_DTYPE_F32, s_tbl, 2);
+    eai_tensor_create(&emb_out, EAI_DTYPE_F32, s_out, 2);
+
+    int32_t shared_buf[2] = {1, 2};
+    int32_t oob = 1000000;
+    float oob_bits = 0.0f;
+    memcpy(&oob_bits, &oob, sizeof(oob));
+    ((float *)src.data)[0] = oob_bits;
+    ((float *)src.data)[1] = oob_bits;
+    for (int i = 0; i < 4; i++) ((float *)emb_out.data)[i] = -5.0f;
+
+    eai_tensor_t rsh_out = {
+        .dtype = EAI_DTYPE_F32, .ndim = 1, .shape = {2}, .strides = {1},
+        .data = shared_buf, .data_size = sizeof(shared_buf), .owns_data = false,
+    };
+    eai_tensor_t ids = {
+        .dtype = EAI_DTYPE_INT32, .ndim = 1, .shape = {2}, .strides = {1},
+        .data = shared_buf, .data_size = sizeof(shared_buf), .owns_data = false,
+    };
+
+    int i0[] = {0}, o0[] = {1};
+    int i1[] = {2, 3}, o1[] = {4};
+    eai_op_t ops[] = {
+        { .type = EAI_OP_RESHAPE, .input_count = 1, .output_count = 1,
+          .input_indices = i0, .output_indices = o0 },
+        { .type = EAI_OP_EMBEDDING, .input_count = 2, .output_count = 1,
+          .input_indices = i1, .output_indices = o1 },
+    };
+    eai_tensor_t tensors[] = {src, rsh_out, tbl, ids, emb_out};
+    eai_compute_graph_t g = { .ops = ops, .op_count = 2, .tensors = tensors, .tensor_count = 5 };
+
+    if (eai_accel_dispatch(&g) != EAI_ERR_INVALID) {
+        FAIL("expected INVALID when prior op mutates embedding index out of range"); goto cleanup;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (((float *)emb_out.data)[i] != -5.0f) {
+            FAIL("out-of-bounds embedding wrote output"); goto cleanup;
+        }
+    }
+    PASS();
+cleanup:
+    eai_tensor_destroy(&src);
+    eai_tensor_destroy(&tbl);
+    eai_tensor_destroy(&emb_out);
+}
+
 int main(void)
 {
     printf("=== EAI Accel Backend Tests (Comprehensive) ===\n\n");
@@ -1951,6 +2007,7 @@ int main(void)
     test_cpu_attention_and_causal();
     test_cpu_attention_refuses_invalid();
     test_cpu_multiop_pipeline();
+    test_cpu_embedding_aliasing_midgraph_refuses_oob();
     test_graph_destroy_null();
     test_graph_destroy_empty();
 
