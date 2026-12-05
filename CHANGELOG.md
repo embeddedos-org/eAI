@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- `framework/connector_modbus`: Read `resp_len - 1` PDU bytes after the 7-byte MBAP header in `modbus_read` and `modbus_write`, add null-argument guards to both operations, and configure socket receive/send timeouts (`timeout_ms`, default 5000 ms). (#137)
+
+### Changed
+- `framework/connector_modbus`: Malformed MBAP headers (`resp_len` outside `[2, 254]`, mismatched transaction/protocol/unit IDs) and malformed or truncated PDUs now return `EAI_ERR_PROTOCOL` (previously `EAI_ERR_INVALID` for `resp_len > 253` and `EAI_OK` on truncated/mismatched frames). Callers handling malformed Modbus frames should match `EAI_ERR_PROTOCOL` alongside `EAI_ERR_INVALID` (which remains the status for Modbus device exception responses).
+
 ## [3.0.1] - 2026-05-16
 
 ### Production Release — Unified EmbeddedOS-org v3.0.1
