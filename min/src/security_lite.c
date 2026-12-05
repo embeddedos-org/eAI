@@ -9,7 +9,12 @@
 #include <string.h>
 #include <time.h>
 #include <stdio.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -69,7 +74,13 @@ eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec) {
      * 3. Runtime binary integrity
      *
      * On hosted platforms (Linux/Windows), verify process integrity
-     * via /proc/self/exe hash or equivalent. */
+     * via /proc/self/exe hash or equivalent.
+     *
+     * Fail-closed contract (issue #123): a check that cannot be
+     * performed refuses, never permits. Tamper evidence (e.g. a
+     * debugger attached) and an unverifiable boot chain return
+     * EAI_ERR_PERMISSION; a platform with no verification backend
+     * returns EAI_ERR_NOT_IMPLEMENTED. */
 
     bool boot_ok = true;
 
@@ -95,7 +106,18 @@ eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec) {
     char module_path[260] = {0};
     if (GetModuleFileNameA(NULL, module_path, sizeof(module_path)) > 0) {
         EAI_LOG_DEBUG(MOD, "executable path: %s", module_path);
+    } else {
+        EAI_LOG_ERROR(MOD, "cannot read executable path, boot chain unverifiable");
+        boot_ok = false;
     }
+#else
+    /* No boot verification backend on this platform: fail closed instead
+     * of reporting success for a check that never ran. */
+    EAI_LOG_ERROR(MOD, "no boot verification backend for this platform");
+    eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
+                      "boot verification not implemented on this platform");
+    sec->violations++;
+    return EAI_ERR_NOT_IMPLEMENTED;
 #endif
 
     /* Check that we're not running under a debugger (anti-tamper) */
@@ -104,19 +126,41 @@ eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec) {
         FILE *f = fopen("/proc/self/status", "r");
         if (f) {
             char line[256];
+            bool tracer_found = false;
             while (fgets(line, sizeof(line), f)) {
                 if (strncmp(line, "TracerPid:", 10) == 0) {
+                    tracer_found = true;
                     int tracer_pid = atoi(line + 10);
                     if (tracer_pid != 0) {
-                        EAI_LOG_WARN(MOD, "process is being traced (pid=%d)", tracer_pid);
-                        /* Don't fail — just log for audit trail */
+                        /* Fail closed: a traced process is tamper evidence,
+                         * not a warning to log and ignore. boot_ok = false
+                         * makes the function refuse below (the shared
+                         * failure path records the violation). */
+                        EAI_LOG_ERROR(MOD, "process is being traced (pid=%d)", tracer_pid);
                         eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
                                           "debugger detected during boot verification");
+                        boot_ok = false;
                     }
                     break;
                 }
             }
             fclose(f);
+            if (!tracer_found) {
+                /* Fail closed: no TracerPid line means the check could not
+                 * be performed (truncated status or read error) -- an
+                 * unverifiable process is refused, never permitted. */
+                EAI_LOG_ERROR(MOD, "TracerPid not found in /proc/self/status, boot chain unverifiable");
+                eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
+                                  "TracerPid check inconclusive during boot verification");
+                boot_ok = false;
+            }
+        } else {
+            /* Fail closed: /proc/self/status could not be opened (e.g. fd
+             * exhaustion), so the anti-tamper check cannot run. */
+            EAI_LOG_ERROR(MOD, "cannot open /proc/self/status, boot chain unverifiable");
+            eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
+                              "TracerPid check unavailable during boot verification");
+            boot_ok = false;
         }
     }
 #endif
@@ -152,12 +196,15 @@ eai_status_t eai_min_sec_verify_model(eai_min_security_lite_t *sec,
         return EAI_OK;
     }
 
-    EAI_LOG_WARN(MOD, "no hash provided, model loaded without verification");
+    /* Fail closed: without an expected hash the model cannot be
+     * verified, so loading it is refused rather than allowed with a
+     * warning. */
+    EAI_LOG_ERROR(MOD, "no hash provided, refusing unverified model");
     sec->model_verified = false;
     eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
-                      "model loaded without hash verification");
+                      "model load refused: no hash verification");
     sec->violations++;
-    return EAI_OK;
+    return EAI_ERR_PERMISSION;
 }
 
 static bool str_contains_ci(const char *haystack, const char *needle) {

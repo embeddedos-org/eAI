@@ -8,6 +8,15 @@
 #include "eai/common.h"
 #include "eai_min/eai_min.h"
 
+#ifdef __linux__
+#include <signal.h>
+#include <sys/ptrace.h>
+#include <sys/resource.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
 #define PASS() do { tests_passed++; printf("[PASS]\n"); } while(0)
@@ -493,6 +502,172 @@ static void test_agent_unknown_tool_failure_reaches_model(void)
     PASS();
 }
 
+/* Issue #123: security_lite must fail closed. A security check that cannot
+ * be performed must refuse, never permit. */
+
+static void test_sec_verify_model_no_hash_fails_closed(void)
+{
+    TEST(sec_verify_model_no_hash_fails_closed);
+    eai_min_security_lite_t sec;
+    eai_min_sec_init(&sec, NULL);
+
+    /* No expected hash: the model cannot be verified, so loading it must
+     * be refused -- not allowed with a warning. */
+    if (eai_min_sec_verify_model(&sec, "model.gguf", NULL) != EAI_ERR_PERMISSION) {
+        FAIL("verify_model with NULL hash returned OK (fail-open)");
+        return;
+    }
+    if (sec.model_verified) {
+        FAIL("model marked verified without a hash");
+        return;
+    }
+    if (sec.violations == 0) {
+        FAIL("unverified model load was not recorded as a violation");
+        return;
+    }
+    PASS();
+}
+
+static void test_sec_verify_model_empty_hash_fails_closed(void)
+{
+    TEST(sec_verify_model_empty_hash_fails_closed);
+    eai_min_security_lite_t sec;
+    eai_min_sec_init(&sec, NULL);
+
+    if (eai_min_sec_verify_model(&sec, "model.gguf", "") != EAI_ERR_PERMISSION) {
+        FAIL("verify_model with empty hash returned OK (fail-open)");
+        return;
+    }
+    if (sec.model_verified) {
+        FAIL("model marked verified with an empty hash");
+        return;
+    }
+    PASS();
+}
+
+static void test_sec_verify_boot_passes_when_untraced(void)
+{
+    TEST(sec_verify_boot_passes_when_untraced);
+    eai_min_security_lite_t sec;
+    eai_min_sec_init(&sec, NULL);
+
+#if defined(__linux__) || defined(_WIN32)
+    /* Platforms with a verification backend: an untraced process passes. */
+    if (eai_min_sec_verify_boot(&sec) != EAI_OK) {
+        FAIL("verify_boot failed on an untraced process");
+        return;
+    }
+    if (!sec.boot_verified) {
+        FAIL("boot not marked verified after a passing check");
+        return;
+    }
+#else
+    /* No verification backend on this platform: the fail-closed contract
+     * (#123) refuses with EAI_ERR_NOT_IMPLEMENTED instead of reporting
+     * success for a check that never ran. */
+    if (eai_min_sec_verify_boot(&sec) != EAI_ERR_NOT_IMPLEMENTED) {
+        FAIL("verify_boot did not refuse on a platform with no backend");
+        return;
+    }
+    if (sec.boot_verified) {
+        FAIL("boot marked verified on a platform with no backend");
+        return;
+    }
+#endif
+    PASS();
+}
+
+#ifdef __linux__
+/* A process running under a debugger must fail boot verification (#123):
+ * TracerPid != 0 is tamper evidence, not a warning to log and ignore.
+ * The child ptraces itself so its TracerPid is non-zero while it runs the
+ * check; exit 2 means the sandbox refused the trace, so the parent treats
+ * the case as skipped rather than failed. */
+static void test_sec_verify_boot_traced_fails_closed(void)
+{
+    TEST(sec_verify_boot_traced_fails_closed);
+    pid_t pid = fork();
+    if (pid < 0) { FAIL("fork failed"); return; }
+    if (pid == 0) {
+        /* Child: become traced, stop so the parent attaches, then run the
+         * check while TracerPid is non-zero. */
+        if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0) _exit(2);
+        raise(SIGSTOP);
+        /* Confirm the tracer is attached before running the check. */
+        FILE *f = fopen("/proc/self/status", "r");
+        int traced = 0;
+        if (f) {
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+                if (strncmp(line, "TracerPid:", 10) == 0) {
+                    traced = atoi(line + 10) != 0;
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        if (!traced) _exit(2);
+        eai_min_security_lite_t sec;
+        eai_min_sec_init(&sec, NULL);
+        _exit(eai_min_sec_verify_boot(&sec) == EAI_OK ? 1 : 0);
+    }
+    int status = 0;
+    /* First waitpid returns when the child stops on SIGSTOP; resume it,
+     * then wait for its exit. */
+    if (waitpid(pid, &status, 0) < 0) { FAIL("waitpid failed"); return; }
+    if (WIFSTOPPED(status)) {
+        ptrace(PTRACE_CONT, pid, NULL, NULL);
+        if (waitpid(pid, &status, 0) < 0) { FAIL("waitpid failed"); return; }
+    }
+    if (!WIFEXITED(status)) { FAIL("traced child did not exit normally"); return; }
+    if (WEXITSTATUS(status) == 2) {
+        printf("(skipped: tracer refused) ");
+        PASS();
+        return;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        FAIL("verify_boot returned OK while the process was traced (fail-open)");
+        return;
+    }
+    PASS();
+}
+
+/* A boot check that cannot read /proc/self/status must refuse (#123):
+ * with no file descriptors available fopen fails, so the TracerPid check
+ * cannot run -- fail closed, never permit. The child drops its fd limit
+ * to zero (RLIMIT_NOFILE) so fopen fails with EMFILE; exit 2 means the
+ * limit could not be set, so the parent treats the case as skipped
+ * rather than failed. */
+static void test_sec_verify_boot_status_unreadable_fails_closed(void)
+{
+    TEST(sec_verify_boot_status_unreadable_fails_closed);
+    pid_t pid = fork();
+    if (pid < 0) { FAIL("fork failed"); return; }
+    if (pid == 0) {
+        /* Child: exhaust the fd limit so fopen("/proc/self/status")
+         * fails, then run the check. */
+        struct rlimit rl = { 0, 0 };
+        if (setrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(2);
+        eai_min_security_lite_t sec;
+        eai_min_sec_init(&sec, NULL);
+        _exit(eai_min_sec_verify_boot(&sec) == EAI_OK ? 1 : 0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) { FAIL("waitpid failed"); return; }
+    if (!WIFEXITED(status)) { FAIL("unreadable-status child did not exit normally"); return; }
+    if (WEXITSTATUS(status) == 2) {
+        printf("(skipped: rlimit refused) ");
+        PASS();
+        return;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        FAIL("verify_boot returned OK with /proc/self/status unreadable (fail-open)");
+        return;
+    }
+    PASS();
+}
+#endif
+
 int main(void)
 {
     printf("=== EAI Min Tests ===\n");
@@ -510,6 +685,13 @@ int main(void)
     test_agent_tool_result_reaches_model();
     test_agent_tool_failure_reaches_model();
     test_agent_unknown_tool_failure_reaches_model();
+    test_sec_verify_model_no_hash_fails_closed();
+    test_sec_verify_model_empty_hash_fails_closed();
+    test_sec_verify_boot_passes_when_untraced();
+#ifdef __linux__
+    test_sec_verify_boot_traced_fails_closed();
+    test_sec_verify_boot_status_unreadable_fails_closed();
+#endif
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
