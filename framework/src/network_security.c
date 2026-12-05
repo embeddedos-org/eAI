@@ -181,7 +181,7 @@ eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
         if (cst != EAI_OK) {
             EAI_LOG_ERROR(MOD, "certificate rejected for %s (status=%d)",
                           endpoint, (int)ns->certs[cert_idx].status);
-            return cst;
+            return EAI_ERR_PERMISSION;
         }
         if (ns->config.enable_cert_pinning && !ns->certs[cert_idx].pinned) {
             EAI_LOG_ERROR(MOD, "certificate pinning required but %s is not pinned", endpoint);
@@ -191,6 +191,22 @@ eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
         EAI_LOG_ERROR(MOD, "certificate pinning enabled and no certificate registered for %s",
                       endpoint);
         return EAI_ERR_PERMISSION;
+    }
+
+    char ep_copy[EAI_NETSEC_CERT_CN_MAX];
+    memcpy(ep_copy, endpoint, elen + 1);
+
+    /* Refresh an existing active session for this endpoint instead of consuming another slot. */
+    for (int i = 0; i < ns->session_count; i++) {
+        eai_net_session_t *existing = &ns->sessions[i];
+        if (existing->active && strcmp(existing->endpoint, ep_copy) == 0) {
+            existing->tls_version = version;
+            existing->mutual_tls = mtls;
+            existing->last_activity_ts = netsec_now();
+            EAI_LOG_INFO(MOD, "refreshed active session to %s (%s, mTLS=%s)",
+                         ep_copy, tls_version_str(version), mtls ? "yes" : "no");
+            return EAI_OK;
+        }
     }
 
     int slot = -1;
@@ -207,7 +223,7 @@ eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
 
     eai_net_session_t *s = &ns->sessions[slot];
     memset(s, 0, sizeof(*s));
-    memcpy(s->endpoint, endpoint, elen + 1);
+    memcpy(s->endpoint, ep_copy, elen + 1);
     s->tls_version = version;
     s->mutual_tls = mtls;
     s->active = true;
@@ -215,7 +231,7 @@ eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
     s->last_activity_ts = s->established_ts;
 
     EAI_LOG_INFO(MOD, "opened session to %s (%s, mTLS=%s)",
-                 endpoint, tls_version_str(version), mtls ? "yes" : "no");
+                 ep_copy, tls_version_str(version), mtls ? "yes" : "no");
     return EAI_OK;
 }
 
@@ -267,6 +283,21 @@ int eai_fw_netsec_expiring_certs(const eai_fw_network_security_t *ns, uint32_t d
     return count;
 }
 
+int eai_fw_netsec_expired_certs(const eai_fw_network_security_t *ns) {
+    if (!ns) return 0;
+
+    uint64_t now = netsec_now();
+    int count = 0;
+    for (int i = 0; i < ns->cert_count; i++) {
+        const eai_certificate_t *c = &ns->certs[i];
+        if (c->status != EAI_CERT_REVOKED &&
+            (c->status == EAI_CERT_EXPIRED || now > c->not_after)) {
+            count++;
+        }
+    }
+    return count;
+}
+
 void eai_fw_netsec_report(const eai_fw_network_security_t *ns) {
     if (!ns) return;
 
@@ -278,7 +309,10 @@ void eai_fw_netsec_report(const eai_fw_network_security_t *ns) {
     printf("Key rotation due: %s\n",
            eai_fw_netsec_key_rotation_due(ns) ? "YES" : "no");
 
-    printf("\nCertificates (%d):\n", ns->cert_count);
+    printf("\nCertificates (%d | expiring<=30d: %d | expired: %d):\n",
+           ns->cert_count,
+           eai_fw_netsec_expiring_certs(ns, 30),
+           eai_fw_netsec_expired_certs(ns));
     for (int i = 0; i < ns->cert_count; i++) {
         const eai_certificate_t *c = &ns->certs[i];
         const char *st;

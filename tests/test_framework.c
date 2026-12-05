@@ -275,17 +275,20 @@ static void test_netsec_enforces_pinning_revocation_and_expiry(void)
         return;
     }
 
-    /* Expired and not-yet-valid pinned certs must also be refused. */
+    /* Expired and not-yet-valid pinned certs must also fail open_session with EAI_ERR_PERMISSION,
+     * while check_cert() preserves its finer EAI_ERR_TIMEOUT / EAI_ERR_INVALID codes. */
     if (eai_fw_netsec_add_cert(&ns, "expired.local", "sha256:2222", now - 7200, now - 60, false) != EAI_OK ||
         eai_fw_netsec_pin_cert(&ns, "expired.local") != EAI_OK ||
-        eai_fw_netsec_open_session(&ns, "expired.local", EAI_TLS_1_3, false) != EAI_ERR_TIMEOUT) {
-        FAIL("expired cert was not rejected");
+        eai_fw_netsec_check_cert(&ns, "expired.local") != EAI_ERR_TIMEOUT ||
+        eai_fw_netsec_open_session(&ns, "expired.local", EAI_TLS_1_3, false) != EAI_ERR_PERMISSION) {
+        FAIL("expired cert was not rejected cleanly");
         return;
     }
     if (eai_fw_netsec_add_cert(&ns, "future.local", "sha256:3333", now + 3600, now + 7200, false) != EAI_OK ||
         eai_fw_netsec_pin_cert(&ns, "future.local") != EAI_OK ||
-        eai_fw_netsec_open_session(&ns, "future.local", EAI_TLS_1_3, false) != EAI_ERR_INVALID) {
-        FAIL("not-yet-valid cert was not rejected");
+        eai_fw_netsec_check_cert(&ns, "future.local") != EAI_ERR_INVALID ||
+        eai_fw_netsec_open_session(&ns, "future.local", EAI_TLS_1_3, false) != EAI_ERR_PERMISSION) {
+        FAIL("not-yet-valid cert was not rejected cleanly");
         return;
     }
 
@@ -415,6 +418,53 @@ static void test_netsec_expiring_certs_accuracy(void)
         FAIL("expected 2 valid non-revoked certs for UINT32_MAX days");
         return;
     }
+    if (eai_fw_netsec_expired_certs(&ns) != 1 || eai_fw_netsec_expired_certs(NULL) != 0) {
+        FAIL("expected exactly 1 already-expired non-revoked cert");
+        return;
+    }
+    PASS();
+}
+
+static void test_netsec_duplicate_and_aliased_sessions(void)
+{
+    TEST(netsec_duplicate_and_aliased_sessions);
+    eai_netsec_config_t cfg = {
+        .min_tls_version = EAI_TLS_1_2,
+        .require_mtls = false,
+        .enable_cert_pinning = false,
+        .key_rotation_interval_hours = 720,
+        .session_timeout_ms = 30000,
+    };
+    eai_fw_network_security_t ns;
+    if (eai_fw_netsec_init(&ns, &cfg) != EAI_OK) {
+        FAIL("netsec init failed");
+        return;
+    }
+
+    /* Repeated open_session to the same live endpoint must refresh rather than consume slots. */
+    for (int i = 0; i < 5; i++) {
+        if (eai_fw_netsec_open_session(&ns, "dup.local", EAI_TLS_1_3, i > 0) != EAI_OK) {
+            FAIL("duplicate open_session failed");
+            return;
+        }
+    }
+    if (ns.session_count != 1 || !ns.sessions[0].active || !ns.sessions[0].mutual_tls) {
+        FAIL("duplicate open_session allocated extra slots or failed to refresh");
+        return;
+    }
+    if (eai_fw_netsec_close_session(&ns, "dup.local") != EAI_OK ||
+        eai_fw_netsec_close_session(&ns, "dup.local") != EAI_ERR_NOT_FOUND) {
+        FAIL("close_session left duplicate active session behind");
+        return;
+    }
+
+    /* Reopening using the closed slot's own endpoint pointer must preserve the endpoint string. */
+    if (eai_fw_netsec_open_session(&ns, ns.sessions[0].endpoint, EAI_TLS_1_3, false) != EAI_OK ||
+        !ns.sessions[0].active ||
+        strcmp(ns.sessions[0].endpoint, "dup.local") != 0) {
+        FAIL("aliasing closed session endpoint corrupted reopened slot");
+        return;
+    }
     PASS();
 }
 
@@ -436,6 +486,7 @@ int main(void)
     test_netsec_add_cert_validation_and_duplicates();
     test_netsec_session_slots_reused_after_close();
     test_netsec_expiring_certs_accuracy();
+    test_netsec_duplicate_and_aliased_sessions();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);

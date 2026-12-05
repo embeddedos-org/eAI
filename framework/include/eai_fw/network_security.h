@@ -77,8 +77,10 @@ eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
 eai_status_t eai_fw_netsec_pin_cert(eai_fw_network_security_t *ns, const char *cn);
 eai_status_t eai_fw_netsec_revoke_cert(eai_fw_network_security_t *ns, const char *cn);
 eai_status_t eai_fw_netsec_check_cert(eai_fw_network_security_t *ns, const char *cn);
-/* Open a session (reusing closed slots). Enforces version floor, mTLS, and locally recorded certificate status
- * (propagating eai_fw_netsec_check_cert(): EAI_ERR_PERMISSION revoked, EAI_ERR_TIMEOUT expired, EAI_ERR_INVALID not yet valid).
+/* Open a session (refreshing an existing active session for endpoint, or reusing a closed slot).
+ * Enforces version floor, mTLS, and locally recorded certificate status (mapping certificate
+ * trust/validity failures onto EAI_ERR_PERMISSION; direct callers of eai_fw_netsec_check_cert()
+ * still receive EAI_ERR_PERMISSION revoked, EAI_ERR_TIMEOUT expired, EAI_ERR_INVALID not yet valid).
  * NOTE: no peer certificate is presented to this API; enable_cert_pinning gates on local registration and pinned==true only,
  * and fingerprint is not compared against peer material. Status per §28: Experimental. */
 eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
@@ -89,6 +91,8 @@ eai_status_t eai_fw_netsec_rotate_keys(eai_fw_network_security_t *ns);
 bool         eai_fw_netsec_key_rotation_due(const eai_fw_network_security_t *ns);
 /* Count currently valid (non-revoked, within [not_before, not_after]) certs expiring within `days`. */
 int          eai_fw_netsec_expiring_certs(const eai_fw_network_security_t *ns, uint32_t days);
+/* Count non-revoked certs that have already lapsed (not_after < now or status == EAI_CERT_EXPIRED). */
+int          eai_fw_netsec_expired_certs(const eai_fw_network_security_t *ns);
 void         eai_fw_netsec_report(const eai_fw_network_security_t *ns);
 
 #endif /* EAI_FW_NETWORK_SECURITY_H */
