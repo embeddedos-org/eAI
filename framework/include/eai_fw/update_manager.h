@@ -8,9 +8,10 @@
 #include "eai/types.h"
 #include "eai/manifest.h"
 
-#define EAI_UPDMGR_PATH_MAX     256
-#define EAI_UPDMGR_HASH_MAX     72
-#define EAI_UPDMGR_HISTORY_MAX  16
+#define EAI_UPDMGR_PATH_MAX      256
+#define EAI_UPDMGR_HASH_MAX      72
+#define EAI_UPDMGR_VERSION_MAX   32
+#define EAI_UPDMGR_HISTORY_MAX   16
 #define EAI_UPDMGR_CHANGELOG_MAX 512
 
 typedef enum {
@@ -41,7 +42,7 @@ typedef enum {
 } eai_partition_t;
 
 typedef struct {
-    char               version[32];
+    char               version[EAI_UPDMGR_VERSION_MAX];
     char               hash[EAI_UPDMGR_HASH_MAX];
     char               changelog[EAI_UPDMGR_CHANGELOG_MAX];
     eai_updmgr_type_t  type;
@@ -60,6 +61,9 @@ typedef struct {
     bool     require_compatibility_check;
 } eai_updmgr_config_t;
 
+typedef bool (*eai_updmgr_verify_fn)(const char *version, const char *hash,
+                                     const char *staged_path, void *user_data);
+
 typedef struct {
     eai_updmgr_state_t   state;
     eai_updmgr_config_t  config;
@@ -67,22 +71,36 @@ typedef struct {
     eai_partition_t      staging_partition;
     char                 partition_a_path[EAI_UPDMGR_PATH_MAX];
     char                 partition_b_path[EAI_UPDMGR_PATH_MAX];
-    char                 pending_version[32];
+    char                 pending_version[EAI_UPDMGR_VERSION_MAX];
     char                 pending_hash[EAI_UPDMGR_HASH_MAX];
-    char                 current_version[32];
+    char                 current_version[EAI_UPDMGR_VERSION_MAX];
     uint32_t             consecutive_failures;
     eai_update_history_t history[EAI_UPDMGR_HISTORY_MAX];
     int                  history_count;
     uint64_t             last_check_ts;
+    bool                 verified;
+    char                 staged_path[EAI_UPDMGR_PATH_MAX];
+    uint32_t             dropped_history;
+    eai_updmgr_verify_fn authenticator;
+    void                *authenticator_ctx;
 } eai_fw_update_manager_t;
 
+/* Initialize manager state with optional config (defaults to A/B + require_signature=true). */
 eai_status_t eai_fw_updmgr_init(eai_fw_update_manager_t *mgr, const eai_updmgr_config_t *cfg);
+/* Register an authenticator callback invoked by eai_fw_updmgr_verify(); required when require_signature is true. */
+eai_status_t eai_fw_updmgr_set_authenticator(eai_fw_update_manager_t *mgr,
+                                              eai_updmgr_verify_fn fn, void *user_data);
+/* Set A/B partition paths; rejects NULL, empty, or >= EAI_UPDMGR_PATH_MAX paths with EAI_ERR_INVALID. */
 eai_status_t eai_fw_updmgr_set_partitions(eai_fw_update_manager_t *mgr,
                                             const char *path_a, const char *path_b);
+/* Stage a candidate version and optional hash (NULL to omit; non-NULL empty/oversized -> EAI_ERR_INVALID). */
 eai_status_t eai_fw_updmgr_check_update(eai_fw_update_manager_t *mgr,
                                           const char *version, const char *hash);
+/* Record staged artifact path and reset verification state; rejects empty/oversized path or missing pending update. */
 eai_status_t eai_fw_updmgr_stage(eai_fw_update_manager_t *mgr, const char *update_path);
+/* Verify pending update via configured authenticator/signature policy; sets verified=true only on EAI_OK. */
 eai_status_t eai_fw_updmgr_verify(eai_fw_update_manager_t *mgr);
+/* Apply pending update (requires staged artifact when ab_partition_enabled and verified=true when require_signature) and clear pending state. */
 eai_status_t eai_fw_updmgr_apply(eai_fw_update_manager_t *mgr);
 eai_status_t eai_fw_updmgr_rollback(eai_fw_update_manager_t *mgr);
 eai_status_t eai_fw_updmgr_confirm_boot(eai_fw_update_manager_t *mgr);
