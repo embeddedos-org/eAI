@@ -457,13 +457,18 @@ float value = eai_min_sensor_read(&sensors, "temp_1");
 eai_min_power_t power;
 eai_min_power_init(&power, NULL);
 
-// Set battery state
-eai_min_power_set_battery(&power, 45.0f, EAI_POWER_BATTERY);
+// Set battery level and power source; this recomputes the power state
+eai_min_power_set_battery(&power, 45.0f, EAI_POWER_BATTERY);  // 45% on battery: ECO
 
-// Get recommended inference parameters
-eai_power_params_t params = eai_min_power_get_params(&power);
-// params.max_tokens, params.temperature, params.budget
+// Read the inference parameters for the current state
+eai_power_state_t state = eai_min_power_state(&power);        // EAI_POWER_ECO
+uint32_t max_tokens     = eai_min_power_max_tokens(&power);   // 128
+float    temperature    = eai_min_power_temperature(&power);  // 0.5
+bool     may_infer      = eai_min_power_should_infer(&power);
+// The state's inference budget is in power.inference_budget_remaining (1000)
 ```
+
+With a `NULL` config, `eai_min_power_init()` uses a thermal limit of 80 C and switches to ECO at 50% battery, LOW_POWER at 20% and CRITICAL at 5%. Pass an `eai_power_config_t` to change these. On `EAI_POWER_AC` the state is FULL_POWER whatever the battery level.
 
 ### 8.2 Power States
 
@@ -476,12 +481,13 @@ eai_power_params_t params = eai_min_power_get_params(&power);
 
 ### 8.3 Thermal Management
 
-The power manager monitors device temperature and throttles inference to prevent overheating:
+The application reports the CPU temperature, and the power manager throttles inference when it is too hot:
 
 ```c
-eai_min_power_set_thermal(&power, 72.5f);  // Current temp in Celsius
-// Automatically reduces inference if temp > 80C
-// Emergency shutdown if temp > 95C
+eai_min_power_set_cpu_temp(&power, 72.5f);  // Current temp in Celsius
+// At or above the thermal limit (80 C by default) with auto_throttle on,
+// the state drops to at least LOW_POWER and power.throttled is set.
+// There is no shutdown: the state recovers when a lower temperature is reported.
 ```
 
 ---
