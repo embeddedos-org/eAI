@@ -356,6 +356,23 @@ static void test_fw_mem_delimiters_and_roundtrip(void)
         !v_max || strcmp(v_max, val_max) != 0) {
         FAIL("reloaded entry mismatched after save/load"); return;
     }
+
+    /* CRLF-terminated record and blank lines (e.g., Windows file read on POSIX)
+     * must round-trip cleanly without leaving '\r' on the parsed value. */
+    FILE *fp = fopen("./memory.dat", "wb");
+    if (!fp) { FAIL("cannot create crlf test memory.dat"); return; }
+    fprintf(fp, "ns|k|v\r\n\r\nns2|k2|\r\n");
+    fclose(fp);
+    eai_fw_mem_init(&g_mem_reloaded, dir);
+    eai_status_t crlf_st = eai_fw_mem_load(&g_mem_reloaded);
+    remove("./memory.dat");
+    const char *crlf_v = eai_fw_mem_get(&g_mem_reloaded, "ns", "k");
+    const char *crlf_empty = eai_fw_mem_get(&g_mem_reloaded, "ns2", "k2");
+    if (crlf_st != EAI_OK || g_mem_reloaded.count != 2 ||
+        !crlf_v || strcmp(crlf_v, "v") != 0 ||
+        !crlf_empty || strcmp(crlf_empty, "") != 0) {
+        FAIL("CRLF record line failed to round-trip cleanly"); return;
+    }
     PASS();
 }
 
