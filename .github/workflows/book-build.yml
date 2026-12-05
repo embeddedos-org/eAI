@@ -113,10 +113,14 @@ jobs:
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           echo "repo_name=$REPO_NAME" >> $GITHUB_OUTPUT
           echo "pdf_name=${REPO_NAME}-guide.pdf" >> $GITHUB_OUTPUT
-          # Extract title from frontmatter or first heading
-          TITLE=$(grep -m1 '^title:' docs/book/book.md | sed 's/^title: *"*//;s/"*$//' || echo "")
+          # Extract title from frontmatter or first heading.
+          # book.md uses CRLF endings, so strip CR before anchoring on $ --
+          # otherwise sed 's/"*$//' matches after the CR, the frontmatter's
+          # closing quote survives, and the unbalanced quote in the pandoc
+          # command below kills the shell.
+          TITLE=$(grep -m1 '^title:' docs/book/book.md | tr -d '\r' | sed 's/^title: *"*//;s/"*$//' || echo "")
           if [ -z "$TITLE" ]; then
-            TITLE=$(head -10 docs/book/book.md | grep "^# " | head -1 | sed 's/^# //')
+            TITLE=$(head -10 docs/book/book.md | grep "^# " | head -1 | tr -d '\r' | sed 's/^# //')
           fi
           if [ -z "$TITLE" ]; then TITLE="$REPO_NAME — Official Guide"; fi
           echo "title=$TITLE" >> $GITHUB_OUTPUT
