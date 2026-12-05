@@ -9,12 +9,14 @@ on:
       - 'accel/**'
       - 'formats/**'
       - 'common/**'
+      - 'framework/**'
   pull_request:
     paths:
       - 'platform/**'
       - 'accel/**'
       - 'formats/**'
       - 'common/**'
+      - 'framework/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
