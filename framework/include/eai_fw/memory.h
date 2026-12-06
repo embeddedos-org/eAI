@@ -28,12 +28,20 @@ typedef struct {
 } eai_fw_memory_t;
 
 eai_status_t eai_fw_mem_init(eai_fw_memory_t *mem, const char *storage_dir);
+/* Store or update an entry (ttl_sec == 0 marks it persistent across save/load).
+ * Bounds: ns 1..EAI_FW_MEM_NS_MAX-1 chars (no '|', '\n', or '\r'),
+ * key 1..EAI_FW_MEM_KEY_MAX-1 chars (no '|', '\n', or '\r'), and
+ * value 0..EAI_FW_MEM_VALUE_MAX-1 chars (no '\n' or '\r').
+ * Returns EAI_ERR_INVALID for invalid inputs or EAI_ERR_NOMEM if full. */
 eai_status_t eai_fw_mem_set(eai_fw_memory_t *mem, const char *ns, const char *key,
                              const char *value, uint32_t ttl_sec);
 const char  *eai_fw_mem_get(const eai_fw_memory_t *mem, const char *ns, const char *key);
 eai_status_t eai_fw_mem_delete(eai_fw_memory_t *mem, const char *ns, const char *key);
 int          eai_fw_mem_gc(eai_fw_memory_t *mem);
 eai_status_t eai_fw_mem_save(const eai_fw_memory_t *mem);
+/* Load persistent entries from <storage_dir>/memory.dat.
+ * Returns EAI_ERR_IO on open failure, or EAI_ERR_FORMAT if any line is malformed
+ * or rejected by eai_fw_mem_set(). */
 eai_status_t eai_fw_mem_load(eai_fw_memory_t *mem);
 
 #endif /* EAI_FW_MEMORY_H */
