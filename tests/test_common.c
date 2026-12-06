@@ -2,8 +2,21 @@
 // Copyright (c) 2026 EoS Project
 // ISO/IEC 25000 | ISO/IEC/IEEE 15288:2023
 
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <process.h>
+#define EAI_TEST_PID() _getpid()
+#else
+#include <unistd.h>
+#endif
 #include "eai/common.h"
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
@@ -214,6 +227,96 @@ static void test_profile_with_connectors_free(void)
     PASS();
 }
 
+static FILE *open_temp_log(char *path_buf, size_t path_cap)
+{
+    FILE *fp = tmpfile();
+    if (fp) {
+        path_buf[0] = '\0';
+        return fp;
+    }
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !tmpdir[0]) tmpdir = getenv("TEMP");
+    if (!tmpdir || !tmpdir[0]) tmpdir = getenv("TMP");
+    if (!tmpdir || !tmpdir[0]) tmpdir = ".";
+#ifdef _WIN32
+    static int seq = 0;
+    int n = snprintf(path_buf, path_cap, "%s/eai_log_output_%d_%d.txt",
+                     tmpdir, EAI_TEST_PID(), ++seq);
+    if (n < 0 || (size_t)n >= path_cap) return NULL;
+    return fopen(path_buf, "w+");
+#else
+    int n = snprintf(path_buf, path_cap, "%s/eai_log_output_XXXXXX", tmpdir);
+    if (n < 0 || (size_t)n >= path_cap) return NULL;
+    int fd = mkstemp(path_buf);
+    if (fd < 0) return NULL;
+    fp = fdopen(fd, "w+");
+    if (!fp) {
+        close(fd);
+        remove(path_buf);
+        path_buf[0] = '\0';
+    }
+    return fp;
+#endif
+}
+
+static void test_log_guards(void)
+{
+    TEST(log_guards);
+    char path[512];
+    FILE *fp = open_temp_log(path, sizeof(path));
+    if (!fp) { FAIL("cannot open temp log file"); return; }
+
+    eai_log_level_t prev_level = eai_log_get_level();
+    FILE *prev_fp = eai_log_get_output();
+    const char *err = NULL;
+
+    eai_log_set_level(EAI_LVL_INFO);
+    eai_log_set_output(fp);
+
+    /* Out-of-range and below-threshold levels must produce no output. */
+    eai_log_write((eai_log_level_t)-1, "mod", "bad low");
+    eai_log_write((eai_log_level_t)99, "mod", "bad high");
+    eai_log_write(EAI_LVL_DEBUG, "mod", "filtered");
+    if (ftell(fp) != 0) {
+        err = "unexpected output for invalid or filtered level";
+        goto cleanup;
+    }
+
+    /* NULL module must fall back to "?" rather than passing NULL to %s. */
+    eai_log_write(EAI_LVL_INFO, NULL, "hello %d", 42);
+    fflush(fp);
+    rewind(fp);
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    buf[n] = '\0';
+    if (!strstr(buf, "[INFO] ?: hello 42")) {
+        err = "NULL module not formatted as ?";
+        goto cleanup;
+    }
+
+    /* NULL fmt must return early without crashing or writing a partial line. */
+    fseek(fp, 0, SEEK_END);
+    long before = ftell(fp);
+    eai_log_write(EAI_LVL_INFO, "mod", NULL);
+    fflush(fp);
+    fseek(fp, 0, SEEK_END);
+    if (ftell(fp) != before) {
+        err = "NULL fmt wrote partial output";
+        goto cleanup;
+    }
+
+cleanup:
+    eai_log_set_level(prev_level);
+    eai_log_set_output(prev_fp);
+    fclose(fp);
+    if (path[0]) remove(path);
+    if (err) {
+        FAIL(err);
+    } else {
+        PASS();
+    }
+}
+
 int main(void)
 {
     printf("=== EAI Common Tests ===\n\n");
@@ -222,6 +325,7 @@ int main(void)
     test_bci_assistive_profile();
     test_config_file_list_sections();
     test_profile_with_connectors_free();
+    test_log_guards();
     test_tool_registry();
     test_tool_exec();
     test_security_ctx();
