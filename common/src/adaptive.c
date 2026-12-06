@@ -34,6 +34,12 @@ eai_status_t eai_pref_set(eai_preference_store_t *store, const char *key, const 
 {
     if (!store || !key || !value) return EAI_ERR_INVALID;
 
+    /* Key is stored cut to EAI_PREF_KEY_MAX - 1 characters, while
+     * pref_find_index() compares the whole key; '|' and '\n' corrupt the
+     * pipe-delimited record format on disk. */
+    if (strlen(key) >= EAI_PREF_KEY_MAX) return EAI_ERR_INVALID;
+    if (strchr(key, '|') || strchr(key, '\n')) return EAI_ERR_INVALID;
+
     int idx = pref_find_index(store, key);
     if (idx >= 0) {
         strncpy(store->entries[idx].value, value, EAI_PREF_VALUE_MAX - 1);
@@ -179,7 +185,7 @@ eai_status_t eai_pref_load(eai_preference_store_t *store)
         if (num && sscanf(num + 1, "%d|%f|%f", &type_int, &weight, &decay) == 3) {
             size_t key_len = (size_t)(key_end - line);
             size_t val_len = (size_t)(num - (key_end + 1));
-            if (key_len > EAI_PREF_KEY_MAX - 1) key_len = EAI_PREF_KEY_MAX - 1;
+            if (key_len > EAI_PREF_KEY_MAX - 1) continue; /* do not store an unreachable key */
             if (val_len > EAI_PREF_VALUE_MAX - 1) val_len = EAI_PREF_VALUE_MAX - 1;
             memcpy(p->key, line, key_len);
             p->key[key_len] = '\0';
