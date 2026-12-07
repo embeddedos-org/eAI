@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <limits.h>
 
 #ifdef EAI_BCI_OPENBCI_ENABLED
 
@@ -14,7 +16,6 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <termios.h>
-#include <errno.h>
 #endif
 
 #define OPENBCI_PACKET_SIZE  33   /* 1 header + 8ch*3bytes + 3 accel + 1 footer */
@@ -47,16 +48,16 @@ static speed_t baud_to_speed(uint32_t baud) {
 #endif
 
 /* Open and configure serial port */
-static int openbci_serial_open(openbci_ctx_t *ctx) {
+static eai_status_t openbci_serial_open(openbci_ctx_t *ctx) {
 #ifdef _WIN32
     (void)ctx;
     EAI_LOG_ERROR("bci", "OpenBCI: serial port backend is not implemented on Windows");
-    return -1;
+    return EAI_ERR_UNSUPPORTED;
 #else
     ctx->fd = open(ctx->port, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (ctx->fd < 0) {
         EAI_LOG_ERROR("bci", "OpenBCI: failed to open %s: %s", ctx->port, strerror(errno));
-        return -1;
+        return EAI_ERR_BCI_SIGNAL;
     }
 
     /* Clear non-blocking after open */
@@ -69,7 +70,7 @@ static int openbci_serial_open(openbci_ctx_t *ctx) {
         EAI_LOG_ERROR("bci", "OpenBCI: tcgetattr failed: %s", strerror(errno));
         close(ctx->fd);
         ctx->fd = -1;
-        return -1;
+        return EAI_ERR_BCI_SIGNAL;
     }
 
     speed_t spd = baud_to_speed(ctx->baud_rate);
@@ -97,12 +98,12 @@ static int openbci_serial_open(openbci_ctx_t *ctx) {
         EAI_LOG_ERROR("bci", "OpenBCI: tcsetattr failed: %s", strerror(errno));
         close(ctx->fd);
         ctx->fd = -1;
-        return -1;
+        return EAI_ERR_BCI_SIGNAL;
     }
 
     tcflush(ctx->fd, TCIOFLUSH);
     EAI_LOG_INFO("bci", "OpenBCI: serial port %s opened @ %u baud", ctx->port, (unsigned)ctx->baud_rate);
-    return 0;
+    return EAI_OK;
 #endif
 }
 
@@ -189,12 +190,20 @@ static eai_status_t openbci_init(eai_bci_device_t *dev, const eai_kv_t *params, 
                 return EAI_ERR_INVALID;
             memcpy(port, params[i].value, len + 1);
         } else if (strcmp(params[i].key, "baud_rate") == 0) {
-            char *end = NULL;
-            unsigned long parsed = strtoul(params[i].value, &end, 10);
-            if (params[i].value[0] == '\0' || !end || *end != '\0' ||
-                parsed == 0 || parsed > UINT32_MAX) {
+            if (params[i].value[0] < '0' || params[i].value[0] > '9') {
                 return EAI_ERR_INVALID;
             }
+            char *end = NULL;
+            errno = 0;
+            unsigned long parsed = strtoul(params[i].value, &end, 10);
+            if (errno == ERANGE || !end || *end != '\0' || parsed == 0) {
+                return EAI_ERR_INVALID;
+            }
+#if ULONG_MAX > UINT32_MAX
+            if (parsed > UINT32_MAX) {
+                return EAI_ERR_INVALID;
+            }
+#endif
             baud_rate = (uint32_t)parsed;
         }
     }
@@ -223,9 +232,10 @@ static eai_status_t openbci_start(eai_bci_device_t *dev)
 
     /* Open serial port if not already open */
     if (ctx->fd < 0) {
-        if (openbci_serial_open(ctx) != 0) {
+        eai_status_t st = openbci_serial_open(ctx);
+        if (st != EAI_OK) {
             dev->state = EAI_BCI_STATE_DISCONNECTED;
-            return EAI_ERR_BCI_SIGNAL;
+            return st;
         }
     }
 
@@ -263,14 +273,12 @@ static eai_status_t openbci_read(eai_bci_device_t *dev, eai_bci_sample_t *out,
 {
     if (samples_read) *samples_read = 0;
     if (!dev || !dev->ctx || !out || max_samples <= 0) return EAI_ERR_INVALID;
+#ifdef _WIN32
+    return EAI_ERR_UNSUPPORTED;
+#else
     openbci_ctx_t *ctx = (openbci_ctx_t *)dev->ctx;
     if (!ctx->streaming || ctx->fd < 0) return EAI_ERR_BCI_SIGNAL;
 
-#ifdef _WIN32
-    (void)out;
-    (void)max_samples;
-    return EAI_ERR_BCI_SIGNAL;
-#else
     int count = 0;
     uint8_t packet[OPENBCI_PACKET_SIZE];
 
@@ -327,9 +335,10 @@ static eai_status_t openbci_calibrate(eai_bci_device_t *dev)
 
     /* Open port if needed */
     if (ctx->fd < 0) {
-        if (openbci_serial_open(ctx) != 0) {
+        eai_status_t st = openbci_serial_open(ctx);
+        if (st != EAI_OK) {
             dev->state = EAI_BCI_STATE_DISCONNECTED;
-            return EAI_ERR_BCI_SIGNAL;
+            return st;
         }
     }
 
@@ -352,20 +361,18 @@ static eai_status_t openbci_calibrate(eai_bci_device_t *dev)
 static eai_status_t openbci_impedance(eai_bci_device_t *dev, float *ohms, int max_ch)
 {
     if (!dev || !dev->ctx || !ohms || max_ch <= 0) return EAI_ERR_INVALID;
+#ifdef _WIN32
+    (void)openbci_serial_open;
+    return EAI_ERR_UNSUPPORTED;
+#else
     openbci_ctx_t *ctx = (openbci_ctx_t *)dev->ctx;
 
     /* Open port if needed */
     if (ctx->fd < 0) {
-        if (openbci_serial_open(ctx) != 0) {
-            return EAI_ERR_BCI_SIGNAL;
-        }
+        eai_status_t st = openbci_serial_open(ctx);
+        if (st != EAI_OK) return st;
     }
 
-#ifdef _WIN32
-    (void)ohms;
-    (void)max_ch;
-    return EAI_ERR_BCI_SIGNAL;
-#else
     int n = max_ch > OPENBCI_NUM_CHANNELS ? OPENBCI_NUM_CHANNELS : max_ch;
 
     /*

@@ -172,11 +172,20 @@ static void test_openbci_independent_contexts(void)
         return;
     }
     nread = 7;
+#ifdef _WIN32
+    if (eai_bci_device_start(&dev_a) != EAI_ERR_UNSUPPORTED ||
+        eai_bci_device_read(&dev_a, &sample, 1, &nread) != EAI_ERR_UNSUPPORTED || nread != 0) {
+        eai_bci_device_shutdown(&dev_a);
+        FAIL("openbci on Windows should report EAI_ERR_UNSUPPORTED");
+        return;
+    }
+#else
     if (eai_bci_device_read(&dev_a, &sample, 1, &nread) != EAI_ERR_BCI_SIGNAL || nread != 0) {
         eai_bci_device_shutdown(&dev_a);
         FAIL("read on unstarted handle A should return EAI_ERR_BCI_SIGNAL");
         return;
     }
+#endif
 
     eai_bci_device_shutdown(&dev_a);
     if (dev_a.ctx != NULL) { FAIL("shutdown did not clear handle A ctx"); return; }
@@ -195,6 +204,8 @@ static void test_openbci_invalid_params_fail_cleanly(void)
     eai_kv_t bad_long  = {"port", long_port};
     eai_kv_t bad_null  = {"port", NULL};
     eai_kv_t bad_baud  = {"baud_rate", "0"};
+    eai_kv_t bad_bneg  = {"baud_rate", "-1"};
+    eai_kv_t bad_bovf  = {"baud_rate", "99999999999"};
     eai_kv_t bad_btxt  = {"baud_rate", "115200abc"};
 
     if (eai_bci_device_init(&dev, &eai_bci_device_openbci_ops, NULL, 1) != EAI_ERR_INVALID ||
@@ -204,6 +215,8 @@ static void test_openbci_invalid_params_fail_cleanly(void)
         eai_bci_device_init(&dev, &eai_bci_device_openbci_ops, &bad_long, 1) != EAI_ERR_INVALID ||
         eai_bci_device_init(&dev, &eai_bci_device_openbci_ops, &bad_null, 1) != EAI_ERR_INVALID ||
         eai_bci_device_init(&dev, &eai_bci_device_openbci_ops, &bad_baud, 1) != EAI_ERR_INVALID ||
+        eai_bci_device_init(&dev, &eai_bci_device_openbci_ops, &bad_bneg, 1) != EAI_ERR_INVALID ||
+        eai_bci_device_init(&dev, &eai_bci_device_openbci_ops, &bad_bovf, 1) != EAI_ERR_INVALID ||
         eai_bci_device_init(&dev, &eai_bci_device_openbci_ops, &bad_btxt, 1) != EAI_ERR_INVALID ||
         dev.ctx != NULL) {
         FAIL("invalid OpenBCI params should return EAI_ERR_INVALID with NULL ctx");
