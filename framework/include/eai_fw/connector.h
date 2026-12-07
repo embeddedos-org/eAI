@@ -65,6 +65,11 @@ void         eai_fw_conn_disconnect_all(eai_fw_connector_mgr_t *mgr);
 extern const eai_connector_ops_t eai_connector_mqtt_ops;
 extern const eai_connector_ops_t eai_connector_opcua_ops;
 extern const eai_connector_ops_t eai_connector_modbus_ops;
+/* CAN connector: uses Linux SocketCAN raw sockets (8-byte frames).
+ * Supports optional "interface" (default "can0"), "bitrate" (default 500000),
+ * and "timeout_ms" (default 5000) connect params.
+ * Non-Linux hosts without SocketCAN return EAI_ERR_UNSUPPORTED (with
+ * EAI_CONN_ERROR on connect, and *bytes_read = 0 with unchanged buf on read). */
 extern const eai_connector_ops_t eai_connector_can_ops;
 
 #endif /* EAI_FW_CONNECTOR_H */
