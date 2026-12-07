@@ -67,6 +67,12 @@ typedef struct {
 } eai_sensor_registry_t;
 
 eai_status_t eai_sensor_registry_init(eai_sensor_registry_t *reg);
+/* `name` must be a NUL-terminated string whose strlen() is strictly less
+ * than EAI_SENSOR_NAME_MAX; longer names are refused with EAI_ERR_INVALID.
+ * The limit is on BYTES, not characters: the registry stores the name in a
+ * fixed char[EAI_SENSOR_NAME_MAX] buffer, so a multi-byte UTF-8 name is
+ * bounded by its encoded length (e.g. 32 U+00E9 characters are 64 bytes
+ * and are refused). */
 eai_status_t eai_sensor_register(eai_sensor_registry_t *reg, const char *name,
                                   eai_sensor_type_t type, eai_sensor_read_fn read_fn,
                                   void *user_data);
