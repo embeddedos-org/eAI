@@ -71,6 +71,35 @@ static void test_config_load_profiles_and_free(void)
     eai_config_free(&cfg);
 
     eai_config_init(&cfg);
+    if (eai_config_load_profile(&cfg, "bci-assistive") != EAI_OK ||
+        cfg.variant != EAI_VARIANT_MIN || cfg.mode != EAI_MODE_LOCAL ||
+        cfg.policy.cloud_fallback || !cfg.observability) {
+        eai_config_free(&cfg);
+        FAIL("bci-assistive profile mismatch"); return;
+    }
+    eai_config_free(&cfg);
+
+    eai_config_init(&cfg);
+    if (eai_config_load_profile(&cfg, "industrial-gateway") != EAI_OK ||
+        cfg.variant != EAI_VARIANT_FRAMEWORK || cfg.mode != EAI_MODE_LOCAL ||
+        cfg.runtime_multi.provider_count != 2 || cfg.connector_count != 3 ||
+        cfg.tool_count != 3 || !cfg.observability) {
+        eai_config_free(&cfg);
+        FAIL("industrial-gateway profile mismatch"); return;
+    }
+    eai_config_free(&cfg);
+
+    eai_config_init(&cfg);
+    if (eai_config_load_profile(&cfg, "robot-controller") != EAI_OK ||
+        cfg.variant != EAI_VARIANT_FRAMEWORK || cfg.mode != EAI_MODE_LOCAL ||
+        cfg.runtime_multi.provider_count != 2 || cfg.connector_count != 2 ||
+        cfg.tool_count != 2 || !cfg.observability) {
+        eai_config_free(&cfg);
+        FAIL("robot-controller profile mismatch"); return;
+    }
+    eai_config_free(&cfg);
+
+    eai_config_init(&cfg);
     if (eai_config_load_profile(&cfg, "nonexistent") != EAI_ERR_NOT_FOUND ||
         eai_config_load_profile(&cfg, NULL) != EAI_ERR_INVALID ||
         eai_config_load_profile(NULL, "smart-camera") != EAI_ERR_INVALID) {
