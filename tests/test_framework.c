@@ -1195,6 +1195,69 @@ static void test_netsec_duplicate_and_aliased_sessions(void)
     PASS();
 }
 
+static void test_netsec_rejects_out_of_range_counts(void)
+{
+    TEST(netsec_rejects_out_of_range_counts);
+    eai_netsec_config_t cfg = {
+        .min_tls_version = EAI_TLS_1_2,
+        .require_mtls = false,
+        .enable_cert_pinning = false,
+        .key_rotation_interval_hours = 720,
+        .session_timeout_ms = 30000,
+    };
+    eai_fw_network_security_t ns;
+    if (eai_fw_netsec_init(&ns, &cfg) != EAI_OK) {
+        FAIL("netsec init failed");
+        return;
+    }
+    if (eai_fw_netsec_add_cert(&ns, "counts.local", "AA:BB", 0, UINT64_MAX, false) != EAI_OK) {
+        FAIL("baseline add_cert failed");
+        return;
+    }
+
+    /* A cert_count beyond the array capacity would make every CN lookup read past
+     * certs[] before any capacity check runs. Each entry point must refuse it. */
+    int saved_certs = ns.cert_count;
+    ns.cert_count = EAI_NETSEC_MAX_CERTS + 7;
+    if (eai_fw_netsec_add_cert(&ns, "other.local", "CC:DD", 0, UINT64_MAX, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_pin_cert(&ns, "counts.local") != EAI_ERR_INVALID ||
+        eai_fw_netsec_revoke_cert(&ns, "counts.local") != EAI_ERR_INVALID ||
+        eai_fw_netsec_check_cert(&ns, "counts.local") != EAI_ERR_INVALID ||
+        eai_fw_netsec_open_session(&ns, "counts.local", EAI_TLS_1_3, false) != EAI_ERR_INVALID) {
+        FAIL("oversized cert_count was not refused at the boundary");
+        return;
+    }
+    /* Read-only accessors keep their documented count contract rather than inventing
+     * a negative sentinel, but must not walk the array either. */
+    if (eai_fw_netsec_expiring_certs(&ns, 30) != 0 || eai_fw_netsec_expired_certs(&ns) != 0) {
+        FAIL("count accessors walked an out-of-range cert_count");
+        return;
+    }
+    ns.cert_count = -1;
+    if (eai_fw_netsec_check_cert(&ns, "counts.local") != EAI_ERR_INVALID) {
+        FAIL("negative cert_count was not refused");
+        return;
+    }
+    ns.cert_count = saved_certs;
+
+    /* Same for session_count, which open_session/close_session iterate. */
+    ns.session_count = EAI_NETSEC_MAX_SESSIONS + 3;
+    if (eai_fw_netsec_open_session(&ns, "counts.local", EAI_TLS_1_3, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_close_session(&ns, "counts.local") != EAI_ERR_INVALID) {
+        FAIL("oversized session_count was not refused at the boundary");
+        return;
+    }
+    ns.session_count = 0;
+
+    /* A valid context still works afterwards: the guard rejects, it does not latch. */
+    if (eai_fw_netsec_open_session(&ns, "counts.local", EAI_TLS_1_3, false) != EAI_OK ||
+        ns.session_count != 1) {
+        FAIL("guard refused a well-formed context");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -1225,6 +1288,7 @@ int main(void)
     test_netsec_session_slots_reused_after_close();
     test_netsec_expiring_certs_accuracy();
     test_netsec_duplicate_and_aliased_sessions();
+    test_netsec_rejects_out_of_range_counts();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);

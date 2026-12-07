@@ -5,6 +5,7 @@
 #include "eai_fw/network_security.h"
 #include "eai/log.h"
 
+#include <stddef.h>
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
@@ -31,6 +32,17 @@ static const char *tls_version_str(eai_tls_version_t v) {
         case EAI_DTLS_1_2: return "DTLS 1.2";
         default:           return "UNKNOWN";
     }
+}
+
+/* The context is caller-allocated, so cert_count/session_count are inputs at this
+ * boundary, not invariants this module can assume. A context that was never passed
+ * through eai_fw_netsec_init() (or was corrupted afterwards) can carry counts beyond
+ * the array capacities, which would make the lookup loops below index past certs[] /
+ * sessions[] before any capacity check runs. Validate the counts, do not clamp them:
+ * a count that large means the whole context is untrustworthy. */
+static bool netsec_counts_valid(const eai_fw_network_security_t *ns) {
+    return ns->cert_count >= 0 && ns->cert_count <= EAI_NETSEC_MAX_CERTS &&
+           ns->session_count >= 0 && ns->session_count <= EAI_NETSEC_MAX_SESSIONS;
 }
 
 static int find_cert_index(const eai_fw_network_security_t *ns, const char *cn) {
@@ -73,6 +85,7 @@ eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
                                      uint64_t not_before, uint64_t not_after,
                                      bool is_ca) {
     if (!ns || !cn || !fingerprint) return EAI_ERR_INVALID;
+    if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
     if (cn[0] == '\0' || fingerprint[0] == '\0') return EAI_ERR_INVALID;
     size_t cn_len = strlen(cn);
     size_t fp_len = strlen(fingerprint);
@@ -108,6 +121,7 @@ eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
 
 eai_status_t eai_fw_netsec_pin_cert(eai_fw_network_security_t *ns, const char *cn) {
     if (!ns || !cn) return EAI_ERR_INVALID;
+    if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
 
     for (int i = 0; i < ns->cert_count; i++) {
         if (strcmp(ns->certs[i].common_name, cn) == 0) {
@@ -121,6 +135,7 @@ eai_status_t eai_fw_netsec_pin_cert(eai_fw_network_security_t *ns, const char *c
 
 eai_status_t eai_fw_netsec_revoke_cert(eai_fw_network_security_t *ns, const char *cn) {
     if (!ns || !cn) return EAI_ERR_INVALID;
+    if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
 
     for (int i = 0; i < ns->cert_count; i++) {
         if (strcmp(ns->certs[i].common_name, cn) == 0) {
@@ -134,6 +149,7 @@ eai_status_t eai_fw_netsec_revoke_cert(eai_fw_network_security_t *ns, const char
 
 eai_status_t eai_fw_netsec_check_cert(eai_fw_network_security_t *ns, const char *cn) {
     if (!ns || !cn) return EAI_ERR_INVALID;
+    if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
 
     for (int i = 0; i < ns->cert_count; i++) {
         if (strcmp(ns->certs[i].common_name, cn) == 0) {
@@ -155,6 +171,7 @@ eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
                                          const char *endpoint, eai_tls_version_t version,
                                          bool mtls) {
     if (!ns || !endpoint || endpoint[0] == '\0') return EAI_ERR_INVALID;
+    if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
     size_t elen = strlen(endpoint);
     if (elen >= EAI_NETSEC_CERT_CN_MAX) return EAI_ERR_INVALID;
 
@@ -237,6 +254,7 @@ eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
 
 eai_status_t eai_fw_netsec_close_session(eai_fw_network_security_t *ns, const char *endpoint) {
     if (!ns || !endpoint) return EAI_ERR_INVALID;
+    if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
 
     for (int i = 0; i < ns->session_count; i++) {
         if (strcmp(ns->sessions[i].endpoint, endpoint) == 0 && ns->sessions[i].active) {
@@ -266,7 +284,7 @@ bool eai_fw_netsec_key_rotation_due(const eai_fw_network_security_t *ns) {
 }
 
 int eai_fw_netsec_expiring_certs(const eai_fw_network_security_t *ns, uint32_t days) {
-    if (!ns) return 0;
+    if (!ns || !netsec_counts_valid(ns)) return 0;
 
     uint64_t now = netsec_now();
     uint64_t delta = (uint64_t)days * 86400ULL;
@@ -284,7 +302,7 @@ int eai_fw_netsec_expiring_certs(const eai_fw_network_security_t *ns, uint32_t d
 }
 
 int eai_fw_netsec_expired_certs(const eai_fw_network_security_t *ns) {
-    if (!ns) return 0;
+    if (!ns || !netsec_counts_valid(ns)) return 0;
 
     uint64_t now = netsec_now();
     int count = 0;
@@ -300,6 +318,11 @@ int eai_fw_netsec_expired_certs(const eai_fw_network_security_t *ns) {
 
 void eai_fw_netsec_report(const eai_fw_network_security_t *ns) {
     if (!ns) return;
+    if (!netsec_counts_valid(ns)) {
+        EAI_LOG_ERROR(MOD, "refusing to report on a context with out-of-range counts (certs=%d, sessions=%d)",
+                      ns->cert_count, ns->session_count);
+        return;
+    }
 
     printf("\n=== Network Security Report ===\n");
     printf("Min TLS: %s | mTLS: %s | Cert pinning: %s\n",
