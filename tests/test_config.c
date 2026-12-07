@@ -168,6 +168,84 @@ static void test_config_constants(void)
     PASS();
 }
 
+static void test_config_reload_and_provider_override_no_leak(void)
+{
+    TEST(config_reload_and_provider_override_no_leak);
+    eai_config_t cfg;
+    eai_config_init(&cfg);
+
+    /* Load a populated profile, then switch to a smaller MIN profile without
+     * manually calling eai_config_free() in between: prior allocations must be
+     * freed and stale lists/flags must be cleared. */
+    if (eai_config_load_profile(&cfg, "industrial-gateway") != EAI_OK ||
+        cfg.connector_count != 3 || cfg.tool_count != 3 ||
+        cfg.runtime_multi.provider_count != 2) {
+        eai_config_free(&cfg);
+        FAIL("initial industrial-gateway load failed"); return;
+    }
+
+    /* Unknown profile must refuse without wiping existing state. */
+    if (eai_config_load_profile(&cfg, "nonexistent") != EAI_ERR_NOT_FOUND ||
+        cfg.connector_count != 3) {
+        eai_config_free(&cfg);
+        FAIL("unknown profile corrupted existing config"); return;
+    }
+
+    if (eai_config_load_profile(&cfg, "mobile-edge") != EAI_OK ||
+        cfg.variant != EAI_VARIANT_MIN || cfg.mode != EAI_MODE_HYBRID ||
+        cfg.connector_count != 0 || cfg.runtime_multi.provider_count != 0 ||
+        cfg.tool_count != 2 || cfg.observability ||
+        !cfg.runtime_single.provider ||
+        strcmp(cfg.runtime_single.provider, "llama.cpp") != 0) {
+        eai_config_free(&cfg);
+        FAIL("mobile-edge reload retained stale state from previous profile"); return;
+    }
+
+    /* Switch again from single-provider profile to adaptive profile. */
+    if (eai_config_load_profile(&cfg, "adaptive-edge") != EAI_OK ||
+        cfg.runtime_single.provider != NULL ||
+        cfg.connector_count != 1 || cfg.tool_count != 7 ||
+        !cfg.adaptive.enable_learning) {
+        eai_config_free(&cfg);
+        FAIL("adaptive-edge reload retained stale single provider"); return;
+    }
+
+    /* Layer --config file overriding provider multiple times (LSan check). */
+    eai_config_load_profile(&cfg, "mobile-edge");
+    const char *path = "eai_test_override_cfg.yaml";
+    FILE *fp = fopen(path, "w");
+    if (!fp) {
+        eai_config_free(&cfg);
+        FAIL("could not create override config file"); return;
+    }
+    fputs("provider: onnxruntime\n"
+          "provider: tflite\n", fp);
+    fclose(fp);
+
+    eai_status_t st = eai_config_load_file(&cfg, path);
+    remove(path);
+    if (st != EAI_OK || !cfg.runtime_single.provider ||
+        strcmp(cfg.runtime_single.provider, "tflite") != 0 ||
+        cfg.tool_count != 2) {
+        eai_config_free(&cfg);
+        FAIL("load_file provider override failed or lost layered profile tools"); return;
+    }
+
+    /* Out-of-range counts must be refused cleanly without OOB reads. */
+    int saved_tools = cfg.tool_count;
+    cfg.tool_count = EAI_CONFIG_MAX_TOOLS + 5;
+    if (eai_config_load_profile(&cfg, "bci-assistive") != EAI_ERR_INVALID ||
+        eai_config_load_file(&cfg, path) != EAI_ERR_INVALID) {
+        cfg.tool_count = saved_tools;
+        eai_config_free(&cfg);
+        FAIL("out-of-range tool_count was not refused"); return;
+    }
+    cfg.tool_count = saved_tools;
+
+    eai_config_free(&cfg);
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Config Tests ===\n");
@@ -175,6 +253,7 @@ int main(void)
     test_config_load_profiles_and_free();
     test_config_load_file_and_errors();
     test_config_constants();
+    test_config_reload_and_provider_override_no_leak();
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;

@@ -11,6 +11,54 @@
 
 #define LOG_MOD "config"
 
+static bool config_counts_valid(const eai_config_t *cfg)
+{
+    return cfg->tool_count >= 0 && cfg->tool_count <= EAI_CONFIG_MAX_TOOLS &&
+           cfg->connector_count >= 0 && cfg->connector_count <= EAI_CONFIG_MAX_CONNECTORS &&
+           cfg->runtime_multi.provider_count >= 0 &&
+           cfg->runtime_multi.provider_count <= EAI_CONFIG_MAX_PROVIDERS;
+}
+
+static void free_str_list(const char **arr, int *count, int max)
+{
+    int n = *count;
+    if (n < 0) n = 0;
+    if (n > max) n = max;
+    for (int i = 0; i < n; i++) {
+        free((void *)arr[i]);
+        arr[i] = NULL;
+    }
+    *count = 0;
+}
+
+static eai_status_t config_append_str(const char **arr, int *count, int cap, const char *val)
+{
+    if (*count < 0 || *count >= cap) return EAI_OK;
+    char *copy = strdup(val);
+    if (!copy) return EAI_ERR_NOMEM;
+    arr[(*count)++] = copy;
+    return EAI_OK;
+}
+
+static eai_status_t config_append_many(const char **arr, int *count, int cap,
+                                       const char *const *items, int item_count)
+{
+    for (int i = 0; i < item_count; i++) {
+        eai_status_t st = config_append_str(arr, count, cap, items[i]);
+        if (st != EAI_OK) return st;
+    }
+    return EAI_OK;
+}
+
+static eai_status_t config_set_single_provider(eai_config_t *cfg, const char *val)
+{
+    char *copy = strdup(val);
+    if (!copy) return EAI_ERR_NOMEM;
+    free((void *)cfg->runtime_single.provider);
+    cfg->runtime_single.provider = copy;
+    return EAI_OK;
+}
+
 eai_status_t eai_config_init(eai_config_t *cfg)
 {
     if (!cfg) return EAI_ERR_INVALID;
@@ -26,6 +74,7 @@ eai_status_t eai_config_init(eai_config_t *cfg)
 eai_status_t eai_config_load_file(eai_config_t *cfg, const char *path)
 {
     if (!cfg || !path) return EAI_ERR_INVALID;
+    if (!config_counts_valid(cfg)) return EAI_ERR_INVALID;
 
     FILE *fp = fopen(path, "r");
     if (!fp) {
@@ -46,14 +95,21 @@ eai_status_t eai_config_load_file(eai_config_t *cfg, const char *path)
         if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0') continue;
 
         if (sscanf(p, "- %255s", val) == 1) {
-            if (list == LIST_TOOLS && cfg->tool_count < EAI_CONFIG_MAX_TOOLS) {
-                cfg->tools[cfg->tool_count++] = strdup(val);
-            } else if (list == LIST_CONNECTORS &&
-                       cfg->connector_count < EAI_CONFIG_MAX_CONNECTORS) {
-                cfg->connectors[cfg->connector_count++] = strdup(val);
-            } else if (list == LIST_PROVIDERS &&
-                       cfg->runtime_multi.provider_count < EAI_CONFIG_MAX_PROVIDERS) {
-                cfg->runtime_multi.providers[cfg->runtime_multi.provider_count++] = strdup(val);
+            eai_status_t append_st = EAI_OK;
+            if (list == LIST_TOOLS) {
+                append_st = config_append_str(cfg->tools, &cfg->tool_count,
+                                              EAI_CONFIG_MAX_TOOLS, val);
+            } else if (list == LIST_CONNECTORS) {
+                append_st = config_append_str(cfg->connectors, &cfg->connector_count,
+                                              EAI_CONFIG_MAX_CONNECTORS, val);
+            } else if (list == LIST_PROVIDERS) {
+                append_st = config_append_str(cfg->runtime_multi.providers,
+                                              &cfg->runtime_multi.provider_count,
+                                              EAI_CONFIG_MAX_PROVIDERS, val);
+            }
+            if (append_st != EAI_OK) {
+                fclose(fp);
+                return append_st;
             }
             continue;
         }
@@ -81,7 +137,11 @@ eai_status_t eai_config_load_file(eai_config_t *cfg, const char *path)
             else if (strcmp(val, "local-first") == 0) cfg->mode = EAI_MODE_LOCAL;
         }
         else if (sscanf(p, "provider: %255s", val) == 1) {
-            cfg->runtime_single.provider = strdup(val);
+            eai_status_t pst = config_set_single_provider(cfg, val);
+            if (pst != EAI_OK) {
+                fclose(fp);
+                return pst;
+            }
         }
         else if (sscanf(p, "cloud_fallback: %255s", val) == 1) {
             cfg->policy.cloud_fallback = (strcmp(val, "true") == 0);
@@ -115,75 +175,126 @@ eai_status_t eai_config_load_file(eai_config_t *cfg, const char *path)
     return EAI_OK;
 }
 
+typedef struct {
+    const char        *name;
+    eai_variant_t      variant;
+    eai_mode_t         mode;
+    const char        *single_provider;
+    const char *const *providers;
+    int                provider_count;
+    const char *const *connectors;
+    int                connector_count;
+    const char *const *tools;
+    int                tool_count;
+    bool               observability;
+    bool               has_adaptive;
+} config_profile_spec_t;
+
+static const config_profile_spec_t *find_profile_spec(const char *profile_name)
+{
+    static const char *const smart_camera_providers[] = {"onnxruntime"};
+    static const char *const smart_camera_tools[] = {"device.read_sensor", "http.get"};
+
+    static const char *const ind_gw_providers[] = {"onnxruntime", "llama.cpp"};
+    static const char *const ind_gw_connectors[] = {"mqtt", "opcua", "modbus"};
+    static const char *const ind_gw_tools[] = {"mqtt.publish", "device.read_sensor", "http.get"};
+
+    static const char *const robot_providers[] = {"onnxruntime", "tflite"};
+    static const char *const robot_connectors[] = {"can", "mqtt"};
+    static const char *const robot_tools[] = {"device.read_sensor", "mqtt.publish"};
+
+    static const char *const mobile_tools[] = {"http.get", "device.read_sensor"};
+
+    static const char *const adaptive_providers[] = {"llama.cpp"};
+    static const char *const adaptive_connectors[] = {"mqtt"};
+    static const char *const adaptive_tools[] = {
+        "device.read_sensor", "http.get", "mqtt.publish",
+        "preference.set", "preference.get", "feedback.record", "model.status"
+    };
+
+    static const config_profile_spec_t specs[] = {
+        {
+            "smart-camera", EAI_VARIANT_FRAMEWORK, EAI_MODE_LOCAL, NULL,
+            smart_camera_providers, 1, NULL, 0, smart_camera_tools, 2, true, false
+        },
+        {
+            "industrial-gateway", EAI_VARIANT_FRAMEWORK, EAI_MODE_LOCAL, NULL,
+            ind_gw_providers, 2, ind_gw_connectors, 3, ind_gw_tools, 3, true, false
+        },
+        {
+            "robot-controller", EAI_VARIANT_FRAMEWORK, EAI_MODE_LOCAL, NULL,
+            robot_providers, 2, robot_connectors, 2, robot_tools, 2, true, false
+        },
+        {
+            "mobile-edge", EAI_VARIANT_MIN, EAI_MODE_HYBRID, "llama.cpp",
+            NULL, 0, NULL, 0, mobile_tools, 2, false, false
+        },
+        {
+            "adaptive-edge", EAI_VARIANT_FRAMEWORK, EAI_MODE_HYBRID, NULL,
+            adaptive_providers, 1, adaptive_connectors, 1, adaptive_tools, 7, true, true
+        },
+        {
+            "bci-assistive", EAI_VARIANT_MIN, EAI_MODE_LOCAL, NULL,
+            NULL, 0, NULL, 0, NULL, 0, true, false
+        },
+    };
+
+    for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
+        if (strcmp(profile_name, specs[i].name) == 0) {
+            return &specs[i];
+        }
+    }
+    return NULL;
+}
+
 eai_status_t eai_config_load_profile(eai_config_t *cfg, const char *profile_name)
 {
     if (!cfg || !profile_name) return EAI_ERR_INVALID;
+    if (!config_counts_valid(cfg)) return EAI_ERR_INVALID;
 
-    if (strcmp(profile_name, "smart-camera") == 0) {
-        cfg->variant = EAI_VARIANT_FRAMEWORK;
-        cfg->mode    = EAI_MODE_LOCAL;
-        cfg->runtime_multi.providers[0] = strdup("onnxruntime");
-        cfg->runtime_multi.provider_count = 1;
-        cfg->tools[0] = strdup("device.read_sensor");
-        cfg->tools[1] = strdup("http.get");
-        cfg->tool_count = 2;
-        cfg->observability = true;
+    const config_profile_spec_t *spec = find_profile_spec(profile_name);
+    if (!spec) {
+        EAI_LOG_WARN(LOG_MOD, "unknown profile: %s", profile_name);
+        return EAI_ERR_NOT_FOUND;
     }
-    else if (strcmp(profile_name, "industrial-gateway") == 0) {
-        cfg->variant = EAI_VARIANT_FRAMEWORK;
-        cfg->mode    = EAI_MODE_LOCAL;
-        cfg->runtime_multi.providers[0] = strdup("onnxruntime");
-        cfg->runtime_multi.providers[1] = strdup("llama.cpp");
-        cfg->runtime_multi.provider_count = 2;
-        cfg->connectors[0] = strdup("mqtt");
-        cfg->connectors[1] = strdup("opcua");
-        cfg->connectors[2] = strdup("modbus");
-        cfg->connector_count = 3;
-        cfg->tools[0] = strdup("mqtt.publish");
-        cfg->tools[1] = strdup("device.read_sensor");
-        cfg->tools[2] = strdup("http.get");
-        cfg->tool_count = 3;
-        cfg->observability = true;
+
+    /* Reset prior heap allocations and fields so reloading a profile onto an
+     * existing context neither leaks memory nor retains stale entries. */
+    eai_config_free(cfg);
+    eai_config_init(cfg);
+
+    cfg->variant = spec->variant;
+    cfg->mode    = spec->mode;
+    cfg->observability = spec->observability;
+
+    eai_status_t st = EAI_OK;
+    if (spec->single_provider) {
+        st = config_set_single_provider(cfg, spec->single_provider);
     }
-    else if (strcmp(profile_name, "robot-controller") == 0) {
-        cfg->variant = EAI_VARIANT_FRAMEWORK;
-        cfg->mode    = EAI_MODE_LOCAL;
-        cfg->runtime_multi.providers[0] = strdup("onnxruntime");
-        cfg->runtime_multi.providers[1] = strdup("tflite");
-        cfg->runtime_multi.provider_count = 2;
-        cfg->connectors[0] = strdup("can");
-        cfg->connectors[1] = strdup("mqtt");
-        cfg->connector_count = 2;
-        cfg->tools[0] = strdup("device.read_sensor");
-        cfg->tools[1] = strdup("mqtt.publish");
-        cfg->tool_count = 2;
-        cfg->observability = true;
+    if (st == EAI_OK && spec->provider_count > 0) {
+        st = config_append_many(cfg->runtime_multi.providers,
+                                &cfg->runtime_multi.provider_count,
+                                EAI_CONFIG_MAX_PROVIDERS,
+                                spec->providers, spec->provider_count);
     }
-    else if (strcmp(profile_name, "mobile-edge") == 0) {
-        cfg->variant = EAI_VARIANT_MIN;
-        cfg->mode    = EAI_MODE_HYBRID;
-        cfg->runtime_single.provider = strdup("llama.cpp");
-        cfg->tools[0] = strdup("http.get");
-        cfg->tools[1] = strdup("device.read_sensor");
-        cfg->tool_count = 2;
-        cfg->observability = false;
+    if (st == EAI_OK && spec->connector_count > 0) {
+        st = config_append_many(cfg->connectors,
+                                &cfg->connector_count,
+                                EAI_CONFIG_MAX_CONNECTORS,
+                                spec->connectors, spec->connector_count);
     }
-    else if (strcmp(profile_name, "adaptive-edge") == 0) {
-        cfg->variant = EAI_VARIANT_FRAMEWORK;
-        cfg->mode    = EAI_MODE_HYBRID;
-        cfg->runtime_multi.providers[0] = strdup("llama.cpp");
-        cfg->runtime_multi.provider_count = 1;
-        cfg->connectors[0] = strdup("mqtt");
-        cfg->connector_count = 1;
-        cfg->tools[0] = strdup("device.read_sensor");
-        cfg->tools[1] = strdup("http.get");
-        cfg->tools[2] = strdup("mqtt.publish");
-        cfg->tools[3] = strdup("preference.set");
-        cfg->tools[4] = strdup("preference.get");
-        cfg->tools[5] = strdup("feedback.record");
-        cfg->tools[6] = strdup("model.status");
-        cfg->tool_count = 7;
-        cfg->observability = true;
+    if (st == EAI_OK && spec->tool_count > 0) {
+        st = config_append_many(cfg->tools,
+                                &cfg->tool_count,
+                                EAI_CONFIG_MAX_TOOLS,
+                                spec->tools, spec->tool_count);
+    }
+    if (st != EAI_OK) {
+        eai_config_free(cfg);
+        return st;
+    }
+
+    if (spec->has_adaptive) {
         cfg->adaptive.enable_learning = true;
         cfg->adaptive.enable_preferences = true;
         cfg->adaptive.learning_rate = 0.0001f;
@@ -193,24 +304,14 @@ eai_status_t eai_config_load_profile(eai_config_t *cfg, const char *profile_name
         cfg->adaptive.train_during_idle = true;
         cfg->adaptive.max_training_steps_per_cycle = 100;
     }
-    else if (strcmp(profile_name, "bci-assistive") == 0) {
-        cfg->variant = EAI_VARIANT_MIN;
-        cfg->mode    = EAI_MODE_LOCAL;
-        cfg->policy.cloud_fallback = false;
-        cfg->observability = true;
-    }
-    else {
-        EAI_LOG_WARN(LOG_MOD, "unknown profile: %s", profile_name);
-        return EAI_ERR_NOT_FOUND;
-    }
 
-    EAI_LOG_INFO(LOG_MOD, "loaded profile: %s", profile_name);
+    EAI_LOG_INFO(LOG_MOD, "loaded profile: %s", spec->name);
     return EAI_OK;
 }
 
 void eai_config_dump(const eai_config_t *cfg)
 {
-    if (!cfg) return;
+    if (!cfg || !config_counts_valid(cfg)) return;
     const char *variant_str = cfg->variant == EAI_VARIANT_MIN ? "min" : "framework";
     const char *mode_str = cfg->mode == EAI_MODE_LOCAL ? "local"
                          : cfg->mode == EAI_MODE_CLOUD ? "cloud" : "hybrid";
@@ -222,10 +323,10 @@ void eai_config_dump(const eai_config_t *cfg)
     printf("  cloud_fallback: %s\n", cfg->policy.cloud_fallback ? "true" : "false");
     printf("  tools (%d):\n", cfg->tool_count);
     for (int i = 0; i < cfg->tool_count; i++)
-        printf("    - %s\n", cfg->tools[i]);
+        printf("    - %s\n", cfg->tools[i] ? cfg->tools[i] : "(null)");
     printf("  connectors (%d):\n", cfg->connector_count);
     for (int i = 0; i < cfg->connector_count; i++)
-        printf("    - %s\n", cfg->connectors[i]);
+        printf("    - %s\n", cfg->connectors[i] ? cfg->connectors[i] : "(null)");
     printf("  adaptive:\n");
     printf("    learning:     %s\n", cfg->adaptive.enable_learning ? "true" : "false");
     printf("    preferences:  %s\n", cfg->adaptive.enable_preferences ? "true" : "false");
@@ -243,21 +344,8 @@ void eai_config_free(eai_config_t *cfg)
         free((void *)cfg->runtime_single.provider);
         cfg->runtime_single.provider = NULL;
     }
-    for (int i = 0; i < cfg->tool_count; i++) {
-        if (cfg->tools[i]) {
-            free((void *)cfg->tools[i]);
-            cfg->tools[i] = NULL;
-        }
-    }
-    cfg->tool_count = 0;
-    for (int i = 0; i < cfg->connector_count; i++) {
-        free((void *)cfg->connectors[i]);
-        cfg->connectors[i] = NULL;
-    }
-    cfg->connector_count = 0;
-    for (int i = 0; i < cfg->runtime_multi.provider_count; i++) {
-        free((void *)cfg->runtime_multi.providers[i]);
-        cfg->runtime_multi.providers[i] = NULL;
-    }
-    cfg->runtime_multi.provider_count = 0;
+    free_str_list(cfg->tools, &cfg->tool_count, EAI_CONFIG_MAX_TOOLS);
+    free_str_list(cfg->connectors, &cfg->connector_count, EAI_CONFIG_MAX_CONNECTORS);
+    free_str_list(cfg->runtime_multi.providers,
+                  &cfg->runtime_multi.provider_count, EAI_CONFIG_MAX_PROVIDERS);
 }
