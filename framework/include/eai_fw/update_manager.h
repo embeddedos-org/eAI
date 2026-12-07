@@ -83,6 +83,7 @@ typedef struct {
     uint32_t             dropped_history;
     eai_updmgr_verify_fn authenticator;
     void                *authenticator_ctx;
+    bool                 auth_rejected;
 } eai_fw_update_manager_t;
 
 /* Initialize manager state with optional config (defaults to A/B + require_signature=true). */

@@ -45,6 +45,8 @@ eai_status_t eai_fw_updmgr_set_authenticator(eai_fw_update_manager_t *mgr,
     if (!mgr) return EAI_ERR_INVALID;
     mgr->authenticator = fn;
     mgr->authenticator_ctx = user_data;
+    /* A prior acceptance belongs to the previous authenticator; force re-verification. */
+    mgr->verified = false;
     return EAI_OK;
 }
 
@@ -89,6 +91,7 @@ eai_status_t eai_fw_updmgr_check_update(eai_fw_update_manager_t *mgr,
     mgr->state = EAI_UPDMGR_CHECKING;
     mgr->last_check_ts = updmgr_now();
     mgr->verified = false;
+    mgr->auth_rejected = false;
     mgr->staged_path[0] = '\0';
     mgr->pending_hash[0] = '\0';
 
@@ -126,6 +129,11 @@ eai_status_t eai_fw_updmgr_stage(eai_fw_update_manager_t *mgr, const char *updat
 
 eai_status_t eai_fw_updmgr_verify(eai_fw_update_manager_t *mgr) {
     if (!mgr || mgr->pending_version[0] == '\0') return EAI_ERR_INVALID;
+    if (mgr->staged_path[0] == '\0') {
+        EAI_LOG_ERROR(MOD, "cannot verify: no artifact staged");
+        mgr->verified = false;
+        return EAI_ERR_INVALID;
+    }
 
     mgr->verified = false;
     mgr->state = EAI_UPDMGR_VERIFYING;
@@ -150,10 +158,13 @@ eai_status_t eai_fw_updmgr_verify(eai_fw_update_manager_t *mgr) {
                             mgr->authenticator_ctx)) {
         EAI_LOG_ERROR(MOD, "authenticator rejected update %s", mgr->pending_version);
         mgr->state = EAI_UPDMGR_FAILED;
+        /* Retain the rejection: re-staging or rolling back must not clear it. */
+        mgr->auth_rejected = true;
         return EAI_ERR_PERMISSION;
     }
 
     mgr->verified = true;
+    mgr->auth_rejected = false;
     if (mgr->authenticator || mgr->config.require_signature) {
         EAI_LOG_INFO(MOD, "verification passed for version %s", mgr->pending_version);
     } else {
@@ -166,6 +177,11 @@ eai_status_t eai_fw_updmgr_verify(eai_fw_update_manager_t *mgr) {
 eai_status_t eai_fw_updmgr_apply(eai_fw_update_manager_t *mgr) {
     if (!mgr || mgr->pending_version[0] == '\0') return EAI_ERR_INVALID;
     if (mgr->state == EAI_UPDMGR_FAILED) return EAI_ERR_PERMISSION;
+    if (mgr->auth_rejected) {
+        EAI_LOG_ERROR(MOD, "cannot apply: authenticator rejected this update");
+        mgr->state = EAI_UPDMGR_FAILED;
+        return EAI_ERR_PERMISSION;
+    }
 
     if (mgr->config.require_signature && mgr->pending_hash[0] == '\0') {
         EAI_LOG_ERROR(MOD, "cannot apply unverified update: signature required");
@@ -177,7 +193,7 @@ eai_status_t eai_fw_updmgr_apply(eai_fw_update_manager_t *mgr) {
         mgr->state = EAI_UPDMGR_FAILED;
         return EAI_ERR_PERMISSION;
     }
-    if (mgr->config.ab_partition_enabled && mgr->staged_path[0] == '\0') {
+    if (mgr->staged_path[0] == '\0') {
         EAI_LOG_ERROR(MOD, "cannot apply: nothing staged");
         mgr->state = EAI_UPDMGR_FAILED;
         return EAI_ERR_PERMISSION;
