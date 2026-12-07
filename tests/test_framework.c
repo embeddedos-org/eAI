@@ -1325,6 +1325,20 @@ static void test_netsec_replace_cert_lifecycle(void)
         return;
     }
 
+    /* Case-variant CN re-registration with revoked key material must be refused
+     * (RFC 4343 ASCII case-insensitive CN binding), and both casings must still fail. */
+    if (eai_fw_netsec_add_cert(&ns, "API.local", "AB:CD",
+                               now - 30, now + 7200, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_replace_cert(&ns, "API.local", "ab:cd",
+                                   now - 30, now + 7200, false) != EAI_ERR_PERMISSION ||
+        eai_fw_netsec_check_cert(&ns, "api.local") != EAI_ERR_PERMISSION ||
+        eai_fw_netsec_check_cert(&ns, "API.local") != EAI_ERR_PERMISSION ||
+        eai_fw_netsec_open_session(&ns, "API.local", EAI_TLS_1_3, false) != EAI_ERR_PERMISSION ||
+        ns.cert_count != 1) {
+        FAIL("case-variant CN bypassed revocation binding");
+        return;
+    }
+
     /* Replace in place (passing aliased CN pointer) clears revocation and pinned. */
     if (eai_fw_netsec_replace_cert(&ns, ns.certs[0].common_name, "EF:01",
                                    now - 30, now + 7200, true) != EAI_OK ||

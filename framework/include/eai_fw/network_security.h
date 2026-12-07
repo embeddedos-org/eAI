@@ -119,6 +119,7 @@ eai_status_t eai_fw_netsec_init(eai_fw_network_security_t *ns, const eai_netsec_
  *
  * @param ns           Initialized context. Must not be NULL.
  * @param cn           Common name, non-empty, < EAI_NETSEC_CERT_CN_MAX chars.
+ *                     Matched ASCII case-insensitively (RFC 4343).
  * @param fingerprint  Fingerprint, non-empty, < EAI_NETSEC_HASH_MAX chars.
  * @param not_before   Start of validity (Unix seconds), <= not_after.
  * @param not_after    End of validity (Unix seconds).
@@ -154,7 +155,7 @@ eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
  *
  * @param ns           Initialized context. Must not be NULL.
  * @param cn           Common name of an existing certificate, non-empty,
- *                     < EAI_NETSEC_CERT_CN_MAX chars.
+ *                     < EAI_NETSEC_CERT_CN_MAX chars (matched ASCII case-insensitively).
  * @param fingerprint  New fingerprint, non-empty, < EAI_NETSEC_HASH_MAX chars.
  * @param not_before   Start of validity (Unix seconds), <= not_after.
  * @param not_after    End of validity (Unix seconds).
@@ -196,11 +197,14 @@ eai_status_t eai_fw_netsec_pin_cert(eai_fw_network_security_t *ns, const char *c
 /* Mark a registered certificate as revoked.
  *
  * Revocation binds to the normalized fingerprint token (ASCII case-folded with
- * `:`, `-`, and whitespace ignored): a revoked CN may be replaced via
- * eai_fw_netsec_replace_cert() only with a different fingerprint (which clears
- * `pinned`, so the caller must re-pin explicitly); attempting to replace it with
- * an equivalent fingerprint is refused with EAI_ERR_PERMISSION. Existing sessions
- * are not torn down; the revocation takes effect on the next check or open.
+ * `:`, `-`, and whitespace ignored) under the ASCII case-insensitive subject CN
+ * (RFC 4343): a revoked CN cannot be re-registered under another casing
+ * (eai_fw_netsec_add_cert() returns EAI_ERR_INVALID), check/open reject every
+ * casing with EAI_ERR_PERMISSION, and eai_fw_netsec_replace_cert() may rotate it
+ * only with a different fingerprint (which clears `pinned`, so the caller must
+ * re-pin explicitly); attempting to replace it with an equivalent fingerprint is
+ * refused with EAI_ERR_PERMISSION. Existing sessions are not torn down; the
+ * revocation takes effect on the next check or open.
  *
  * @param ns  Initialized context. Must not be NULL.
  * @param cn  Common name of a registered certificate. Must not be NULL.
@@ -249,7 +253,7 @@ eai_status_t eai_fw_netsec_check_cert(eai_fw_network_security_t *ns, const char 
  *
  * @param ns        Initialized context. Must not be NULL.
  * @param endpoint  Endpoint name, non-empty, < EAI_NETSEC_CERT_CN_MAX chars. Matched
- *                  against certificate CNs exactly and case-sensitively.
+ *                  against certificate CNs ASCII case-insensitively (RFC 4343).
  * @param version   Negotiated TLS/DTLS version for this session.
  * @param mtls      True if mutual TLS was performed.
  * @return EAI_OK on success;

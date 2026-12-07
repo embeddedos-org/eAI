@@ -45,9 +45,23 @@ static bool netsec_counts_valid(const eai_fw_network_security_t *ns) {
            ns->session_count >= 0 && ns->session_count <= EAI_NETSEC_MAX_SESSIONS;
 }
 
+static char fold_ascii_upper(char ch) {
+    return (ch >= 'a' && ch <= 'z') ? (char)(ch - ('a' - 'A')) : ch;
+}
+
+static bool cn_equals_ci(const char *a, const char *b) {
+    size_t i = 0;
+    for (; a[i] != '\0' && b[i] != '\0'; i++) {
+        if (fold_ascii_upper(a[i]) != fold_ascii_upper(b[i])) {
+            return false;
+        }
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
 static int find_cert_index(const eai_fw_network_security_t *ns, const char *cn) {
     for (int i = 0; i < ns->cert_count; i++) {
-        if (strcmp(ns->certs[i].common_name, cn) == 0) {
+        if (cn_equals_ci(ns->certs[i].common_name, cn)) {
             return i;
         }
     }
@@ -82,10 +96,6 @@ eai_status_t eai_fw_netsec_init(eai_fw_network_security_t *ns, const eai_netsec_
 
 static bool is_fp_separator(char ch) {
     return ch == ':' || ch == '-' || ch == ' ' || ch == '\t';
-}
-
-static char fold_ascii_upper(char ch) {
-    return (ch >= 'a' && ch <= 'z') ? (char)(ch - ('a' - 'A')) : ch;
 }
 
 static bool fingerprints_match(const char *a, const char *b) {
@@ -212,48 +222,42 @@ eai_status_t eai_fw_netsec_pin_cert(eai_fw_network_security_t *ns, const char *c
     if (!ns || !cn) return EAI_ERR_INVALID;
     if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
 
-    for (int i = 0; i < ns->cert_count; i++) {
-        if (strcmp(ns->certs[i].common_name, cn) == 0) {
-            ns->certs[i].pinned = true;
-            EAI_LOG_INFO(MOD, "pinned certificate: %s", cn);
-            return EAI_OK;
-        }
-    }
-    return EAI_ERR_NOT_FOUND;
+    int idx = find_cert_index(ns, cn);
+    if (idx < 0) return EAI_ERR_NOT_FOUND;
+
+    ns->certs[idx].pinned = true;
+    EAI_LOG_INFO(MOD, "pinned certificate: %s", ns->certs[idx].common_name);
+    return EAI_OK;
 }
 
 eai_status_t eai_fw_netsec_revoke_cert(eai_fw_network_security_t *ns, const char *cn) {
     if (!ns || !cn) return EAI_ERR_INVALID;
     if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
 
-    for (int i = 0; i < ns->cert_count; i++) {
-        if (strcmp(ns->certs[i].common_name, cn) == 0) {
-            ns->certs[i].status = EAI_CERT_REVOKED;
-            EAI_LOG_WARN(MOD, "revoked certificate: %s", cn);
-            return EAI_OK;
-        }
-    }
-    return EAI_ERR_NOT_FOUND;
+    int idx = find_cert_index(ns, cn);
+    if (idx < 0) return EAI_ERR_NOT_FOUND;
+
+    ns->certs[idx].status = EAI_CERT_REVOKED;
+    EAI_LOG_WARN(MOD, "revoked certificate: %s", ns->certs[idx].common_name);
+    return EAI_OK;
 }
 
 eai_status_t eai_fw_netsec_check_cert(eai_fw_network_security_t *ns, const char *cn) {
     if (!ns || !cn) return EAI_ERR_INVALID;
     if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
 
-    for (int i = 0; i < ns->cert_count; i++) {
-        if (strcmp(ns->certs[i].common_name, cn) == 0) {
-            uint64_t now = netsec_now();
-            eai_certificate_t *c = &ns->certs[i];
+    int idx = find_cert_index(ns, cn);
+    if (idx < 0) return EAI_ERR_NOT_FOUND;
 
-            if (c->status == EAI_CERT_REVOKED) return EAI_ERR_PERMISSION;
-            if (now < c->not_before) { c->status = EAI_CERT_NOT_YET_VALID; return EAI_ERR_INVALID; }
-            if (now > c->not_after)  { c->status = EAI_CERT_EXPIRED; return EAI_ERR_TIMEOUT; }
+    uint64_t now = netsec_now();
+    eai_certificate_t *c = &ns->certs[idx];
 
-            c->status = EAI_CERT_VALID;
-            return EAI_OK;
-        }
-    }
-    return EAI_ERR_NOT_FOUND;
+    if (c->status == EAI_CERT_REVOKED) return EAI_ERR_PERMISSION;
+    if (now < c->not_before) { c->status = EAI_CERT_NOT_YET_VALID; return EAI_ERR_INVALID; }
+    if (now > c->not_after)  { c->status = EAI_CERT_EXPIRED; return EAI_ERR_TIMEOUT; }
+
+    c->status = EAI_CERT_VALID;
+    return EAI_OK;
 }
 
 eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
