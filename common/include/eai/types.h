@@ -9,6 +9,10 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef enum {
     EAI_OK = 0,
     EAI_ERR_NOMEM,
@@ -70,5 +74,9 @@ typedef struct {
 } eai_buffer_t;
 
 const char *eai_status_str(eai_status_t status);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* EAI_TYPES_H */

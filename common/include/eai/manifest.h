@@ -7,6 +7,10 @@
 
 #include "eai/types.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define EAI_MANIFEST_MAX_INPUTS   8
 #define EAI_MANIFEST_MAX_OUTPUTS  8
 #define EAI_MANIFEST_MAX_ARCH     4
@@ -65,5 +69,9 @@ typedef struct {
 eai_status_t eai_manifest_load(eai_model_manifest_t *m, const char *path);
 eai_status_t eai_manifest_validate(const eai_model_manifest_t *m);
 void         eai_manifest_print(const eai_model_manifest_t *m);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* EAI_MANIFEST_H */

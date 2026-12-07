@@ -114,6 +114,15 @@ if(EAI_BUILD_FRAMEWORK)
             target_link_libraries(eai_test_modbus PRIVATE pthread)
         endif()
         add_test(NAME eai_modbus_tests COMMAND eai_test_modbus)
+
+        add_executable(eai_test_mqtt test_mqtt.c)
+        target_link_libraries(eai_test_mqtt PRIVATE eai_common eai_framework)
+        if(WIN32)
+            target_link_libraries(eai_test_mqtt PRIVATE ws2_32)
+        elseif(UNIX AND NOT ANDROID)
+            target_link_libraries(eai_test_mqtt PRIVATE pthread)
+        endif()
+        add_test(NAME eai_mqtt_tests COMMAND eai_test_mqtt)
     endif()
 endif()
 
@@ -139,7 +148,7 @@ add_test(NAME eai_memory_tests COMMAND eai_test_memory)
 
 # --- test_models: Model catalog ---
 add_executable(eai_test_models test_models.c)
-target_link_libraries(eai_test_models PRIVATE eai_common)
+target_link_libraries(eai_test_models PRIVATE eai_common eai_models)
 add_test(NAME eai_model_tests COMMAND eai_test_models)
 
 # --- test_adaptive: Adaptive/Personalized AI ---

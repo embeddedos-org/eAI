@@ -3,203 +3,195 @@
 // ISO/IEC 25000 | ISO/IEC/IEEE 15288:2023
 /**
  * @file test_tool.c
- * @brief Unit tests for EAI tool registry
+ * @brief Unit tests for the compiled EAI tool registry (eai_common)
  */
 #include <stdio.h>
 #include <string.h>
-#include <assert.h>
-#include "eai/types.h"
-#include "eai/tool.h"
+#include "eai/common.h"
 
-static int passed = 0;
-#define PASS(name) do { printf("[PASS] %s\n", name); passed++; } while(0)
+static int tests_run = 0, tests_passed = 0, tests_failed = 0;
+#define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while (0)
+#define PASS() do { tests_passed++; printf("[PASS]\n"); } while (0)
+#define FAIL(msg) do { tests_failed++; printf("[FAIL] %s\n", msg); } while (0)
 
-/* ---- Stub implementations ---- */
-static eai_tool_registry_t g_reg;
-
-eai_status_t eai_tool_registry_init(eai_tool_registry_t *reg) {
-    if (!reg) return EAI_ERR_INVALID;
-    memset(reg, 0, sizeof(*reg));
-    reg->count = 0;
-    return EAI_OK;
-}
-
-eai_status_t eai_tool_register(eai_tool_registry_t *reg, const eai_tool_t *tool) {
-    if (!reg || !tool) return EAI_ERR_INVALID;
-    if (reg->count >= EAI_TOOL_REGISTRY_MAX) return EAI_ERR_NOMEM;
-    if (strlen(tool->name) == 0) return EAI_ERR_INVALID;
-    reg->tools[reg->count] = *tool;
-    reg->count++;
-    return EAI_OK;
-}
-
-eai_tool_t *eai_tool_find(eai_tool_registry_t *reg, const char *name) {
-    if (!reg || !name) return NULL;
-    for (int i = 0; i < reg->count; i++) {
-        if (strcmp(reg->tools[i].name, name) == 0)
-            return &reg->tools[i];
-    }
-    return NULL;
-}
-
-eai_status_t eai_tool_exec(eai_tool_t *tool, const eai_kv_t *args,
-                           int arg_count, eai_tool_result_t *result) {
-    if (!tool || !result) return EAI_ERR_INVALID;
-    if (!tool->exec) return EAI_ERR_NOT_FOUND;
-    return tool->exec(args, arg_count, result);
-}
-
-void eai_tool_registry_list(const eai_tool_registry_t *reg) {
-    (void)reg;
-}
-
-const char *eai_status_str(eai_status_t status) {
-    switch (status) {
-        case EAI_OK:            return "OK";
-        case EAI_ERR_NOMEM:     return "NOMEM";
-        case EAI_ERR_INVALID:   return "INVALID";
-        case EAI_ERR_NOT_FOUND: return "NOT_FOUND";
-        default:                return "UNKNOWN";
-    }
-}
-
-/* ---- Mock tool exec function ---- */
 static eai_status_t mock_exec(const eai_kv_t *args, int arg_count,
-                               eai_tool_result_t *result) {
-    (void)args; (void)arg_count;
-    snprintf(result->data, sizeof(result->data), "mock_result");
+                              eai_tool_result_t *result)
+{
+    if (arg_count > 0 && args && args[0].key && args[0].value) {
+        snprintf(result->data, sizeof(result->data), "%s=%s",
+                 args[0].key, args[0].value);
+    } else {
+        snprintf(result->data, sizeof(result->data), "mock_result");
+    }
     result->len = strlen(result->data);
-    result->status = EAI_OK;
     return EAI_OK;
 }
 
-/* ---- Tests ---- */
-static void test_registry_init(void) {
-    eai_tool_registry_t reg;
-    eai_status_t rc = eai_tool_registry_init(&reg);
-    assert(rc == EAI_OK);
-    assert(reg.count == 0);
-    PASS("registry_init");
+static eai_status_t failing_exec(const eai_kv_t *args, int arg_count,
+                                 eai_tool_result_t *result)
+{
+    (void)args;
+    (void)arg_count;
+    (void)result;
+    return EAI_ERR_PERMISSION;
 }
 
-static void test_registry_init_null(void) {
-    eai_status_t rc = eai_tool_registry_init(NULL);
-    assert(rc == EAI_ERR_INVALID);
-    PASS("registry_init_null");
+static void test_registry_init(void)
+{
+    TEST(registry_init);
+    static eai_tool_registry_t reg;
+    reg.count = 42;
+    if (eai_tool_registry_init(&reg) != EAI_OK || reg.count != 0) {
+        FAIL("init did not reset registry"); return;
+    }
+    if (eai_tool_registry_init(NULL) != EAI_ERR_INVALID) {
+        FAIL("NULL init should return EAI_ERR_INVALID"); return;
+    }
+    PASS();
 }
 
-static void test_register_tool(void) {
-    eai_tool_registry_t reg;
+static void test_register_and_duplicate_rejected(void)
+{
+    TEST(register_and_duplicate_rejected);
+    static eai_tool_registry_t reg;
     eai_tool_registry_init(&reg);
-    eai_tool_t tool;
-    memset(&tool, 0, sizeof(tool));
-    strncpy(tool.name, "file_read", EAI_TOOL_NAME_MAX - 1);
+
+    eai_tool_t tool = {0};
+    snprintf(tool.name, sizeof(tool.name), "file_read");
     tool.description = "Read a file";
     tool.exec = mock_exec;
-    eai_status_t rc = eai_tool_register(&reg, &tool);
-    assert(rc == EAI_OK);
-    assert(reg.count == 1);
-    PASS("register_tool");
-}
 
-static void test_register_multiple_tools(void) {
-    eai_tool_registry_t reg;
-    eai_tool_registry_init(&reg);
-    for (int i = 0; i < 5; i++) {
-        eai_tool_t tool;
-        memset(&tool, 0, sizeof(tool));
-        snprintf(tool.name, EAI_TOOL_NAME_MAX, "tool_%d", i);
-        tool.exec = mock_exec;
-        eai_tool_register(&reg, &tool);
+    if (eai_tool_register(&reg, &tool) != EAI_OK || reg.count != 1) {
+        FAIL("initial register failed"); return;
     }
-    assert(reg.count == 5);
-    PASS("register_multiple_tools");
+    if (eai_tool_register(&reg, &tool) != EAI_ERR_INVALID || reg.count != 1) {
+        FAIL("duplicate tool name was not rejected"); return;
+    }
+    if (eai_tool_register(&reg, NULL) != EAI_ERR_INVALID ||
+        eai_tool_register(NULL, &tool) != EAI_ERR_INVALID) {
+        FAIL("NULL argument should return EAI_ERR_INVALID"); return;
+    }
+    PASS();
 }
 
-static void test_register_null_tool(void) {
-    eai_tool_registry_t reg;
+static void test_register_capacity(void)
+{
+    TEST(register_capacity);
+    static eai_tool_registry_t reg;
     eai_tool_registry_init(&reg);
-    eai_status_t rc = eai_tool_register(&reg, NULL);
-    assert(rc == EAI_ERR_INVALID);
-    PASS("register_null_tool");
+
+    for (int i = 0; i < EAI_TOOL_REGISTRY_MAX; i++) {
+        eai_tool_t tool = {0};
+        snprintf(tool.name, sizeof(tool.name), "tool_%d", i);
+        tool.exec = mock_exec;
+        if (eai_tool_register(&reg, &tool) != EAI_OK) {
+            FAIL("register within capacity failed"); return;
+        }
+    }
+    if (reg.count != EAI_TOOL_REGISTRY_MAX) {
+        FAIL("unexpected count at capacity"); return;
+    }
+
+    eai_tool_t extra = {0};
+    snprintf(extra.name, sizeof(extra.name), "tool_overflow");
+    extra.exec = mock_exec;
+    if (eai_tool_register(&reg, &extra) != EAI_ERR_NOMEM) {
+        FAIL("expected EAI_ERR_NOMEM when registry full"); return;
+    }
+    PASS();
 }
 
-static void test_find_tool(void) {
-    eai_tool_registry_t reg;
+static void test_find_tool(void)
+{
+    TEST(find_tool);
+    static eai_tool_registry_t reg;
     eai_tool_registry_init(&reg);
-    eai_tool_t tool;
-    memset(&tool, 0, sizeof(tool));
-    strncpy(tool.name, "search", EAI_TOOL_NAME_MAX - 1);
+
+    eai_tool_t tool = {0};
+    snprintf(tool.name, sizeof(tool.name), "search");
     tool.exec = mock_exec;
     eai_tool_register(&reg, &tool);
+
     eai_tool_t *found = eai_tool_find(&reg, "search");
-    assert(found != NULL);
-    assert(strcmp(found->name, "search") == 0);
-    PASS("find_tool");
+    if (!found || strcmp(found->name, "search") != 0) {
+        FAIL("registered tool not found"); return;
+    }
+    if (eai_tool_find(&reg, "nonexistent") != NULL ||
+        eai_tool_find(&reg, NULL) != NULL ||
+        eai_tool_find(NULL, "search") != NULL) {
+        FAIL("expected NULL for missing or invalid lookup"); return;
+    }
+    PASS();
 }
 
-static void test_find_tool_not_found(void) {
-    eai_tool_registry_t reg;
+static void test_exec_tool_and_errors(void)
+{
+    TEST(exec_tool_and_errors);
+    static eai_tool_registry_t reg;
     eai_tool_registry_init(&reg);
-    eai_tool_t *found = eai_tool_find(&reg, "nonexistent");
-    assert(found == NULL);
-    PASS("find_tool_not_found");
-}
 
-static void test_exec_tool(void) {
-    eai_tool_registry_t reg;
-    eai_tool_registry_init(&reg);
-    eai_tool_t tool;
-    memset(&tool, 0, sizeof(tool));
-    strncpy(tool.name, "exec_test", EAI_TOOL_NAME_MAX - 1);
+    eai_tool_t tool = {0};
+    snprintf(tool.name, sizeof(tool.name), "exec_test");
     tool.exec = mock_exec;
     eai_tool_register(&reg, &tool);
+
     eai_tool_t *found = eai_tool_find(&reg, "exec_test");
     eai_tool_result_t result;
-    memset(&result, 0, sizeof(result));
-    eai_status_t rc = eai_tool_exec(found, NULL, 0, &result);
-    assert(rc == EAI_OK);
-    assert(strcmp(result.data, "mock_result") == 0);
-    PASS("exec_tool");
+    memset(&result, 0xAA, sizeof(result));
+    eai_kv_t args[] = { { .key = "path", .value = "/etc/hosts" } };
+
+    if (eai_tool_exec(found, args, 1, &result) != EAI_OK) {
+        FAIL("exec_test failed"); return;
+    }
+    if (result.status != EAI_OK || strcmp(result.data, "path=/etc/hosts") != 0) {
+        FAIL("unexpected result payload or status"); return;
+    }
+
+    eai_tool_t no_fn = {0};
+    snprintf(no_fn.name, sizeof(no_fn.name), "no_exec");
+    if (eai_tool_exec(&no_fn, NULL, 0, &result) != EAI_ERR_UNSUPPORTED) {
+        FAIL("missing exec fn should return EAI_ERR_UNSUPPORTED"); return;
+    }
+
+    eai_tool_t fail_tool = {0};
+    snprintf(fail_tool.name, sizeof(fail_tool.name), "fail_exec");
+    fail_tool.exec = failing_exec;
+    if (eai_tool_exec(&fail_tool, NULL, 0, &result) != EAI_ERR_PERMISSION ||
+        result.status != EAI_ERR_PERMISSION) {
+        FAIL("tool error status not propagated to result.status"); return;
+    }
+
+    if (eai_tool_exec(NULL, NULL, 0, &result) != EAI_ERR_INVALID ||
+        eai_tool_exec(found, NULL, 0, NULL) != EAI_ERR_INVALID) {
+        FAIL("NULL tool or result should return EAI_ERR_INVALID"); return;
+    }
+    PASS();
 }
 
-static void test_exec_null_tool(void) {
-    eai_tool_result_t result;
-    eai_status_t rc = eai_tool_exec(NULL, NULL, 0, &result);
-    assert(rc == EAI_ERR_INVALID);
-    PASS("exec_null_tool");
+static void test_tool_param_types_and_constants(void)
+{
+    TEST(tool_param_types_and_constants);
+    if (EAI_PARAM_STRING != 0 || EAI_PARAM_INT != 1 || EAI_PARAM_FLOAT != 2 ||
+        EAI_PARAM_BOOL != 3 || EAI_PARAM_BYTES != 4) {
+        FAIL("unexpected eai_param_type_t values"); return;
+    }
+    if (EAI_TOOL_MAX_PARAMS != 16 || EAI_TOOL_MAX_PERMISSIONS != 8 ||
+        EAI_TOOL_NAME_MAX != 64 || EAI_TOOL_REGISTRY_MAX != 64) {
+        FAIL("unexpected tool constants"); return;
+    }
+    PASS();
 }
 
-static void test_tool_param_types(void) {
-    assert(EAI_PARAM_STRING == 0);
-    assert(EAI_PARAM_INT == 1);
-    assert(EAI_PARAM_FLOAT == 2);
-    assert(EAI_PARAM_BOOL == 3);
-    assert(EAI_PARAM_BYTES == 4);
-    PASS("tool_param_types");
-}
-
-static void test_tool_constants(void) {
-    assert(EAI_TOOL_MAX_PARAMS == 16);
-    assert(EAI_TOOL_MAX_PERMISSIONS == 8);
-    assert(EAI_TOOL_NAME_MAX == 64);
-    assert(EAI_TOOL_REGISTRY_MAX == 64);
-    PASS("tool_constants");
-}
-
-int main(void) {
-    printf("=== eai Tool Registry Tests ===\n");
+int main(void)
+{
+    printf("=== EAI Tool Registry Tests ===\n");
     test_registry_init();
-    test_registry_init_null();
-    test_register_tool();
-    test_register_multiple_tools();
-    test_register_null_tool();
+    test_register_and_duplicate_rejected();
+    test_register_capacity();
     test_find_tool();
-    test_find_tool_not_found();
-    test_exec_tool();
-    test_exec_null_tool();
-    test_tool_param_types();
-    test_tool_constants();
-    printf("\n=== ALL %d TESTS PASSED ===\n", passed);
-    return 0;
+    test_exec_tool_and_errors();
+    test_tool_param_types_and_constants();
+    printf("\n=== Results: %d/%d passed, %d failed ===\n",
+           tests_passed, tests_run, tests_failed);
+    return tests_failed > 0 ? 1 : 0;
 }
