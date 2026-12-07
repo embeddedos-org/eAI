@@ -264,16 +264,31 @@ int main(int argc, char *argv[])
         eai_config_t cfg;
         eai_config_init(&cfg);
 
-        /* Check for --profile flag */
+        /* --profile NAME and --config FILE. A name or file that does not
+         * load stops here, as it does for `eai profile` and `eai config`,
+         * instead of running the agent on the default configuration. */
         for (int i = 2; i < argc; i++) {
-            if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
-                eai_config_load_profile(&cfg, argv[i + 1]);
-                i++;
+            int is_profile = strcmp(argv[i], "--profile") == 0;
+            if (!is_profile && strcmp(argv[i], "--config") != 0)
+                continue;
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: %s needs a value\n", argv[i]);
+                eai_config_free(&cfg);
+                return 1;
             }
-            else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
-                eai_config_load_file(&cfg, argv[i + 1]);
-                i++;
+            eai_status_t s = is_profile
+                ? eai_config_load_profile(&cfg, argv[i + 1])
+                : eai_config_load_file(&cfg, argv[i + 1]);
+            if (s != EAI_OK) {
+                if (is_profile)
+                    fprintf(stderr, "Error: unknown profile '%s'\n", argv[i + 1]);
+                else
+                    fprintf(stderr, "Error loading config '%s': %s\n",
+                            argv[i + 1], eai_status_str(s));
+                eai_config_free(&cfg);
+                return 1;
             }
+            i++;
         }
 
         int rc = cmd_run(&cfg);

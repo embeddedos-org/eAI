@@ -186,3 +186,12 @@ if(EAI_BUILD_BCI)
         target_link_libraries(eai_test_bci_api PRIVATE m)
     endif()
 endif()
+
+# --- eai run: --profile / --config that do not load stop the run ---
+if(EAI_BUILD_CLI)
+    add_test(NAME eai_cli_run_options_tests
+             COMMAND ${CMAKE_COMMAND}
+                     -DEAI_CLI=$<TARGET_FILE:eai>
+                     -DPROFILE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../profiles
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_run_options.cmake)
+endif()
