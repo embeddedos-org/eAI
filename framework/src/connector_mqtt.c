@@ -107,6 +107,7 @@ typedef struct {
     uint16_t packet_id;
 } mqtt_ctx_t;
 
+/* SOCK_INVALID (!= 0 on POSIX) prevents mqtt_connect() entry teardown from closing fd 0 (stdin). */
 static mqtt_ctx_t g_mqtt_ctx = { .sock = SOCK_INVALID };
 
 static void mqtt_drop_connection(eai_fw_connector_t *conn, mqtt_ctx_t *ctx)
@@ -537,6 +538,7 @@ static eai_status_t mqtt_read(eai_fw_connector_t *conn, const char *topic,
 static eai_status_t mqtt_subscribe(eai_fw_connector_t *conn, const char *topic,
                                     void (*callback)(const char *, const void *, size_t))
 {
+    /* Reserved parameter: no delivery thread/dispatch; poll mqtt_read() instead. */
     (void)callback;
     if (!conn || !topic || topic[0] == '\0') return EAI_ERR_INVALID;
 
