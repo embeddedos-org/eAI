@@ -140,6 +140,39 @@ eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
                                      uint64_t not_before, uint64_t not_after,
                                      bool is_ca);
 
+/* Replace an existing registered certificate in place (same slot index).
+ *
+ * Updates the fingerprint, validity window and CA flag for `cn`, recomputes
+ * `status` against the current time (clearing any prior EAI_CERT_REVOKED or
+ * EAI_CERT_EXPIRED state if the new window is valid), and clears `pinned` so
+ * rotated key material must be re-pinned deliberately via eai_fw_netsec_pin_cert().
+ * Existing open sessions are not disturbed or re-validated; the replacement takes
+ * effect on subsequent eai_fw_netsec_check_cert() and eai_fw_netsec_open_session()
+ * calls.
+ *
+ * @param ns           Initialized context. Must not be NULL.
+ * @param cn           Common name of an existing certificate, non-empty,
+ *                     < EAI_NETSEC_CERT_CN_MAX chars.
+ * @param fingerprint  New fingerprint, non-empty, < EAI_NETSEC_HASH_MAX chars.
+ * @param not_before   Start of validity (Unix seconds), <= not_after.
+ * @param not_after    End of validity (Unix seconds).
+ * @param is_ca        True to record the replacement certificate as a CA.
+ * @return EAI_OK on success;
+ *         EAI_ERR_INVALID for a NULL/empty/oversized argument, an inverted window
+ *         (not_before > not_after), or a context whose counts are out of range;
+ *         EAI_ERR_NOT_FOUND if no certificate carries `cn`.
+ *
+ * Example:
+ *   eai_fw_netsec_replace_cert(&ns, "api.example.com", "EF:01",
+ *                              now - 60, now + 86400*30, false);              // 0
+ *   eai_fw_netsec_replace_cert(&ns, "missing.example.com", "EF:01",
+ *                              now, now + 86400, false);                      // 3
+ */
+eai_status_t eai_fw_netsec_replace_cert(eai_fw_network_security_t *ns,
+                                          const char *cn, const char *fingerprint,
+                                          uint64_t not_before, uint64_t not_after,
+                                          bool is_ca);
+
 /* Mark a registered certificate as pinned.
  *
  * When config.enable_cert_pinning is set, eai_fw_netsec_open_session() refuses any
@@ -158,9 +191,10 @@ eai_status_t eai_fw_netsec_pin_cert(eai_fw_network_security_t *ns, const char *c
 
 /* Mark a registered certificate as revoked.
  *
- * Revocation is permanent for the lifetime of the context: there is no un-revoke
- * and no replacement operation (see the repository issue tracker for the
- * certificate-replacement discussion). Existing sessions are not torn down; the
+ * There is no un-revoke operation; to install rotated/renewed credentials for
+ * a revoked or expired CN, call eai_fw_netsec_replace_cert() (which clears
+ * `pinned`, so the caller must re-pin explicitly). Existing sessions are not
+ * torn down; the revocation takes effect on the next check or open.
  * revocation takes effect on the next check or open.
  *
  * @param ns  Initialized context. Must not be NULL.

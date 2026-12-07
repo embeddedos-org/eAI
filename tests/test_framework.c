@@ -1220,6 +1220,7 @@ static void test_netsec_rejects_out_of_range_counts(void)
     int saved_certs = ns.cert_count;
     ns.cert_count = EAI_NETSEC_MAX_CERTS + 7;
     if (eai_fw_netsec_add_cert(&ns, "other.local", "CC:DD", 0, UINT64_MAX, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_replace_cert(&ns, "counts.local", "EE:FF", 0, UINT64_MAX, false) != EAI_ERR_INVALID ||
         eai_fw_netsec_pin_cert(&ns, "counts.local") != EAI_ERR_INVALID ||
         eai_fw_netsec_revoke_cert(&ns, "counts.local") != EAI_ERR_INVALID ||
         eai_fw_netsec_check_cert(&ns, "counts.local") != EAI_ERR_INVALID ||
@@ -1258,6 +1259,107 @@ static void test_netsec_rejects_out_of_range_counts(void)
     PASS();
 }
 
+static void test_netsec_replace_cert_lifecycle(void)
+{
+    TEST(netsec_replace_cert_lifecycle);
+    uint64_t now = (uint64_t)time(NULL);
+    eai_fw_network_security_t ns;
+    if (eai_fw_netsec_init(&ns, NULL) != EAI_OK) {
+        FAIL("netsec init failed");
+        return;
+    }
+
+    /* Missing CN -> EAI_ERR_NOT_FOUND; invalid/inverted args -> EAI_ERR_INVALID. */
+    if (eai_fw_netsec_replace_cert(&ns, "missing.local", "sha256:00",
+                                   now - 60, now + 3600, false) != EAI_ERR_NOT_FOUND ||
+        eai_fw_netsec_replace_cert(NULL, "a.local", "sha256:00",
+                                   now, now + 100, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_replace_cert(&ns, NULL, "sha256:00",
+                                   now, now + 100, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_replace_cert(&ns, "", "sha256:00",
+                                   now, now + 100, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_replace_cert(&ns, "a.local", "",
+                                   now, now + 100, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_replace_cert(&ns, "a.local", "sha256:00",
+                                   now + 200, now + 100, false) != EAI_ERR_INVALID) {
+        FAIL("replace_cert validation checks did not return expected error codes");
+        return;
+    }
+
+    /* Register, pin, open an active session, then revoke. */
+    if (eai_fw_netsec_add_cert(&ns, "api.local", "AB:CD",
+                               now - 60, now + 3600, false) != EAI_OK ||
+        eai_fw_netsec_pin_cert(&ns, "api.local") != EAI_OK ||
+        eai_fw_netsec_open_session(&ns, "api.local", EAI_TLS_1_3, false) != EAI_OK ||
+        eai_fw_netsec_revoke_cert(&ns, "api.local") != EAI_OK ||
+        eai_fw_netsec_check_cert(&ns, "api.local") != EAI_ERR_PERMISSION) {
+        FAIL("setup for revoked cert replacement failed");
+        return;
+    }
+
+    /* Invalid replace leaves existing certificate untouched. */
+    if (eai_fw_netsec_replace_cert(&ns, "api.local", "EF:01",
+                                   now + 200, now + 100, true) != EAI_ERR_INVALID ||
+        strcmp(ns.certs[0].fingerprint, "AB:CD") != 0 ||
+        ns.certs[0].status != EAI_CERT_REVOKED ||
+        !ns.certs[0].pinned) {
+        FAIL("failed replace_cert modified existing slot");
+        return;
+    }
+
+    /* Replace in place (passing aliased CN pointer) clears revocation and pinned. */
+    if (eai_fw_netsec_replace_cert(&ns, ns.certs[0].common_name, "EF:01",
+                                   now - 30, now + 7200, true) != EAI_OK ||
+        ns.cert_count != 1 ||
+        strcmp(ns.certs[0].common_name, "api.local") != 0 ||
+        strcmp(ns.certs[0].fingerprint, "EF:01") != 0 ||
+        ns.certs[0].status != EAI_CERT_VALID ||
+        !ns.certs[0].is_ca ||
+        ns.certs[0].pinned) {
+        FAIL("replace_cert did not update slot cleanly or inherited pinned flag");
+        return;
+    }
+
+    /* Existing open session is undisturbed, while new sessions require re-pinning. */
+    if (ns.session_count != 1 || !ns.sessions[0].active) {
+        FAIL("replace_cert closed an existing session");
+        return;
+    }
+    if (eai_fw_netsec_open_session(&ns, "api.local", EAI_TLS_1_3, false) != EAI_ERR_PERMISSION ||
+        eai_fw_netsec_pin_cert(&ns, "api.local") != EAI_OK ||
+        eai_fw_netsec_open_session(&ns, "api.local", EAI_TLS_1_3, false) != EAI_OK) {
+        FAIL("re-pinning workflow after replace_cert failed");
+        return;
+    }
+
+    /* Fill remaining cert slots to capacity and replace an expired entry at full capacity. */
+    if (eai_fw_netsec_add_cert(&ns, "expired.local", "11:11",
+                               now - 7200, now - 60, false) != EAI_OK ||
+        eai_fw_netsec_check_cert(&ns, "expired.local") != EAI_ERR_TIMEOUT) {
+        FAIL("failed adding expired test certificate");
+        return;
+    }
+    for (int i = ns.cert_count; i < EAI_NETSEC_MAX_CERTS; i++) {
+        char cn[32];
+        snprintf(cn, sizeof(cn), "filler-%d.local", i);
+        if (eai_fw_netsec_add_cert(&ns, cn, "FF:00",
+                                   now - 60, now + 3600, false) != EAI_OK) {
+            FAIL("failed filling cert table to EAI_NETSEC_MAX_CERTS");
+            return;
+        }
+    }
+    if (eai_fw_netsec_replace_cert(&ns, "expired.local", "22:22",
+                                   now - 60, now + 86400, false) != EAI_OK ||
+        ns.cert_count != EAI_NETSEC_MAX_CERTS ||
+        strcmp(ns.certs[1].fingerprint, "22:22") != 0 ||
+        eai_fw_netsec_check_cert(&ns, "expired.local") != EAI_OK) {
+        FAIL("replace_cert failed on an expired slot when table is full");
+        return;
+    }
+
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -1289,6 +1391,7 @@ int main(void)
     test_netsec_expiring_certs_accuracy();
     test_netsec_duplicate_and_aliased_sessions();
     test_netsec_rejects_out_of_range_counts();
+    test_netsec_replace_cert_lifecycle();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);

@@ -80,26 +80,41 @@ eai_status_t eai_fw_netsec_init(eai_fw_network_security_t *ns, const eai_netsec_
     return EAI_OK;
 }
 
-eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
-                                     const char *cn, const char *fingerprint,
-                                     uint64_t not_before, uint64_t not_after,
-                                     bool is_ca) {
+static eai_status_t validate_cert_args(const eai_fw_network_security_t *ns,
+                                       const char *cn, const char *fingerprint,
+                                       uint64_t not_before, uint64_t not_after,
+                                       size_t *cn_len_out, size_t *fp_len_out) {
     if (!ns || !cn || !fingerprint) return EAI_ERR_INVALID;
     if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
     if (cn[0] == '\0' || fingerprint[0] == '\0') return EAI_ERR_INVALID;
+
     size_t cn_len = strlen(cn);
     size_t fp_len = strlen(fingerprint);
     if (cn_len >= EAI_NETSEC_CERT_CN_MAX || fp_len >= EAI_NETSEC_HASH_MAX) {
         return EAI_ERR_INVALID;
     }
     if (not_before > not_after) return EAI_ERR_INVALID;
-    if (find_cert_index(ns, cn) >= 0) return EAI_ERR_INVALID;
-    if (ns->cert_count >= EAI_NETSEC_MAX_CERTS) return EAI_ERR_NOMEM;
 
-    eai_certificate_t *c = &ns->certs[ns->cert_count];
+    *cn_len_out = cn_len;
+    *fp_len_out = fp_len;
+    return EAI_OK;
+}
+
+static void populate_cert(eai_certificate_t *c,
+                          const char *cn, size_t cn_len,
+                          const char *fingerprint, size_t fp_len,
+                          uint64_t not_before, uint64_t not_after,
+                          bool is_ca) {
+    /* Snapshot inputs before zeroing `c` in case a caller aliases c->common_name
+     * or c->fingerprint when replacing a certificate in place. */
+    char cn_copy[EAI_NETSEC_CERT_CN_MAX];
+    char fp_copy[EAI_NETSEC_HASH_MAX];
+    memcpy(cn_copy, cn, cn_len + 1);
+    memcpy(fp_copy, fingerprint, fp_len + 1);
+
     memset(c, 0, sizeof(*c));
-    memcpy(c->common_name, cn, cn_len + 1);
-    memcpy(c->fingerprint, fingerprint, fp_len + 1);
+    memcpy(c->common_name, cn_copy, cn_len + 1);
+    memcpy(c->fingerprint, fp_copy, fp_len + 1);
     c->not_before = not_before;
     c->not_after = not_after;
     c->is_ca = is_ca;
@@ -113,9 +128,44 @@ eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
     } else {
         c->status = EAI_CERT_VALID;
     }
+}
 
+eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
+                                     const char *cn, const char *fingerprint,
+                                     uint64_t not_before, uint64_t not_after,
+                                     bool is_ca) {
+    size_t cn_len = 0, fp_len = 0;
+    eai_status_t st = validate_cert_args(ns, cn, fingerprint,
+                                         not_before, not_after,
+                                         &cn_len, &fp_len);
+    if (st != EAI_OK) return st;
+    if (find_cert_index(ns, cn) >= 0) return EAI_ERR_INVALID;
+    if (ns->cert_count >= EAI_NETSEC_MAX_CERTS) return EAI_ERR_NOMEM;
+
+    populate_cert(&ns->certs[ns->cert_count], cn, cn_len, fingerprint, fp_len,
+                  not_before, not_after, is_ca);
     ns->cert_count++;
     EAI_LOG_INFO(MOD, "added certificate: %s (CA=%s)", cn, is_ca ? "yes" : "no");
+    return EAI_OK;
+}
+
+eai_status_t eai_fw_netsec_replace_cert(eai_fw_network_security_t *ns,
+                                          const char *cn, const char *fingerprint,
+                                          uint64_t not_before, uint64_t not_after,
+                                          bool is_ca) {
+    size_t cn_len = 0, fp_len = 0;
+    eai_status_t st = validate_cert_args(ns, cn, fingerprint,
+                                         not_before, not_after,
+                                         &cn_len, &fp_len);
+    if (st != EAI_OK) return st;
+
+    int idx = find_cert_index(ns, cn);
+    if (idx < 0) return EAI_ERR_NOT_FOUND;
+
+    populate_cert(&ns->certs[idx], cn, cn_len, fingerprint, fp_len,
+                  not_before, not_after, is_ca);
+    EAI_LOG_INFO(MOD, "replaced certificate: %s (CA=%s)",
+                 ns->certs[idx].common_name, is_ca ? "yes" : "no");
     return EAI_OK;
 }
 
