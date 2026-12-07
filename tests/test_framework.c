@@ -930,7 +930,7 @@ static void test_updmgr_rollback_and_reentrancy(void)
 #ifdef EAI_HAS_HOST_SOCKETS
 typedef struct {
     eai_test_sock_t listen_sock;
-    volatile int    stop;
+    eai_test_stop_t stop;
     uint32_t        ack_len_override;
     int             stall_after_hdr_ms;
     int             hel_received;
@@ -965,7 +965,7 @@ static EAI_TEST_THREAD_RET_TYPE EAI_TEST_THREAD_CALL opcua_test_server_thread(vo
             eai_test_write_le32(&ack[24], 0);
             if (srv->stall_after_hdr_ms > 0) {
                 send(client, (const char *)ack, 8, 0);
-                for (int w = 0; w < srv->stall_after_hdr_ms && !srv->stop; w += 20) {
+                for (int w = 0; w < srv->stall_after_hdr_ms && !eai_test_stop_load(&srv->stop); w += 20) {
                     eai_test_sleep_ms(20);
                 }
             } else {
@@ -1074,6 +1074,15 @@ static void test_opcua_refuses_unimplemented_read_and_write(void)
         FAIL("connected opcua_write must return EAI_ERR_UNSUPPORTED");
         goto join_srv;
     }
+
+    /* Invalid reconnect while connected must tear down session and leave EAI_CONN_ERROR. */
+    if (eai_connector_opcua_ops.connect(&conn, &bad_param, 1) != EAI_ERR_INVALID ||
+        conn.state != EAI_CONN_ERROR ||
+        eai_connector_opcua_ops.read(&conn, "ns=2;s=Line1.Temperature", buf, sizeof(buf), &nread) != EAI_ERR_CONNECT) {
+        eai_connector_opcua_ops.disconnect(&conn);
+        FAIL("invalid reconnect did not tear down session cleanly");
+        goto join_srv;
+    }
     if (eai_connector_opcua_ops.disconnect(&conn) != EAI_OK ||
         conn.state != EAI_CONN_DISCONNECTED) {
         FAIL("disconnect failed");
@@ -1082,7 +1091,7 @@ static void test_opcua_refuses_unimplemented_read_and_write(void)
     ok = 1;
 
 join_srv:
-    srv.stop = 1;
+    eai_test_stop_set(&srv.stop);
     eai_test_thread_join(th);
     if (ok) {
         if (srv.hel_received == 1 && srv.extra_bytes_after_hel == 0) {
@@ -1124,7 +1133,7 @@ static void test_opcua_rejects_bad_ack_length(void)
     eai_status_t st = eai_connector_opcua_ops.connect(&conn, params, 2);
     uint64_t elapsed = eai_test_now_ms() - t0;
 
-    srv.stop = 1;
+    eai_test_stop_set(&srv.stop);
     eai_test_thread_join(th);
 
     if (st != EAI_ERR_CONNECT || conn.state != EAI_CONN_ERROR) {
@@ -1169,7 +1178,7 @@ static void test_opcua_times_out_on_stalling_peer(void)
     eai_status_t st = eai_connector_opcua_ops.connect(&conn, params, 2);
     uint64_t elapsed = eai_test_now_ms() - t0;
 
-    srv.stop = 1;
+    eai_test_stop_set(&srv.stop);
     eai_test_thread_join(th);
 
     if (st != EAI_ERR_CONNECT || conn.state != EAI_CONN_ERROR) {

@@ -9,6 +9,17 @@
 #include <stdint.h>
 #include <string.h>
 
+#if !defined(__STDC_NO_ATOMICS__) && !defined(_MSC_VER)
+#include <stdatomic.h>
+typedef atomic_int eai_test_stop_t;
+#define eai_test_stop_load(p) atomic_load((p))
+#define eai_test_stop_set(p) atomic_store((p), 1)
+#else
+typedef volatile int eai_test_stop_t;
+#define eai_test_stop_load(p) (*(p))
+#define eai_test_stop_set(p) (*(p) = 1)
+#endif
+
 #ifdef EAI_HAS_HOST_SOCKETS
 #ifdef _WIN32
 #include <winsock2.h>
@@ -147,10 +158,10 @@ static inline eai_test_sock_t eai_test_start_loopback_listener(int *out_port,
 
 static inline eai_test_sock_t eai_test_wait_accept(eai_test_sock_t listen_fd,
                                                      int max_wait_ms,
-                                                     const volatile int *stop_flag)
+                                                     eai_test_stop_t *stop_flag)
 {
     int elapsed = 0;
-    while (elapsed < max_wait_ms && (!stop_flag || !*stop_flag)) {
+    while (elapsed < max_wait_ms && (!stop_flag || !eai_test_stop_load(stop_flag))) {
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(listen_fd, &rfds);

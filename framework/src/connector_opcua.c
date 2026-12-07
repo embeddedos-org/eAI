@@ -92,7 +92,7 @@ typedef struct {
     uint32_t secure_channel_id;
 } opcua_ctx_t;
 
-static opcua_ctx_t g_opcua_ctx;
+static opcua_ctx_t g_opcua_ctx = { .sock = SOCK_INVALID };
 
 static int opcua_send_raw(opcua_ctx_t *ctx, const uint8_t *data, size_t len)
 {
@@ -211,6 +211,16 @@ static eai_status_t opcua_connect(eai_fw_connector_t *conn,
                                    const eai_kv_t *params, int param_count)
 {
     if (!conn) return EAI_ERR_INVALID;
+
+    /* Tear down any active session before validating so EAI_CONN_ERROR
+     * always means the connector is disconnected. */
+    opcua_ctx_t *ctx = &g_opcua_ctx;
+    if (ctx->sock != SOCK_INVALID) {
+        sock_close(ctx->sock);
+        ctx->sock = SOCK_INVALID;
+    }
+    ctx->connected = false;
+
     if (param_count < 0 || (param_count > 0 && !params)) {
         conn->state = EAI_CONN_ERROR;
         return EAI_ERR_INVALID;
@@ -255,10 +265,6 @@ static eai_status_t opcua_connect(eai_fw_connector_t *conn,
         return EAI_ERR_INVALID;
     }
 
-    opcua_ctx_t *ctx = &g_opcua_ctx;
-    if (ctx->connected && ctx->sock != SOCK_INVALID) {
-        sock_close(ctx->sock);
-    }
     memset(ctx, 0, sizeof(*ctx));
     ctx->sock = SOCK_INVALID;
     snprintf(ctx->endpoint, sizeof(ctx->endpoint), "%s", endpoint);
