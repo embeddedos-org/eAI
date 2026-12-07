@@ -154,6 +154,25 @@ static void test_config_load_file_and_errors(void)
         FAIL("parsed config fields mismatch"); return;
     }
 
+    /* Over-capacity list in load_file warns and clamps cleanly at EAI_CONFIG_MAX_TOOLS. */
+    eai_config_free(&cfg);
+    eai_config_init(&cfg);
+    FILE *cap_fp = fopen(path, "w");
+    if (!cap_fp) {
+        FAIL("could not create over-capacity config file"); return;
+    }
+    fputs("tools:\n", cap_fp);
+    for (int i = 0; i < EAI_CONFIG_MAX_TOOLS + 3; i++) {
+        fprintf(cap_fp, "  - tool.%d\n", i);
+    }
+    fclose(cap_fp);
+    st = eai_config_load_file(&cfg, path);
+    remove(path);
+    if (st != EAI_OK || cfg.tool_count != EAI_CONFIG_MAX_TOOLS) {
+        eai_config_free(&cfg);
+        FAIL("over-capacity tool list was not clamped safely"); return;
+    }
+
     eai_config_free(&cfg);
     PASS();
 }

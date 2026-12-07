@@ -33,7 +33,11 @@ static void free_str_list(const char **arr, int *count, int max)
 
 static eai_status_t config_append_str(const char **arr, int *count, int cap, const char *val)
 {
-    if (*count < 0 || *count >= cap) return EAI_OK;
+    if (*count < 0 || *count >= cap) {
+        EAI_LOG_WARN(LOG_MOD, "config list full (cap=%d), ignoring '%s'",
+                     cap, val ? val : "(null)");
+        return EAI_OK;
+    }
     char *copy = strdup(val);
     if (!copy) return EAI_ERR_NOMEM;
     arr[(*count)++] = copy;

@@ -261,18 +261,46 @@ int main(int argc, char *argv[])
         return cmd_profile(argv[2]);
     }
     if (strcmp(cmd, "run") == 0) {
+        const char *profile_name = NULL;
+        const char *config_path  = NULL;
+
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--profile") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --profile requires a profile name\n");
+                    return 1;
+                }
+                profile_name = argv[++i];
+            } else if (strcmp(argv[i], "--config") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --config requires a file path\n");
+                    return 1;
+                }
+                config_path = argv[++i];
+            }
+        }
+
         eai_config_t cfg;
         eai_config_init(&cfg);
 
-        /* Check for --profile flag */
-        for (int i = 2; i < argc; i++) {
-            if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
-                eai_config_load_profile(&cfg, argv[i + 1]);
-                i++;
+        /* Apply profile defaults first and layer --config overrides second so
+         * flag order does not cause eai_config_load_profile() to wipe the file. */
+        if (profile_name) {
+            eai_status_t st = eai_config_load_profile(&cfg, profile_name);
+            if (st != EAI_OK) {
+                fprintf(stderr, "Error loading profile '%s': %s\n",
+                        profile_name, eai_status_str(st));
+                eai_config_free(&cfg);
+                return 1;
             }
-            else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
-                eai_config_load_file(&cfg, argv[i + 1]);
-                i++;
+        }
+        if (config_path) {
+            eai_status_t st = eai_config_load_file(&cfg, config_path);
+            if (st != EAI_OK) {
+                fprintf(stderr, "Error loading config '%s': %s\n",
+                        config_path, eai_status_str(st));
+                eai_config_free(&cfg);
+                return 1;
             }
         }
 
@@ -353,6 +381,7 @@ int main(int argc, char *argv[])
         eai_status_t s = eai_config_load_file(&cfg, argv[2]);
         if (s != EAI_OK) {
             fprintf(stderr, "Error loading config: %s\n", eai_status_str(s));
+            eai_config_free(&cfg);
             return 1;
         }
         print_banner();
