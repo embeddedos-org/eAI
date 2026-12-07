@@ -24,7 +24,7 @@ jobs:
       - name: Set up virtual CAN (vcan0)
         run: |
           if ! sudo modprobe vcan 2>/dev/null; then
-            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Options::=--force-confdef "linux-modules-extra-$(uname -r)"
             sudo modprobe vcan
           fi
           sudo ip link add dev vcan0 type vcan
