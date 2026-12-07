@@ -245,14 +245,17 @@ static void test_threshold_decoder_isolation_and_validation(void)
 
     eai_bci_intent_t intent;
     eai_status_t st = eai_bci_decoder_decode(&dec_a, &sig, &intent);
+    eai_status_t rst_ok = eai_bci_decoder_reset(&dec_a);
     eai_bci_decoder_shutdown(&dec_a);
     /* Power ~100 matches class 5 ("mental_math"); proves dec_b did not reset num_classes to 2 */
-    if (st != EAI_OK || intent.class_id < 2) {
+    if (st != EAI_OK || rst_ok != EAI_OK || intent.class_id < 2 ||
+        eai_bci_decoder_reset(&dec_a) != EAI_ERR_INVALID) {
         FAIL("dec_a configuration was clobbered or freed by dec_b");
         return;
     }
 
     eai_bci_decoder_t bad;
+    memset(&bad, 0, sizeof(bad));
     eai_kv_t bad_cls = { "num_classes", "0" };
     eai_kv_t bad_win = { "window_size", "0" };
     eai_kv_t bad_ch  = { "channel", "-1" };
@@ -309,6 +312,7 @@ static void test_snn_decoder_isolation_and_validation(void)
     }
 
     eai_bci_decoder_t bad;
+    memset(&bad, 0, sizeof(bad));
     eai_kv_t bad_hid_zero = { "hidden", "0" };
     eai_kv_t bad_hid_max  = { "hidden", "99" };
     eai_kv_t bad_cls_zero = { "classes", "0" };
@@ -361,6 +365,7 @@ static void test_gpio_output_isolation_and_validation(void)
     }
 
     eai_bci_output_t bad;
+    memset(&bad, 0, sizeof(bad));
     eai_kv_t bad_pins = { "num_pins", "0" };
     eai_kv_t bad_pin  = { "gpio_0", "-1" };
     eai_kv_t bad_idx  = { "gpio_9", "12" };

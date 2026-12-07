@@ -25,6 +25,11 @@ static const char *default_labels[] = {
     "tongue", "mental_math", "relax", "focus"
 };
 
+static const float default_thresholds[] = {
+    5.0f, 15.0f, 30.0f, 50.0f,
+    75.0f, 100.0f, 150.0f, 200.0f
+};
+
 /* ========== Threshold Decoder Ops ========== */
 
 static eai_status_t threshold_init(eai_bci_decoder_t *dec, const eai_kv_t *params,
@@ -40,17 +45,9 @@ static eai_status_t threshold_init(eai_bci_decoder_t *dec, const eai_kv_t *param
     ctx->window_size     = 64;
     ctx->primary_channel = 0;
 
-    /* Default thresholds for band-power classification */
-    ctx->thresholds[0] = 5.0f;    /* rest: low power */
-    ctx->thresholds[1] = 15.0f;   /* left_hand: medium */
-    ctx->thresholds[2] = 30.0f;   /* right_hand: high */
-    ctx->thresholds[3] = 50.0f;   /* feet: very high */
-    ctx->thresholds[4] = 75.0f;
-    ctx->thresholds[5] = 100.0f;
-    ctx->thresholds[6] = 150.0f;
-    ctx->thresholds[7] = 200.0f;
-
+    /* Default thresholds and labels for band-power classification */
     for (int i = 0; i < EAI_BCI_MAX_CLASSES && i < 8; i++) {
+        ctx->thresholds[i] = default_thresholds[i];
         strncpy(ctx->labels[i], default_labels[i], EAI_BCI_LABEL_MAX - 1);
     }
 
