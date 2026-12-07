@@ -271,8 +271,9 @@ static void test_can_vcan0_live(void)
     }
 
     /* 1) Enqueue EFF frame while no-filter is active, then call read("0x123"):
-     * CAN_RAW_FILTER applies at enqueue time, so userspace parity rejects it
-     * cleanly with EAI_OK and nread == 0. */
+     * depending on kernel CAN_RAW_FILTER queue semantics, either the userspace
+     * parity check returns EAI_OK with nread == 0 or the kernel drops it cleanly
+     * (EAI_ERR_TIMEOUT, nread == 0). Either way, no EFF payload is returned. */
     struct can_frame tx_eff = { .can_id = 0x1ABCD123u | CAN_EFF_FLAG, .can_dlc = 5 };
     memcpy(tx_eff.data, eff_payload, 5);
     if (write(tx, &tx_eff, sizeof(tx_eff)) != (ssize_t)sizeof(tx_eff)) {
@@ -281,8 +282,8 @@ static void test_can_vcan0_live(void)
         FAIL("vcan0 tx write failed (userspace parity setup)");
         return;
     }
-    if (eai_connector_can_ops.read(&conn, "0x123", buf, sizeof(buf), &nread) != EAI_OK ||
-        nread != 0) {
+    eai_status_t st_sw = eai_connector_can_ops.read(&conn, "0x123", buf, sizeof(buf), &nread);
+    if ((st_sw != EAI_OK && st_sw != EAI_ERR_TIMEOUT) || nread != 0) {
         close(tx);
         eai_connector_can_ops.disconnect(&conn);
         FAIL("SFF filter did not reject pre-queued EFF frame cleanly");
