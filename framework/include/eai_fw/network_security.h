@@ -145,11 +145,12 @@ eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
  * Updates the fingerprint, validity window and CA flag for `cn`, recomputes
  * `status` against the current time, and clears `pinned` so rotated key material
  * must be re-pinned deliberately via eai_fw_netsec_pin_cert(). A revoked
- * certificate (`EAI_CERT_REVOKED`) cannot be re-activated with the same
- * `fingerprint` (returns EAI_ERR_PERMISSION); rotating it requires a different
- * `fingerprint`. Existing open sessions are not disturbed or re-validated; the
- * replacement takes effect on subsequent eai_fw_netsec_check_cert() and
- * eai_fw_netsec_open_session() calls.
+ * certificate (`EAI_CERT_REVOKED`) cannot be re-activated with an equivalent
+ * `fingerprint` (returns EAI_ERR_PERMISSION; comparisons fold ASCII case and
+ * ignore `:`, `-`, and whitespace so variants such as `ab:cd:ef` and `ABCDEF`
+ * still match); rotating it requires a different fingerprint. Existing open
+ * sessions are not disturbed or re-validated; the replacement takes effect on
+ * subsequent eai_fw_netsec_check_cert() and eai_fw_netsec_open_session() calls.
  *
  * @param ns           Initialized context. Must not be NULL.
  * @param cn           Common name of an existing certificate, non-empty,
@@ -194,11 +195,12 @@ eai_status_t eai_fw_netsec_pin_cert(eai_fw_network_security_t *ns, const char *c
 
 /* Mark a registered certificate as revoked.
  *
- * Revocation binds to the key material: a revoked CN may be replaced via
+ * Revocation binds to the normalized fingerprint token (ASCII case-folded with
+ * `:`, `-`, and whitespace ignored): a revoked CN may be replaced via
  * eai_fw_netsec_replace_cert() only with a different fingerprint (which clears
  * `pinned`, so the caller must re-pin explicitly); attempting to replace it with
- * the same fingerprint is refused with EAI_ERR_PERMISSION. Existing sessions are
- * not torn down; the revocation takes effect on the next check or open.
+ * an equivalent fingerprint is refused with EAI_ERR_PERMISSION. Existing sessions
+ * are not torn down; the revocation takes effect on the next check or open.
  *
  * @param ns  Initialized context. Must not be NULL.
  * @param cn  Common name of a registered certificate. Must not be NULL.

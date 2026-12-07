@@ -1307,12 +1307,21 @@ static void test_netsec_replace_cert_lifecycle(void)
         return;
     }
 
-    /* Revocation binds to key material: replacing with the same fingerprint refuses. */
-    if (eai_fw_netsec_replace_cert(&ns, "api.local", "AB:CD",
-                                   now - 30, now + 7200, false) != EAI_ERR_PERMISSION ||
-        ns.certs[0].status != EAI_CERT_REVOKED ||
-        eai_fw_netsec_check_cert(&ns, "api.local") != EAI_ERR_PERMISSION) {
-        FAIL("replace_cert reinstated revoked cert with unchanged fingerprint");
+    /* Revocation binds to the normalized fingerprint token: identical, case-folded,
+     * and separator-stripped renderings must all be refused with EAI_ERR_PERMISSION. */
+    const char *equivalent_fps[] = { "AB:CD", "ab:cd", "ABCD", "ab-cd" };
+    for (size_t i = 0; i < sizeof(equivalent_fps) / sizeof(equivalent_fps[0]); i++) {
+        if (eai_fw_netsec_replace_cert(&ns, "api.local", equivalent_fps[i],
+                                       now - 30, now + 7200, false) != EAI_ERR_PERMISSION ||
+            ns.certs[0].status != EAI_CERT_REVOKED ||
+            eai_fw_netsec_check_cert(&ns, "api.local") != EAI_ERR_PERMISSION) {
+            FAIL("replace_cert reinstated revoked cert with equivalent fingerprint");
+            return;
+        }
+    }
+    if (eai_fw_netsec_replace_cert(&ns, "api.local", ":::",
+                                   now - 30, now + 7200, false) != EAI_ERR_INVALID) {
+        FAIL("replace_cert accepted separator-only fingerprint");
         return;
     }
 

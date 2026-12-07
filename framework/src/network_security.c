@@ -80,6 +80,30 @@ eai_status_t eai_fw_netsec_init(eai_fw_network_security_t *ns, const eai_netsec_
     return EAI_OK;
 }
 
+static bool is_fp_separator(char ch) {
+    return ch == ':' || ch == '-' || ch == ' ' || ch == '\t';
+}
+
+static char fold_ascii_upper(char ch) {
+    return (ch >= 'a' && ch <= 'z') ? (char)(ch - ('a' - 'A')) : ch;
+}
+
+static bool fingerprints_match(const char *a, const char *b) {
+    size_t ia = 0, ib = 0;
+    for (;;) {
+        while (a[ia] != '\0' && is_fp_separator(a[ia])) ia++;
+        while (b[ib] != '\0' && is_fp_separator(b[ib])) ib++;
+        if (a[ia] == '\0' || b[ib] == '\0') {
+            return a[ia] == '\0' && b[ib] == '\0';
+        }
+        if (fold_ascii_upper(a[ia]) != fold_ascii_upper(b[ib])) {
+            return false;
+        }
+        ia++;
+        ib++;
+    }
+}
+
 static eai_status_t validate_cert_args(const eai_fw_network_security_t *ns,
                                        const char *cn, const char *fingerprint,
                                        uint64_t not_before, uint64_t not_after,
@@ -93,6 +117,14 @@ static eai_status_t validate_cert_args(const eai_fw_network_security_t *ns,
     if (cn_len >= EAI_NETSEC_CERT_CN_MAX || fp_len >= EAI_NETSEC_HASH_MAX) {
         return EAI_ERR_INVALID;
     }
+    bool has_token_char = false;
+    for (size_t i = 0; i < fp_len; i++) {
+        if (!is_fp_separator(fingerprint[i])) {
+            has_token_char = true;
+            break;
+        }
+    }
+    if (!has_token_char) return EAI_ERR_INVALID;
     if (not_before > not_after) return EAI_ERR_INVALID;
 
     *cn_len_out = cn_len;
@@ -163,7 +195,7 @@ eai_status_t eai_fw_netsec_replace_cert(eai_fw_network_security_t *ns,
     if (idx < 0) return EAI_ERR_NOT_FOUND;
 
     if (ns->certs[idx].status == EAI_CERT_REVOKED &&
-        strcmp(ns->certs[idx].fingerprint, fingerprint) == 0) {
+        fingerprints_match(ns->certs[idx].fingerprint, fingerprint)) {
         EAI_LOG_ERROR(MOD, "refusing to reinstate revoked certificate %s with identical fingerprint",
                       cn);
         return EAI_ERR_PERMISSION;
