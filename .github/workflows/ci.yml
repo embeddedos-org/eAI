@@ -39,6 +39,19 @@ jobs:
           # No `|| true`: a failing test must fail the job. --no-tests=error
           # catches an empty test set, which ctest otherwise reports as success.
           cd build && ctest --output-on-failure --no-tests=error
+      - name: ASan/UBSan test on vcan0
+        run: |
+          # Docker (asan-ubsan) skips live vcan0 without NET_ADMIN; run eai_test_can
+          # under ASan+UBSan+LSan here where vcan0 is active.
+          cmake -B build-san -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-12 \
+            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DEAI_BUILD_TESTS=ON \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-san --target eai_test_can --parallel $(nproc)
+          ASAN_OPTIONS=detect_leaks=1 ./build-san/tests/eai_test_can
 
   # ── EIPC integration build ────────────────────────────────────────────────
   # EAI_EIPC_ENABLED=ON adds common/src/eipc_listener.c and bci/src/bci_eipc.c,
