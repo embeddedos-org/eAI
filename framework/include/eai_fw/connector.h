@@ -73,8 +73,10 @@ extern const eai_connector_ops_t eai_connector_modbus_ops;
  * configured out-of-band via `ip link`), and "timeout_ms" (default 5000,
  * sets SO_RCVTIMEO/SO_SNDTIMEO; I/O timeouts return EAI_ERR_TIMEOUT).
  * read() requires buf_size >= frame.can_dlc (returns EAI_ERR_INVALID instead
- * of truncating), drops non-data RTR/ERR frames with EAI_ERR_INVALID, and
- * returns EAI_OK with *bytes_read = 0 if a frame misses an active ID/format filter.
+ * of truncating), drops non-data RTR/ERR frames (kernel-filtered and
+ * returning EAI_OK with *bytes_read = 0 if already queued), and returns
+ * EAI_OK with *bytes_read = 0 if a frame misses an active ID/format filter
+ * (numeric filter IDs <= 0x7FF match standard SFF frames; > 0x7FF match EFF).
  * Non-Linux hosts without SocketCAN return EAI_ERR_UNSUPPORTED (with
  * EAI_CONN_ERROR on connect, and *bytes_read = 0 with unchanged buf on read). */
 extern const eai_connector_ops_t eai_connector_can_ops;

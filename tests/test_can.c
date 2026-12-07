@@ -14,6 +14,7 @@
 #ifdef __linux__
 #include <net/if.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <linux/can.h>
 #include <linux/can/raw.h>
 #include <unistd.h>
@@ -21,10 +22,12 @@
 
 static int tests_run = 0;
 static int tests_passed = 0;
+static int tests_skipped = 0;
 static int tests_failed = 0;
 
 #define TEST(name) do { tests_run++; printf("  TEST %-48s ", #name); } while (0)
 #define PASS()     do { tests_passed++; printf("[PASS]\n"); } while (0)
+#define SKIP(msg)  do { tests_skipped++; printf("[SKIP] %s\n", msg); } while (0)
 #define FAIL(msg)  do { tests_failed++; printf("[FAIL] %s\n", msg); } while (0)
 
 static int check_canary(const uint8_t *buf, size_t len, uint8_t val)
@@ -171,8 +174,7 @@ static void test_can_platform_behavior(void)
 
     int probe = socket(PF_CAN, SOCK_RAW, CAN_RAW);
     if (probe < 0) {
-        printf("[SKIP PF_CAN unavailable errno=%d] ", errno);
-        PASS();
+        SKIP("PF_CAN socket unavailable");
         return;
     }
     close(probe);
@@ -198,9 +200,9 @@ static void test_can_vcan0_live(void)
 {
     TEST(can_vcan0_live);
 
-    if (if_nametoindex("vcan0") == 0) {
-        printf("[SKIP vcan0 not present] ");
-        PASS();
+    unsigned ifidx = if_nametoindex("vcan0");
+    if (ifidx == 0) {
+        SKIP("vcan0 not present");
         return;
     }
 
@@ -213,70 +215,150 @@ static void test_can_vcan0_live(void)
         return;
     }
 
+    int tx = socket(PF_CAN, SOCK_RAW, CAN_RAW);
+    if (tx < 0) {
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("could not create peer vcan0 socket");
+        return;
+    }
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+    if (setsockopt(tx, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("could not set timeout on peer vcan0 socket");
+        return;
+    }
+    struct sockaddr_can addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.can_family = AF_CAN;
+    addr.can_ifindex = (int)ifidx;
+    if (bind(tx, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("could not bind peer socket on vcan0");
+        return;
+    }
+
     uint8_t buf[8];
     size_t nread = 99;
-    eai_status_t st = eai_connector_can_ops.read(&conn, NULL, buf, sizeof(buf), &nread);
-    if (st != EAI_ERR_TIMEOUT || nread != 0) {
+
+    /* Quiet vcan0 read sets no-filter kernel mask and returns EAI_ERR_TIMEOUT */
+    if (eai_connector_can_ops.read(&conn, NULL, buf, sizeof(buf), &nread) != EAI_ERR_TIMEOUT ||
+        nread != 0) {
+        close(tx);
         eai_connector_can_ops.disconnect(&conn);
         FAIL("quiet vcan0 read did not return EAI_ERR_TIMEOUT");
         return;
     }
 
-    /* Send extended frame 0x1ABCD123 and ensure SFF filter "0x123" rejects it */
+    /* Verify can_write() actually delivers an EFF frame onto vcan0 */
     const uint8_t eff_payload[5] = { 1, 2, 3, 4, 5 };
     if (eai_connector_can_ops.write(&conn, "0x1ABCD123", eff_payload, 5) != EAI_OK) {
+        close(tx);
         eai_connector_can_ops.disconnect(&conn);
         FAIL("vcan0 EFF write failed");
         return;
     }
-
-    int tx = socket(PF_CAN, SOCK_RAW, CAN_RAW);
-    struct sockaddr_can addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.can_family = AF_CAN;
-    addr.can_ifindex = (int)if_nametoindex("vcan0");
-    if (tx >= 0 && bind(tx, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-        /* Wait for EFF frame with matching filter after proving SFF filter 0x123 skips it */
-        struct can_frame tx_eff = { .can_id = 0x1ABCD123u | CAN_EFF_FLAG, .can_dlc = 5 };
-        memcpy(tx_eff.data, eff_payload, 5);
-        ssize_t nw = write(tx, &tx_eff, sizeof(tx_eff));
-        (void)nw;
-        if (eai_connector_can_ops.read(&conn, "0x123", buf, sizeof(buf), &nread) != EAI_ERR_TIMEOUT) {
-            close(tx);
-            eai_connector_can_ops.disconnect(&conn);
-            FAIL("SFF filter 0x123 matched EFF frame");
-            return;
-        }
-        nw = write(tx, &tx_eff, sizeof(tx_eff));
-        if (eai_connector_can_ops.read(&conn, "0x1ABCD123", buf, 2, &nread) != EAI_ERR_INVALID) {
-            close(tx);
-            eai_connector_can_ops.disconnect(&conn);
-            FAIL("short buffer did not reject oversized CAN frame");
-            return;
-        }
-        nw = write(tx, &tx_eff, sizeof(tx_eff));
-        if (eai_connector_can_ops.read(&conn, "0x1ABCD123", buf, sizeof(buf), &nread) != EAI_OK ||
-            nread != 5 || memcmp(buf, eff_payload, 5) != 0) {
-            close(tx);
-            eai_connector_can_ops.disconnect(&conn);
-            FAIL("EFF filter failed to receive matching extended frame");
-            return;
-        }
-
-        struct can_frame tx_rtr = { .can_id = 0x123u | CAN_RTR_FLAG, .can_dlc = 4 };
-        nw = write(tx, &tx_rtr, sizeof(tx_rtr));
-        if (eai_connector_can_ops.read(&conn, NULL, buf, sizeof(buf), &nread) != EAI_ERR_INVALID ||
-            nread != 0) {
-            close(tx);
-            eai_connector_can_ops.disconnect(&conn);
-            FAIL("RTR frame was not rejected with EAI_ERR_INVALID");
-            return;
-        }
+    struct can_frame rx_tx;
+    if (read(tx, &rx_tx, sizeof(rx_tx)) != (ssize_t)sizeof(rx_tx) ||
+        (rx_tx.can_id & CAN_EFF_FLAG) == 0 ||
+        (rx_tx.can_id & CAN_EFF_MASK) != 0x1ABCD123u ||
+        rx_tx.can_dlc != 5 || memcmp(rx_tx.data, eff_payload, 5) != 0) {
         close(tx);
-    } else if (tx >= 0) {
-        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("peer socket did not receive frame sent by can_write()");
+        return;
     }
 
+    /* 1) Enqueue EFF frame while no-filter is active, then call read("0x123"):
+     * CAN_RAW_FILTER applies at enqueue time, so userspace parity rejects it
+     * cleanly with EAI_OK and nread == 0. */
+    struct can_frame tx_eff = { .can_id = 0x1ABCD123u | CAN_EFF_FLAG, .can_dlc = 5 };
+    memcpy(tx_eff.data, eff_payload, 5);
+    if (write(tx, &tx_eff, sizeof(tx_eff)) != (ssize_t)sizeof(tx_eff)) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("vcan0 tx write failed (userspace parity setup)");
+        return;
+    }
+    if (eai_connector_can_ops.read(&conn, "0x123", buf, sizeof(buf), &nread) != EAI_OK ||
+        nread != 0) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("SFF filter did not reject pre-queued EFF frame cleanly");
+        return;
+    }
+
+    /* 2) Now kernel CAN_RAW_FILTER for "0x123" is active: EFF frame is dropped
+     * in kernel, so read("0x123") times out cleanly. */
+    if (write(tx, &tx_eff, sizeof(tx_eff)) != (ssize_t)sizeof(tx_eff)) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("vcan0 tx write failed (kernel filter check)");
+        return;
+    }
+    if (eai_connector_can_ops.read(&conn, "0x123", buf, sizeof(buf), &nread) != EAI_ERR_TIMEOUT ||
+        nread != 0) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("kernel CAN_RAW_FILTER allowed EFF frame on SFF filter 0x123");
+        return;
+    }
+
+    /* 3) Short buffer must return EAI_ERR_INVALID rather than silently truncating */
+    if (write(tx, &tx_eff, sizeof(tx_eff)) != (ssize_t)sizeof(tx_eff)) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("vcan0 tx write failed (short-buffer check)");
+        return;
+    }
+    if (eai_connector_can_ops.read(&conn, "0x1ABCD123", buf, 2, &nread) != EAI_ERR_INVALID ||
+        nread != 0) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("short buffer did not reject oversized CAN frame");
+        return;
+    }
+
+    /* 4) Matching EFF read succeeds with exact payload */
+    if (write(tx, &tx_eff, sizeof(tx_eff)) != (ssize_t)sizeof(tx_eff)) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("vcan0 tx write failed (matching EFF check)");
+        return;
+    }
+    if (eai_connector_can_ops.read(&conn, "0x1ABCD123", buf, sizeof(buf), &nread) != EAI_OK ||
+        nread != 5 || memcmp(buf, eff_payload, 5) != 0) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("EFF filter failed to receive matching extended frame");
+        return;
+    }
+
+    /* 5) Switch back to no-filter, send RTR frame -> kernel drops it cleanly */
+    if (eai_connector_can_ops.read(&conn, NULL, buf, sizeof(buf), &nread) != EAI_ERR_TIMEOUT ||
+        nread != 0) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("resetting to no-filter did not time out on quiet vcan0");
+        return;
+    }
+    struct can_frame tx_rtr = { .can_id = 0x123u | CAN_RTR_FLAG, .can_dlc = 4 };
+    if (write(tx, &tx_rtr, sizeof(tx_rtr)) != (ssize_t)sizeof(tx_rtr)) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("vcan0 tx write failed (RTR check)");
+        return;
+    }
+    if (eai_connector_can_ops.read(&conn, NULL, buf, sizeof(buf), &nread) != EAI_ERR_TIMEOUT ||
+        nread != 0) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("RTR frame was not filtered out on no-filter bus read");
+        return;
+    }
+
+    close(tx);
     eai_connector_can_ops.disconnect(&conn);
     PASS();
 }
@@ -367,6 +449,7 @@ int main(void)
 #endif
     test_can_conn_manager();
 
-    printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
+    printf("\nResults: %d/%d passed, %d skipped, %d failed\n",
+           tests_passed, tests_run, tests_skipped, tests_failed);
     return tests_failed > 0 ? 1 : 0;
 }

@@ -36,6 +36,7 @@ typedef struct {
     bool connected;
 #if CAN_SOCKET_SUPPORT
     int      sock;
+    bool     filter_configured;
     bool     has_filter;
     uint32_t active_filter_id;
 #endif
@@ -242,7 +243,7 @@ static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
     can_ctx_t *ctx = (can_ctx_t *)conn->ctx;
     if (!ctx || !ctx->connected || ctx->sock < 0) return EAI_ERR_CONNECT;
 
-    if (ctx->has_filter != has_filter ||
+    if (!ctx->filter_configured || ctx->has_filter != has_filter ||
         (has_filter && ctx->active_filter_id != filter_id)) {
         struct can_filter rfilter;
         if (has_filter) {
@@ -251,8 +252,9 @@ static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
             rfilter.can_mask = (canid_t)((filter_eff ? CAN_EFF_MASK : CAN_SFF_MASK) |
                                          CAN_EFF_FLAG | CAN_RTR_FLAG);
         } else {
+            /* Exclude remote-request and error frames on unfiltered bus reads */
             rfilter.can_id = 0;
-            rfilter.can_mask = 0;
+            rfilter.can_mask = CAN_RTR_FLAG | CAN_ERR_FLAG;
         }
         if (setsockopt(ctx->sock, SOL_CAN_RAW, CAN_RAW_FILTER,
                        &rfilter, sizeof(rfilter)) != 0) {
@@ -260,6 +262,7 @@ static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
             can_drop_connection(conn, ctx);
             return EAI_ERR_CONNECT;
         }
+        ctx->filter_configured = true;
         ctx->has_filter = has_filter;
         ctx->active_filter_id = filter_id;
     }
@@ -281,9 +284,10 @@ static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
     }
 
     if (frame.can_id & (CAN_ERR_FLAG | CAN_RTR_FLAG)) {
-        EAI_LOG_WARN(LOG_MOD, "dropping non-data CAN frame (can_id=0x%08X)",
-                     (unsigned)frame.can_id);
-        return EAI_ERR_INVALID;
+        EAI_LOG_DEBUG(LOG_MOD, "ignoring non-data CAN frame (can_id=0x%08X)",
+                      (unsigned)frame.can_id);
+        if (bytes_read) *bytes_read = 0;
+        return EAI_OK;
     }
 
     bool frame_eff = (frame.can_id & CAN_EFF_FLAG) != 0;
