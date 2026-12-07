@@ -6,29 +6,7 @@
 #include <string.h>
 #include "eai/common.h"
 #include "eai_fw/eai_framework.h"
-
-#ifdef EAI_HAS_HOST_SOCKETS
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
-typedef SOCKET opcua_sock_t;
-typedef int opcua_socklen_t;
-#define OPCUA_SOCK_INVALID INVALID_SOCKET
-#define opcua_sock_close closesocket
-#else
-#include <sys/socket.h>
-#include <sys/select.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <unistd.h>
-#include <pthread.h>
-typedef int opcua_sock_t;
-typedef socklen_t opcua_socklen_t;
-#define OPCUA_SOCK_INVALID (-1)
-#define opcua_sock_close close
-#endif
-#endif
+#include "test_net_util.h"
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
@@ -951,142 +929,76 @@ static void test_updmgr_rollback_and_reentrancy(void)
 
 #ifdef EAI_HAS_HOST_SOCKETS
 typedef struct {
-    opcua_sock_t listen_sock;
-    volatile int stop;
-    int          hel_received;
-    size_t       extra_bytes_after_hel;
+    eai_test_sock_t listen_sock;
+    volatile int    stop;
+    uint32_t        ack_len_override;
+    int             stall_after_hdr_ms;
+    int             hel_received;
+    size_t          extra_bytes_after_hel;
 } opcua_test_srv_t;
 
-static void opcua_test_write_le32(uint8_t *buf, uint32_t v)
-{
-    buf[0] = (uint8_t)(v);
-    buf[1] = (uint8_t)(v >> 8);
-    buf[2] = (uint8_t)(v >> 16);
-    buf[3] = (uint8_t)(v >> 24);
-}
-
-static uint32_t opcua_test_read_le32(const uint8_t *buf)
-{
-    return (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
-           ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
-}
-
-static int opcua_test_recv_exact(opcua_sock_t s, uint8_t *buf, size_t len)
-{
-    size_t recvd = 0;
-    while (recvd < len) {
-        int n = recv(s, (char *)(buf + recvd), (int)(len - recvd), 0);
-        if (n <= 0) return -1;
-        recvd += (size_t)n;
-    }
-    return 0;
-}
-
-#ifdef _WIN32
-static DWORD WINAPI opcua_test_server_thread(LPVOID arg)
-#else
-static void *opcua_test_server_thread(void *arg)
-#endif
+static EAI_TEST_THREAD_RET_TYPE EAI_TEST_THREAD_CALL opcua_test_server_thread(void *arg)
 {
     opcua_test_srv_t *srv = (opcua_test_srv_t *)arg;
-    opcua_sock_t client = OPCUA_SOCK_INVALID;
-    for (int i = 0; i < 100 && !srv->stop; i++) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(srv->listen_sock, &rfds);
-        struct timeval tv;
-        tv.tv_sec = 0;
-        tv.tv_usec = 50000;
-#ifdef _WIN32
-        int ready = select(0, &rfds, NULL, NULL, &tv);
-#else
-        int ready = select(srv->listen_sock + 1, &rfds, NULL, NULL, &tv);
-#endif
-        if (ready > 0 && FD_ISSET(srv->listen_sock, &rfds)) {
-            client = accept(srv->listen_sock, NULL, NULL);
-            break;
-        }
-        if (ready < 0) break;
-    }
-    if (client != OPCUA_SOCK_INVALID) {
+    eai_test_sock_t client = eai_test_wait_accept(srv->listen_sock, 5000, &srv->stop);
+    if (client != EAI_TEST_SOCK_INVALID) {
         uint8_t hdr[8];
-        if (opcua_test_recv_exact(client, hdr, sizeof(hdr)) == 0 &&
+        if (eai_test_recv_exact(client, hdr, sizeof(hdr)) == 0 &&
             hdr[0] == 'H' && hdr[1] == 'E' && hdr[2] == 'L') {
-            uint32_t hel_len = opcua_test_read_le32(&hdr[4]);
+            uint32_t hel_len = eai_test_read_le32(&hdr[4]);
             if (hel_len >= 8 && hel_len <= 512) {
                 uint8_t body[512];
-                if (opcua_test_recv_exact(client, body, (size_t)(hel_len - 8)) == 0) {
+                if (eai_test_recv_exact(client, body, (size_t)(hel_len - 8)) == 0) {
                     srv->hel_received = 1;
                 }
             }
         }
         if (srv->hel_received) {
+            uint32_t adv_len = srv->ack_len_override ? srv->ack_len_override : 28u;
             uint8_t ack[28];
             ack[0] = 'A'; ack[1] = 'C'; ack[2] = 'K'; ack[3] = 'F';
-            opcua_test_write_le32(&ack[4], 28);
-            opcua_test_write_le32(&ack[8], 0);
-            opcua_test_write_le32(&ack[12], 65536);
-            opcua_test_write_le32(&ack[16], 65536);
-            opcua_test_write_le32(&ack[20], 0);
-            opcua_test_write_le32(&ack[24], 0);
-            send(client, (const char *)ack, sizeof(ack), 0);
+            eai_test_write_le32(&ack[4], adv_len);
+            eai_test_write_le32(&ack[8], 0);
+            eai_test_write_le32(&ack[12], 65536);
+            eai_test_write_le32(&ack[16], 65536);
+            eai_test_write_le32(&ack[20], 0);
+            eai_test_write_le32(&ack[24], 0);
+            if (srv->stall_after_hdr_ms > 0) {
+                send(client, (const char *)ack, 8, 0);
+                for (int w = 0; w < srv->stall_after_hdr_ms && !srv->stop; w += 20) {
+                    eai_test_sleep_ms(20);
+                }
+            } else {
+                send(client, (const char *)ack, sizeof(ack), 0);
+                uint8_t drain[128];
+                int n;
+                while ((n = recv(client, (char *)drain, sizeof(drain), 0)) > 0) {
+                    srv->extra_bytes_after_hel += (size_t)n;
+                }
+            }
         }
-        uint8_t drain[128];
-        int n;
-        while ((n = recv(client, (char *)drain, sizeof(drain), 0)) > 0) {
-            srv->extra_bytes_after_hel += (size_t)n;
-        }
-        opcua_sock_close(client);
+        eai_test_sock_close(client);
     }
-    opcua_sock_close(srv->listen_sock);
-#ifdef _WIN32
-    return 0;
-#else
-    return NULL;
-#endif
+    eai_test_sock_close(srv->listen_sock);
+    return EAI_TEST_THREAD_RET;
 }
 
 static void test_opcua_refuses_unimplemented_read_and_write(void)
 {
     TEST(opcua_refuses_unimplemented_read_and_write);
 
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { FAIL("WSAStartup"); return; }
-#endif
-
     opcua_test_srv_t srv;
     memset(&srv, 0, sizeof(srv));
-    srv.listen_sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv.listen_sock == OPCUA_SOCK_INVALID) { FAIL("socket"); return; }
+    int port = 0;
+    srv.listen_sock = eai_test_start_loopback_listener(&port, 0);
+    if (srv.listen_sock == EAI_TEST_SOCK_INVALID) { FAIL("start listener"); return; }
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    if (bind(srv.listen_sock, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-        listen(srv.listen_sock, 1) != 0) {
-        opcua_sock_close(srv.listen_sock);
-        FAIL("bind/listen"); return;
+    eai_test_thread_t th;
+    if (eai_test_thread_start(&th, opcua_test_server_thread, &srv) != 0) {
+        eai_test_sock_close(srv.listen_sock);
+        FAIL("thread start");
+        return;
     }
-
-    opcua_socklen_t alen = sizeof(addr);
-    if (getsockname(srv.listen_sock, (struct sockaddr *)&addr, &alen) != 0) {
-        opcua_sock_close(srv.listen_sock);
-        FAIL("getsockname"); return;
-    }
-    int port = (int)ntohs(addr.sin_port);
-
-#ifdef _WIN32
-    HANDLE th = CreateThread(NULL, 0, opcua_test_server_thread, &srv, 0, NULL);
-    if (!th) { opcua_sock_close(srv.listen_sock); FAIL("CreateThread"); return; }
-#else
-    pthread_t th;
-    if (pthread_create(&th, NULL, opcua_test_server_thread, &srv) != 0) {
-        opcua_sock_close(srv.listen_sock); FAIL("pthread_create"); return;
-    }
-#endif
 
     eai_fw_connector_t conn;
     memset(&conn, 0, sizeof(conn));
@@ -1107,9 +1019,14 @@ static void test_opcua_refuses_unimplemented_read_and_write(void)
     char ep_url[64];
     snprintf(ep_url, sizeof(ep_url), "opc.tcp://127.0.0.1:%d", port);
     eai_kv_t bad_param = { .key = "endpoint", .value = NULL };
+    eai_kv_t bad_timeout = { .key = "timeout_ms", .value = "0" };
     if (eai_connector_opcua_ops.connect(&conn, &bad_param, 1) != EAI_ERR_INVALID ||
-        eai_connector_opcua_ops.connect(&conn, NULL, 1) != EAI_ERR_INVALID) {
-        FAIL("connect accepted malformed parameters");
+        conn.state != EAI_CONN_ERROR ||
+        eai_connector_opcua_ops.connect(&conn, NULL, 1) != EAI_ERR_INVALID ||
+        conn.state != EAI_CONN_ERROR ||
+        eai_connector_opcua_ops.connect(&conn, &bad_timeout, 1) != EAI_ERR_INVALID ||
+        conn.state != EAI_CONN_ERROR) {
+        FAIL("connect accepted malformed parameters or failed to set EAI_CONN_ERROR");
         goto join_srv;
     }
 
@@ -1166,12 +1083,7 @@ static void test_opcua_refuses_unimplemented_read_and_write(void)
 
 join_srv:
     srv.stop = 1;
-#ifdef _WIN32
-    WaitForSingleObject(th, INFINITE);
-    CloseHandle(th);
-#else
-    pthread_join(th, NULL);
-#endif
+    eai_test_thread_join(th);
     if (ok) {
         if (srv.hel_received == 1 && srv.extra_bytes_after_hel == 0) {
             PASS();
@@ -1179,6 +1091,96 @@ join_srv:
             FAIL("listener did not observe clean HEL-only wire exchange");
         }
     }
+}
+
+static void test_opcua_rejects_bad_ack_length(void)
+{
+    TEST(opcua_rejects_bad_ack_length);
+
+    opcua_test_srv_t srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.ack_len_override = 65536u;
+    int port = 0;
+    srv.listen_sock = eai_test_start_loopback_listener(&port, 0);
+    if (srv.listen_sock == EAI_TEST_SOCK_INVALID) { FAIL("start listener"); return; }
+
+    eai_test_thread_t th;
+    if (eai_test_thread_start(&th, opcua_test_server_thread, &srv) != 0) {
+        eai_test_sock_close(srv.listen_sock);
+        FAIL("thread start");
+        return;
+    }
+
+    char ep_url[64];
+    snprintf(ep_url, sizeof(ep_url), "opc.tcp://127.0.0.1:%d", port);
+    eai_kv_t params[2] = {
+        { .key = "endpoint", .value = ep_url },
+        { .key = "timeout_ms", .value = "500" },
+    };
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+
+    uint64_t t0 = eai_test_now_ms();
+    eai_status_t st = eai_connector_opcua_ops.connect(&conn, params, 2);
+    uint64_t elapsed = eai_test_now_ms() - t0;
+
+    srv.stop = 1;
+    eai_test_thread_join(th);
+
+    if (st != EAI_ERR_CONNECT || conn.state != EAI_CONN_ERROR) {
+        FAIL("expected EAI_ERR_CONNECT and EAI_CONN_ERROR for ack_len != 28");
+        return;
+    }
+    if (elapsed > 2000u) {
+        FAIL("bad ack_len took too long to reject");
+        return;
+    }
+    PASS();
+}
+
+static void test_opcua_times_out_on_stalling_peer(void)
+{
+    TEST(opcua_times_out_on_stalling_peer);
+
+    opcua_test_srv_t srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.stall_after_hdr_ms = 2000;
+    int port = 0;
+    srv.listen_sock = eai_test_start_loopback_listener(&port, 0);
+    if (srv.listen_sock == EAI_TEST_SOCK_INVALID) { FAIL("start listener"); return; }
+
+    eai_test_thread_t th;
+    if (eai_test_thread_start(&th, opcua_test_server_thread, &srv) != 0) {
+        eai_test_sock_close(srv.listen_sock);
+        FAIL("thread start");
+        return;
+    }
+
+    char ep_url[64];
+    snprintf(ep_url, sizeof(ep_url), "opc.tcp://127.0.0.1:%d", port);
+    eai_kv_t params[2] = {
+        { .key = "endpoint", .value = ep_url },
+        { .key = "timeout_ms", .value = "150" },
+    };
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+
+    uint64_t t0 = eai_test_now_ms();
+    eai_status_t st = eai_connector_opcua_ops.connect(&conn, params, 2);
+    uint64_t elapsed = eai_test_now_ms() - t0;
+
+    srv.stop = 1;
+    eai_test_thread_join(th);
+
+    if (st != EAI_ERR_CONNECT || conn.state != EAI_CONN_ERROR) {
+        FAIL("expected EAI_ERR_CONNECT and EAI_CONN_ERROR on stalling ACK");
+        return;
+    }
+    if (elapsed > 1500u) {
+        FAIL("stalling ACK exceeded socket timeout");
+        return;
+    }
+    PASS();
 }
 #else
 static void test_opcua_refuses_unimplemented_read_and_write(void)
@@ -1199,6 +1201,8 @@ static void test_opcua_refuses_unimplemented_read_and_write(void)
     }
     PASS();
 }
+static void test_opcua_rejects_bad_ack_length(void) {}
+static void test_opcua_times_out_on_stalling_peer(void) {}
 #endif
 
 int main(void)
@@ -1226,6 +1230,8 @@ int main(void)
     test_updmgr_retains_rejection_and_requires_staging();
     test_updmgr_rollback_and_reentrancy();
     test_opcua_refuses_unimplemented_read_and_write();
+    test_opcua_rejects_bad_ack_length();
+    test_opcua_times_out_on_stalling_peer();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);

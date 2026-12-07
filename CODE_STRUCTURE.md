@@ -77,7 +77,7 @@ EAI/
 │       ├── runtime_manager.c      # Add/select/infer across multiple runtimes
 │       ├── orchestrator.c         # Workflow runner: infer, tool, connector steps
 │       ├── connector_mqtt.c       # MQTT connector (pub/sub/read)
-│       ├── connector_opcua.c      # OPC-UA connector (node read/write)
+│       ├── connector_opcua.c      # OPC-UA connector (Experimental: HEL/ACK handshake only)
 │       ├── connector_modbus.c     # Modbus TCP (register read/write)
 │       ├── connector_can.c        # CAN bus (8-byte frames) + connector manager
 │       ├── memory.c               # Namespaced KV with TTL expiry and GC
@@ -518,7 +518,7 @@ typedef struct {
 | Connector | Protocol    | Default Endpoint          | Key Features              |
 |-----------|-------------|---------------------------|---------------------------|
 | MQTT      | MQTT 3.1.1  | localhost:1883            | pub, sub, read, write     |
-| OPC-UA    | OPC-UA      | opc.tcp://localhost:4840  | node read/write           |
+| OPC-UA    | OPC-UA      | opc.tcp://localhost:4840  | Experimental — TCP HEL/ACK handshake only; Read/Write return EAI_ERR_UNSUPPORTED |
 | Modbus    | Modbus TCP  | localhost:502             | register read/write       |
 | CAN       | CAN bus     | can0 @ 500kbps           | 8-byte frame read/write   |
 

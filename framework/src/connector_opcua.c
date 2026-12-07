@@ -62,6 +62,7 @@ typedef SOCKET sock_t;
 #define sock_close closesocket
 #else
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -74,16 +75,19 @@ typedef int sock_t;
 #define LOG_MOD "conn-opcua"
 
 /* OPC-UA Binary Protocol message types */
-#define OPCUA_MSG_HEL  0x48454C /* "HEL" */
-#define OPCUA_MSG_ACK  0x41434B /* "ACK" */
-#define OPCUA_MSG_MSG  0x4D5347 /* "MSG" */
+#define OPCUA_MSG_HEL             0x48454C /* "HEL" */
+#define OPCUA_MSG_ACK             0x41434B /* "ACK" */
+#define OPCUA_MSG_MSG             0x4D5347 /* "MSG" */
+#define OPCUA_ACK_MSG_LEN         28u
+#define OPCUA_DEFAULT_TIMEOUT_MS  5000
 
 typedef struct {
-    char endpoint[256];
-    char host[128];
-    int  port;
-    bool connected;
-    sock_t sock;
+    char     endpoint[256];
+    char     host[128];
+    int      port;
+    int      timeout_ms;
+    bool     connected;
+    sock_t   sock;
     uint32_t request_id;
     uint32_t secure_channel_id;
 } opcua_ctx_t;
@@ -191,18 +195,14 @@ static int opcua_handshake(opcua_ctx_t *ctx)
     }
 
     uint32_t ack_len = read_le32(&ack_hdr[4]);
-    if (ack_len < 8 || ack_len > 65536) {
-        EAI_LOG_ERROR(LOG_MOD, "invalid ACK length %u", (unsigned)ack_len);
+    if (ack_len != OPCUA_ACK_MSG_LEN) { /* OPC-UA ACK is a fixed 28-byte message */
+        EAI_LOG_ERROR(LOG_MOD, "invalid ACK length %u (expected %u)",
+                      (unsigned)ack_len, (unsigned)OPCUA_ACK_MSG_LEN);
         return -1;
     }
-    uint32_t remaining = ack_len - 8;
-    while (remaining > 0) {
-        uint8_t ack_body[256];
-        uint32_t chunk = remaining > sizeof(ack_body) ? (uint32_t)sizeof(ack_body) : remaining;
-        if (opcua_recv_raw(ctx, ack_body, chunk) != 0)
-            return -1;
-        remaining -= chunk;
-    }
+    uint8_t ack_body[OPCUA_ACK_MSG_LEN - 8];
+    if (opcua_recv_raw(ctx, ack_body, sizeof(ack_body)) != 0)
+        return -1;
 
     return 0;
 }
@@ -210,27 +210,50 @@ static int opcua_handshake(opcua_ctx_t *ctx)
 static eai_status_t opcua_connect(eai_fw_connector_t *conn,
                                    const eai_kv_t *params, int param_count)
 {
-    if (!conn || param_count < 0 || (param_count > 0 && !params))
+    if (!conn) return EAI_ERR_INVALID;
+    if (param_count < 0 || (param_count > 0 && !params)) {
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_INVALID;
+    }
 
     char endpoint[sizeof(((opcua_ctx_t *)0)->endpoint)];
     snprintf(endpoint, sizeof(endpoint), "opc.tcp://localhost:4840");
+    int timeout_ms = OPCUA_DEFAULT_TIMEOUT_MS;
 
     for (int i = 0; i < param_count; i++) {
-        if (params[i].key && strcmp(params[i].key, "endpoint") == 0) {
+        if (!params[i].key) {
+            conn->state = EAI_CONN_ERROR;
+            return EAI_ERR_INVALID;
+        }
+        if (strcmp(params[i].key, "endpoint") == 0) {
             if (!params[i].value || params[i].value[0] == '\0' ||
                 strlen(params[i].value) >= sizeof(endpoint)) {
+                conn->state = EAI_CONN_ERROR;
                 return EAI_ERR_INVALID;
             }
             snprintf(endpoint, sizeof(endpoint), "%s", params[i].value);
+        } else if (strcmp(params[i].key, "timeout_ms") == 0) {
+            if (!params[i].value || params[i].value[0] == '\0') {
+                conn->state = EAI_CONN_ERROR;
+                return EAI_ERR_INVALID;
+            }
+            char *end = NULL;
+            long t = strtol(params[i].value, &end, 10);
+            if (!end || *end != '\0' || t <= 0 || t > 3600000L) {
+                conn->state = EAI_CONN_ERROR;
+                return EAI_ERR_INVALID;
+            }
+            timeout_ms = (int)t;
         }
     }
 
     char host[sizeof(((opcua_ctx_t *)0)->host)];
     int port = 4840;
     parse_opcua_endpoint(endpoint, host, sizeof(host), &port);
-    if (host[0] == '\0' || port <= 0 || port > 65535)
+    if (host[0] == '\0' || port <= 0 || port > 65535) {
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_INVALID;
+    }
 
     opcua_ctx_t *ctx = &g_opcua_ctx;
     if (ctx->connected && ctx->sock != SOCK_INVALID) {
@@ -241,6 +264,7 @@ static eai_status_t opcua_connect(eai_fw_connector_t *conn,
     snprintf(ctx->endpoint, sizeof(ctx->endpoint), "%s", endpoint);
     snprintf(ctx->host, sizeof(ctx->host), "%s", host);
     ctx->port = port;
+    ctx->timeout_ms = timeout_ms;
     conn->ctx = ctx;
 
 #ifdef _WIN32
@@ -278,6 +302,28 @@ static eai_status_t opcua_connect(eai_fw_connector_t *conn,
         return EAI_ERR_CONNECT;
     }
     freeaddrinfo(res);
+
+#ifdef _WIN32
+    DWORD tv_ms = (DWORD)ctx->timeout_ms;
+    if (setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_ms, sizeof(tv_ms)) != 0 ||
+        setsockopt(ctx->sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv_ms, sizeof(tv_ms)) != 0) {
+        sock_close(ctx->sock);
+        ctx->sock = SOCK_INVALID;
+        conn->state = EAI_CONN_ERROR;
+        return EAI_ERR_CONNECT;
+    }
+#else
+    struct timeval tv;
+    tv.tv_sec = ctx->timeout_ms / 1000;
+    tv.tv_usec = (ctx->timeout_ms % 1000) * 1000;
+    if (setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+        setsockopt(ctx->sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+        sock_close(ctx->sock);
+        ctx->sock = SOCK_INVALID;
+        conn->state = EAI_CONN_ERROR;
+        return EAI_ERR_CONNECT;
+    }
+#endif
 
     /* OPC-UA handshake */
     if (opcua_handshake(ctx) != 0) {

@@ -617,7 +617,7 @@ eai_fw_orch_run(&orch, input_data);
 | Connector | Protocol | Use Case |
 |---|---|---|
 | MQTT | MQTT 3.1.1/5.0 | IoT messaging |
-| OPC-UA | OPC Unified Architecture | Industrial automation |
+| OPC-UA | OPC Unified Architecture | Industrial automation (Experimental — TCP HEL/ACK handshake only; Read/Write return `EAI_ERR_UNSUPPORTED`) |
 | Modbus TCP | Modbus over TCP/IP | PLC communication |
 | CAN | Controller Area Network | Automotive, industrial |
 
