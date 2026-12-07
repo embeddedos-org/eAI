@@ -858,21 +858,85 @@ static void test_onnx_malformed_graph_rejected(void)
         return;
     }
 
-    /* Corrupt TensorProto.segment (field 3) and ModelProto.functions (field 25). */
+    /* Corrupt TensorProto.segment (field 3), ModelProto.configuration (field 26),
+     * NodeProto.metadata_props (field 9), FunctionProto.node (field 7),
+     * TrainingInfoProto.initialization (field 1), TypeProto.tensor_type.shape (2->1->2),
+     * SparseTensorProto.values (field 1), and wrong wire type on GraphProto.node. */
     const uint8_t bad_tensor_seg[] = {
         0x3A, 0x06,             /* graph len=6 */
         0x2A, 0x04,             /* initializer (TensorProto) len=4 */
         0x1A, 0x02, 0x00, 0x01  /* TensorProto.segment (field 3) with field-0 tag */
     };
-    const uint8_t bad_model_fn[] = {
-        0xCA, 0x01, 0x02, 0x00, 0x01 /* ModelProto.functions (field 25) with field-0 tag */
+    const uint8_t bad_model_cfg[] = {
+        0xD2, 0x01, 0x02, 0x00, 0x01 /* ModelProto.configuration (field 26) with field-0 tag */
+    };
+    const uint8_t bad_node_meta[] = {
+        0x3A, 0x06,             /* graph len=6 */
+        0x0A, 0x04,             /* GraphProto.node len=4 */
+        0x4A, 0x02, 0x00, 0x01  /* NodeProto.metadata_props (field 9) with field-0 tag */
+    };
+    const uint8_t bad_fn_nested[] = {
+        0xCA, 0x01, 0x04,       /* ModelProto.functions (field 25) len=4 */
+        0x3A, 0x02, 0x00, 0x01  /* FunctionProto.node (field 7) with field-0 tag */
+    };
+    const uint8_t bad_train_nested[] = {
+        0xA2, 0x01, 0x04,       /* ModelProto.training_info (field 20) len=4 */
+        0x0A, 0x02, 0x00, 0x01  /* TrainingInfoProto.initialization (field 1) with field-0 tag */
+    };
+    const uint8_t bad_type_shape[] = {
+        0x3A, 0x0A,             /* graph len=10 */
+        0x5A, 0x08,             /* GraphProto.input (field 11) len=8 */
+        0x12, 0x06,             /* ValueInfoProto.type (field 2) len=6 */
+        0x0A, 0x04,             /* TypeProto.tensor_type (field 1) len=4 */
+        0x12, 0x02, 0x00, 0x01  /* TypeProto.Tensor.shape (field 2) with field-0 tag */
+    };
+    const uint8_t bad_sparse_values[] = {
+        0x3A, 0x06,             /* graph len=6 */
+        0x7A, 0x04,             /* GraphProto.sparse_initializer (field 15) len=4 */
+        0x0A, 0x02, 0x00, 0x01  /* SparseTensorProto.values (field 1) with field-0 tag */
+    };
+    const uint8_t bad_wire_varint[] = {
+        0x3A, 0x02,             /* graph len=2 */
+        0x08, 0x01              /* GraphProto.node (field 1) encoded with PB_WIRE_VARINT */
     };
     if (load_onnx_bytes("test_onnx_bad_seg", bad_tensor_seg, sizeof(bad_tensor_seg), &ctx) != EAI_ERR_FORMAT ||
-        load_onnx_bytes("test_onnx_bad_fn", bad_model_fn, sizeof(bad_model_fn), &ctx) != EAI_ERR_FORMAT) {
-        FAIL("corrupt TensorProto.segment or ModelProto.functions was accepted");
+        load_onnx_bytes("test_onnx_bad_cfg", bad_model_cfg, sizeof(bad_model_cfg), &ctx) != EAI_ERR_FORMAT ||
+        load_onnx_bytes("test_onnx_bad_nmeta", bad_node_meta, sizeof(bad_node_meta), &ctx) != EAI_ERR_FORMAT ||
+        load_onnx_bytes("test_onnx_bad_fn", bad_fn_nested, sizeof(bad_fn_nested), &ctx) != EAI_ERR_FORMAT ||
+        load_onnx_bytes("test_onnx_bad_train", bad_train_nested, sizeof(bad_train_nested), &ctx) != EAI_ERR_FORMAT ||
+        load_onnx_bytes("test_onnx_bad_shape", bad_type_shape, sizeof(bad_type_shape), &ctx) != EAI_ERR_FORMAT ||
+        load_onnx_bytes("test_onnx_bad_sparse", bad_sparse_values, sizeof(bad_sparse_values), &ctx) != EAI_ERR_FORMAT ||
+        load_onnx_bytes("test_onnx_bad_wire", bad_wire_varint, sizeof(bad_wire_varint), &ctx) != EAI_ERR_FORMAT) {
+        FAIL("corrupt nested ONNX schema submessage or wrong wire type was accepted");
         eai_onnx_free(&ctx);
         return;
     }
+
+    /* Valid nested schema messages (configuration, functions, Node.metadata_props,
+     * ValueInfoProto.type.tensor_type.shape) load cleanly. */
+    const uint8_t valid_deep_schema[] = {
+        0x08, 0x0A,                                     /* ir_version = 10 */
+        0xD2, 0x01, 0x02, 0x10, 0x02,                   /* ModelProto.configuration: num_devices=2 */
+        0xCA, 0x01, 0x0A,                               /* ModelProto.functions len=10 */
+            0x0A, 0x02, 'f', 'n',                       /* name = "fn" */
+            0x3A, 0x04, 0x22, 0x02, 'I', 'd',           /* FunctionProto.node op_type = "Id" */
+        0x3A, 0x16,                                     /* ModelProto.graph len=22 */
+            0x0A, 0x08,                                 /* GraphProto.node len=8 */
+                0x4A, 0x06, 0x0A, 0x01, 'k', 0x12, 0x01, 'v', /* NodeProto.metadata_props */
+            0x5A, 0x0A,                                 /* GraphProto.input len=10 */
+                0x12, 0x08,                             /* ValueInfoProto.type len=8 */
+                    0x0A, 0x06,                         /* TypeProto.tensor_type len=6 */
+                        0x08, 0x01,                     /* elem_type = FLOAT */
+                        0x12, 0x02, 0x0A, 0x00          /* shape.dim = empty */
+    };
+    if (load_onnx_bytes("test_onnx_valid_schema", valid_deep_schema,
+                        sizeof(valid_deep_schema), &ctx) != EAI_OK ||
+        ctx.ir_version != 10) {
+        FAIL("valid ONNX with configuration/functions/TypeProto failed");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    eai_onnx_free(&ctx);
 
     /* Valid nested GraphProto + AttributeProto.s ("SAME_UPPER", starts with 0x53 wire 3)
      * + TensorProto.string_data (field 6) + TensorProto.raw_data (field 9) loads cleanly. */
