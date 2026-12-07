@@ -27,4 +27,6 @@ target_link_libraries(eai_framework PUBLIC eai_common)
 
 if(UNIX)
     target_link_libraries(eai_framework PRIVATE m)
+elseif(WIN32)
+    target_link_libraries(eai_framework PUBLIC ws2_32)
 endif()

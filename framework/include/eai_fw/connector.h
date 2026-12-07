@@ -63,6 +63,10 @@ void         eai_fw_conn_disconnect_all(eai_fw_connector_mgr_t *mgr);
 
 /* Built-in connector ops */
 extern const eai_connector_ops_t eai_connector_mqtt_ops;
+/* OPC-UA connector: performs TCP HEL/ACK transport handshake only.
+ * SecureChannel/Session Read and Write services are not implemented and return
+ * EAI_ERR_UNSUPPORTED without reading or mutating caller buffers.
+ * Status per §28: Experimental (transport handshake only). */
 extern const eai_connector_ops_t eai_connector_opcua_ops;
 extern const eai_connector_ops_t eai_connector_modbus_ops;
 extern const eai_connector_ops_t eai_connector_can_ops;
