@@ -451,28 +451,32 @@ static void test_gguf_multi_kv_types(void)
 
 /* ========== ONNX: richer protobuf ========== */
 
-/* Build a fixture path that cannot clobber an existing file and cannot collide
- * with a concurrent test process: <tag>.<time>.<counter>.tmp, re-rolled while a
- * file of that name already exists. Only the file this call created is removed.
- * time()/fopen are C-standard, so this stays portable to the MSVC job. */
-static void unique_fixture_path(const char *tag, char *out, size_t outsz)
+/* Create a fixture nobody else can be holding, and hand back the open file.
+ * The candidate name is <tag>.<time>.<counter>.tmp, but the name alone is not
+ * the guarantee: two processes can produce the same timestamp and counter, so
+ * probing with "rb" first and opening with "wb" after would be a TOCTOU race
+ * and could truncate a fixture another process was about to load. The reserve
+ * is therefore the create itself -- "wbx" is C11 exclusive-create and fails if
+ * the file already exists, so exactly one process can win a given name. The
+ * caller writes through the returned handle and never reopens the path.
+ * Supported by glibc (long predates C11) and by MSVC. */
+static FILE *create_unique_fixture(const char *tag, char *out, size_t outsz)
 {
     static unsigned counter = 0;
-    for (;;) {
+    for (int attempt = 0; attempt < 1000; attempt++) {
         snprintf(out, outsz, "%s.%llu.%u.tmp", tag,
                  (unsigned long long)time(NULL), counter++);
-        FILE *probe = fopen(out, "rb");
-        if (!probe) return; /* does not exist -> safe to create */
-        fclose(probe);
+        FILE *fp = fopen(out, "wbx");
+        if (fp) return fp; /* we created it, so it is ours to remove */
     }
+    return NULL;
 }
 
 
 static const char *create_onnx_multi_field(void)
 {
     static char path[256];
-    unique_fixture_path("test_onnx_multi", path, sizeof(path));
-    FILE *fp = fopen(path, "wb");
+    FILE *fp = create_unique_fixture("test_onnx_multi", path, sizeof(path));
     if (!fp) return NULL;
 
     /* Field 1 (ir_version) = 8: tag = (1<<3)|0 = 0x08, value = 8 */
@@ -521,8 +525,7 @@ static void test_onnx_empty_file(void)
 {
     TEST(onnx_empty_file);
     char path[256];
-    unique_fixture_path("test_onnx_empty", path, sizeof(path));
-    FILE *fp = fopen(path, "wb");
+    FILE *fp = create_unique_fixture("test_onnx_empty", path, sizeof(path));
     if (!fp) { FAIL("create failed"); return; }
     fclose(fp);
 
@@ -539,8 +542,7 @@ static eai_status_t load_onnx_bytes(const char *tag, const uint8_t *bytes, size_
 {
     memset(ctx, 0, sizeof(*ctx));
     char path[256];
-    unique_fixture_path(tag, path, sizeof(path));
-    FILE *fp = fopen(path, "wb");
+    FILE *fp = create_unique_fixture(tag, path, sizeof(path));
     if (!fp) return EAI_ERR_IO;
     if (fwrite(bytes, 1, nbytes, fp) != nbytes) {
         fclose(fp);
