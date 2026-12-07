@@ -47,7 +47,7 @@ eai_status_t eai_sensor_register(eai_sensor_registry_t *reg, const char *name,
                                   void *user_data) {
     if (!reg || !name || !read_fn) return EAI_ERR_INVALID;
 
-    /* The name is stored cut to EAI_SENSOR_NAME_MAX - 1 characters, and
+    /* The name is stored cut to EAI_SENSOR_NAME_MAX - 1 bytes, and
      * eai_sensor_find() and the duplicate check below compare the whole
      * name. A longer name could never be read, calibrated or registered
      * only once, so refuse it instead of adding a sensor nobody can reach. */

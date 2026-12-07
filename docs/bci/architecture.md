@@ -56,7 +56,7 @@ registerable units. The plugin registry follows the `eai_tool_registry_t` patter
 |-------------|---------|-------------|
 | EAI_BUILD_BCI | ON | Enable BCI module |
 | EAI_BCI_SIMULATOR | ON | Built-in EEG simulator |
-| EAI_BCI_OPENBCI | OFF | OpenBCI Cyton adapter |
+| EAI_BCI_OPENBCI | OFF | OpenBCI Cyton adapter (POSIX serial only; builds on Windows and returns EAI_ERR_UNSUPPORTED) |
 | EAI_BCI_EMOTIV | OFF | Emotiv EPOC+/FLEX adapter |
 | EAI_BCI_MUSE | OFF | Muse EEG adapter |
 | EAI_BCI_TINYML | OFF | TFLite Micro decoder |
