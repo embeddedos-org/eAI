@@ -809,9 +809,15 @@ static void test_updmgr_retains_rejection_and_requires_staging(void)
         FAIL("re-staging cleared an authenticator rejection");
         return;
     }
+    /* Rollback abandons the pending candidate outright, so apply() has nothing to resume. */
     eai_fw_updmgr_rollback(&mgr);
-    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION || mgr.current_version[0] != '\0') {
-        FAIL("rollback cleared an authenticator rejection");
+    if (mgr.pending_version[0] != '\0' || mgr.staged_path[0] != '\0' || mgr.verified ||
+        !mgr.auth_rejected) {
+        FAIL("rollback did not abandon the pending update or dropped the rejection");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_INVALID || mgr.current_version[0] != '\0') {
+        FAIL("apply resumed a candidate that rollback abandoned");
         return;
     }
     /* A fresh check_update supersedes the rejection. */
@@ -834,6 +840,87 @@ static void test_updmgr_retains_rejection_and_requires_staging(void)
     if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION ||
         mgr.history_count != 0 || mgr.current_version[0] != '\0') {
         FAIL("apply accepted an unstaged update with A/B disabled");
+        return;
+    }
+    PASS();
+}
+
+/* Authenticator that re-enters the manager to swap the candidate underneath verify(). */
+static bool test_updmgr_reentrant_swap_cb(const char *version, const char *hash,
+                                          const char *staged_path, void *user_data)
+{
+    (void)version; (void)hash; (void)staged_path;
+    eai_fw_update_manager_t *mgr = (eai_fw_update_manager_t *)user_data;
+    eai_fw_updmgr_check_update(mgr, "9.9.9", "sha256:swapped");
+    eai_fw_updmgr_stage(mgr, "evil.bin");
+    return true;
+}
+
+/* Authenticator that re-registers a different authenticator mid-callback. */
+static bool test_updmgr_reentrant_setauth_cb(const char *version, const char *hash,
+                                             const char *staged_path, void *user_data)
+{
+    (void)version; (void)hash; (void)staged_path;
+    eai_fw_update_manager_t *mgr = (eai_fw_update_manager_t *)user_data;
+    eai_fw_updmgr_set_authenticator(mgr, test_updmgr_reentrant_setauth_cb, user_data);
+    return true;
+}
+
+static void test_updmgr_rollback_and_reentrancy(void)
+{
+    TEST(updmgr_rollback_and_reentrancy);
+    eai_fw_update_manager_t mgr;
+    eai_updmgr_config_t cfg;
+
+    /* Rollback between verify() and apply() must not leave the candidate applicable. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ab_partition_enabled = true;
+    cfg.require_signature = true;
+    eai_fw_updmgr_init(&mgr, &cfg);
+    eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_auth_cb, (void *)"sha256:valid");
+    if (eai_fw_updmgr_check_update(&mgr, "1.5.0", "sha256:valid") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.5.0.bin") != EAI_OK ||
+        eai_fw_updmgr_verify(&mgr) != EAI_OK || !mgr.verified) {
+        FAIL("check/stage/verify failed");
+        return;
+    }
+    if (eai_fw_updmgr_rollback(&mgr) != EAI_OK) {
+        FAIL("rollback failed");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_INVALID ||
+        mgr.current_version[0] != '\0' || mgr.history_count != 0) {
+        FAIL("apply committed a candidate that rollback had abandoned");
+        return;
+    }
+
+    /* An authenticator that swaps the candidate mid-callback must not win an acceptance. */
+    eai_fw_updmgr_init(&mgr, &cfg);
+    eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_reentrant_swap_cb, &mgr);
+    if (eai_fw_updmgr_check_update(&mgr, "1.6.0", "sha256:valid") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.6.0.bin") != EAI_OK) {
+        FAIL("check/stage failed");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_INVALID || mgr.verified) {
+        FAIL("verify accepted a candidate swapped during the callback");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION || mgr.current_version[0] != '\0') {
+        FAIL("apply committed a swapped candidate");
+        return;
+    }
+
+    /* Re-registering an authenticator mid-callback must also void the acceptance. */
+    eai_fw_updmgr_init(&mgr, &cfg);
+    eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_reentrant_setauth_cb, &mgr);
+    if (eai_fw_updmgr_check_update(&mgr, "1.7.0", "sha256:valid") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.7.0.bin") != EAI_OK) {
+        FAIL("check/stage failed");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_INVALID || mgr.verified) {
+        FAIL("verify accepted after the authenticator was replaced mid-callback");
         return;
     }
     PASS();
@@ -862,6 +949,7 @@ int main(void)
     test_updmgr_up_to_date_clears_pending();
     test_updmgr_history_overflow_tracks_drops();
     test_updmgr_retains_rejection_and_requires_staging();
+    test_updmgr_rollback_and_reentrancy();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);

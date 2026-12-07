@@ -47,6 +47,7 @@ eai_status_t eai_fw_updmgr_set_authenticator(eai_fw_update_manager_t *mgr,
     mgr->authenticator_ctx = user_data;
     /* A prior acceptance belongs to the previous authenticator; force re-verification. */
     mgr->verified = false;
+    mgr->verify_generation++;
     return EAI_OK;
 }
 
@@ -92,6 +93,7 @@ eai_status_t eai_fw_updmgr_check_update(eai_fw_update_manager_t *mgr,
     mgr->last_check_ts = updmgr_now();
     mgr->verified = false;
     mgr->auth_rejected = false;
+    mgr->verify_generation++;
     mgr->staged_path[0] = '\0';
     mgr->pending_hash[0] = '\0';
 
@@ -120,6 +122,7 @@ eai_status_t eai_fw_updmgr_stage(eai_fw_update_manager_t *mgr, const char *updat
 
     memcpy(mgr->staged_path, update_path, plen + 1);
     mgr->verified = false;
+    mgr->verify_generation++;
     mgr->state = EAI_UPDMGR_STAGING;
     EAI_LOG_INFO(MOD, "staging update %s to partition %c",
                  mgr->staged_path,
@@ -151,6 +154,8 @@ eai_status_t eai_fw_updmgr_verify(eai_fw_update_manager_t *mgr) {
         }
     }
 
+    const uint32_t generation = mgr->verify_generation;
+
     if (mgr->authenticator &&
         !mgr->authenticator(mgr->pending_version,
                             mgr->pending_hash[0] ? mgr->pending_hash : NULL,
@@ -161,6 +166,14 @@ eai_status_t eai_fw_updmgr_verify(eai_fw_update_manager_t *mgr) {
         /* Retain the rejection: re-staging or rolling back must not clear it. */
         mgr->auth_rejected = true;
         return EAI_ERR_PERMISSION;
+    }
+
+    /* The callback may have re-entered the manager and swapped the candidate or the
+       authenticator underneath us. Acceptance applies only to what was evaluated. */
+    if (mgr->verify_generation != generation) {
+        EAI_LOG_ERROR(MOD, "update state changed during verification; refusing acceptance");
+        mgr->state = EAI_UPDMGR_FAILED;
+        return EAI_ERR_INVALID;
     }
 
     mgr->verified = true;
@@ -250,6 +263,13 @@ eai_status_t eai_fw_updmgr_rollback(eai_fw_update_manager_t *mgr) {
     eai_partition_t tmp = mgr->active_partition;
     mgr->active_partition = mgr->staging_partition;
     mgr->staging_partition = tmp;
+
+    /* Abandon the pending candidate: apply() must not resume what rollback discarded. */
+    mgr->pending_version[0] = '\0';
+    mgr->pending_hash[0] = '\0';
+    mgr->staged_path[0] = '\0';
+    mgr->verified = false;
+    mgr->verify_generation++;
 
     EAI_LOG_WARN(MOD, "rolled back to partition %c",
                  mgr->active_partition == EAI_PARTITION_A ? 'A' : 'B');
