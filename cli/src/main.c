@@ -264,20 +264,21 @@ int main(int argc, char *argv[])
         const char *profile_name = NULL;
         const char *config_path  = NULL;
 
+        /* --profile NAME and --config FILE. A name or file that does not
+         * load stops here, as it does for `eai profile` and `eai config`,
+         * instead of running the agent on the default configuration. */
         for (int i = 2; i < argc; i++) {
-            if (strcmp(argv[i], "--profile") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: --profile requires a profile name\n");
-                    return 1;
-                }
-                profile_name = argv[++i];
-            } else if (strcmp(argv[i], "--config") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: --config requires a file path\n");
-                    return 1;
-                }
-                config_path = argv[++i];
+            int is_profile = strcmp(argv[i], "--profile") == 0;
+            if (!is_profile && strcmp(argv[i], "--config") != 0)
+                continue;
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: %s needs a value\n", argv[i]);
+                return 1;
             }
+            if (is_profile)
+                profile_name = argv[++i];
+            else
+                config_path = argv[++i];
         }
 
         eai_config_t cfg;
@@ -288,8 +289,7 @@ int main(int argc, char *argv[])
         if (profile_name) {
             eai_status_t st = eai_config_load_profile(&cfg, profile_name);
             if (st != EAI_OK) {
-                fprintf(stderr, "Error loading profile '%s': %s\n",
-                        profile_name, eai_status_str(st));
+                fprintf(stderr, "Error: unknown profile '%s'\n", profile_name);
                 eai_config_free(&cfg);
                 return 1;
             }

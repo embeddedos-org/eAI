@@ -37,6 +37,11 @@ if(EAI_BUILD_FORMATS)
     add_executable(eai_test_formats test_formats.c)
     target_link_libraries(eai_test_formats PRIVATE eai_common eai_accel eai_formats)
     add_test(NAME eai_format_tests COMMAND eai_test_formats)
+
+    # `eai convert` argument handling (tools/convert/eai_convert.c)
+    add_executable(eai_test_convert test_convert.c ${CMAKE_SOURCE_DIR}/tools/convert/eai_convert.c)
+    target_link_libraries(eai_test_convert PRIVATE eai_common eai_accel eai_formats)
+    add_test(NAME eai_convert_tests COMMAND eai_test_convert)
 endif()
 
 # --- Comprehensive status/types tests ---
@@ -180,4 +185,13 @@ if(EAI_BUILD_BCI)
         target_link_libraries(eai_test_bci_pipeline PRIVATE m)
         target_link_libraries(eai_test_bci_api PRIVATE m)
     endif()
+endif()
+
+# --- eai run: --profile / --config that do not load stop the run ---
+if(EAI_BUILD_CLI)
+    add_test(NAME eai_cli_run_options_tests
+             COMMAND ${CMAKE_COMMAND}
+                     -DEAI_CLI=$<TARGET_FILE:eai>
+                     -DPROFILE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../profiles
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_run_options.cmake)
 endif()
