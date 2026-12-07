@@ -488,8 +488,9 @@ static const char *create_onnx_multi_field(void)
     uint8_t f8[] = { 0x42, 0x02, 0x08, 0x0D }; /* nested: field1=varint(13) */
     fwrite(f8, 1, sizeof(f8), fp);
 
-    /* Field 7 (graph) — LEN-prefixed, tag = (7<<3)|2 = 0x3A */
-    uint8_t f7[] = { 0x3A, 0x04, 0x0A, 0x02, 0x67, 0x31 }; /* nested: field1=string("g1") */
+    /* Field 7 (graph) — LEN-prefixed, tag = (7<<3)|2 = 0x3A;
+     * nested field 2 (GraphProto.name) = string("g1"), tag = (2<<3)|2 = 0x12. */
+    uint8_t f7[] = { 0x3A, 0x04, 0x12, 0x02, 0x67, 0x31 };
     fwrite(f7, 1, sizeof(f7), fp);
 
     fclose(fp);
@@ -772,6 +773,100 @@ static void test_onnx_valid_fixed_wire_types(void)
     PASS();
 }
 
+static void test_onnx_malformed_graph_rejected(void)
+{
+    TEST(onnx_malformed_graph_rejected);
+    onnx_context_t ctx;
+
+    /* Field 1 (ir_version=9) followed by field 7 (graph) carrying a field-0 tag. */
+    const uint8_t zero_tag_in_graph[] = {
+        0x08, 0x09,
+        0x3A, 0x02, 0x00, 0x01
+    };
+    if (load_onnx_bytes("test_onnx_bad_graph_zero", zero_tag_in_graph,
+                        sizeof(zero_tag_in_graph), &ctx) != EAI_ERR_FORMAT ||
+        ctx.ir_version != 0) {
+        FAIL("malformed graph with field-0 tag was accepted or leaked ir_version");
+        eai_onnx_free(&ctx);
+        return;
+    }
+
+    /* Truncated inner LEN field inside field 7 (graph). */
+    const uint8_t trunc_len_in_graph[] = {
+        0x3A, 0x03,
+        0x12, 0x10, 0x61 /* inner string claims 16 bytes inside 3-byte graph */
+    };
+    if (load_onnx_bytes("test_onnx_bad_graph_len", trunc_len_in_graph,
+                        sizeof(trunc_len_in_graph), &ctx) != EAI_ERR_FORMAT) {
+        FAIL("malformed graph with inner LEN past graph boundary was accepted");
+        eai_onnx_free(&ctx);
+        return;
+    }
+
+    /* Malformed nested NodeProto inside GraphProto field 1 (node). */
+    const uint8_t bad_node_in_graph[] = {
+        0x3A, 0x04,             /* graph len=4 */
+        0x0A, 0x02,             /* GraphProto field 1 (node) len=2 */
+        0x0E, 0x01              /* NodeProto tag wire type 6 (invalid) */
+    };
+    if (load_onnx_bytes("test_onnx_bad_graph_node", bad_node_in_graph,
+                        sizeof(bad_node_in_graph), &ctx) != EAI_ERR_FORMAT) {
+        FAIL("malformed nested NodeProto inside graph was accepted");
+        eai_onnx_free(&ctx);
+        return;
+    }
+
+    /* Valid nested GraphProto + NodeProto + TensorProto.raw_data (arbitrary bytes) loads cleanly. */
+    const uint8_t valid_nested[] = {
+        0x08, 0x09,                                     /* ir_version = 9 */
+        0x12, 0x02, 0x67, 0x31,                         /* producer_name = "g1" (wire 7 bytes) */
+        0x3A, 0x16,                                     /* graph len=22 */
+        0x12, 0x02, 0x67, 0x31,                         /* graph.name = "g1" */
+        0x0A, 0x06, 0x22, 0x04, 'R', 'e', 'l', 'u',     /* graph.node: op_type="Relu" */
+        0x2A, 0x08, 0x4A, 0x06, 0x00, 0xFF, 0x80, 0x67, 0x16, 0x3F /* initializer.raw_data */
+    };
+    if (load_onnx_bytes("test_onnx_valid_nested", valid_nested,
+                        sizeof(valid_nested), &ctx) != EAI_OK ||
+        ctx.ir_version != 9) {
+        FAIL("valid nested GraphProto with NodeProto and TensorProto.raw_data failed");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    eai_onnx_free(&ctx);
+
+    /* Pathological nesting depth (> ONNX_PB_MAX_DEPTH = 16) via Graph->Node->Attr->Graph. */
+    uint8_t deep[256];
+    size_t pos = sizeof(deep);
+    const int hops = 10; /* 3 levels per hop (Graph->Node->Attr->Graph) = 30 > 16 */
+    for (int i = 0; i < hops; i++) {
+        size_t inner_len = sizeof(deep) - pos;
+        /* AttributeProto field 5 (g = GraphProto, tag = 0x2A) */
+        deep[--pos] = (uint8_t)inner_len;
+        deep[--pos] = 0x2A;
+        inner_len = sizeof(deep) - pos;
+        /* NodeProto field 5 (attribute, tag = 0x2A) */
+        deep[--pos] = (uint8_t)inner_len;
+        deep[--pos] = 0x2A;
+        inner_len = sizeof(deep) - pos;
+        /* GraphProto field 1 (node, tag = 0x0A) */
+        deep[--pos] = (uint8_t)inner_len;
+        deep[--pos] = 0x0A;
+    }
+    size_t graph_len = sizeof(deep) - pos;
+    if (graph_len >= 128) {
+        FAIL("depth fixture exceeded single-byte varint");
+        return;
+    }
+    deep[--pos] = (uint8_t)graph_len;
+    deep[--pos] = 0x3A;
+    if (load_onnx_bytes("test_onnx_depth_cap", deep + pos, sizeof(deep) - pos, &ctx) != EAI_ERR_FORMAT) {
+        FAIL("over-nested GraphProto exceeded depth cap without EAI_ERR_FORMAT");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
 /* ========== format_load() end-to-end ========== */
 
 static void test_format_load_gguf(void)
@@ -890,6 +985,7 @@ int main(void)
     test_onnx_truncated_fixed_wires();
     test_onnx_unknown_wire_type_and_zero_field();
     test_onnx_valid_fixed_wire_types();
+    test_onnx_malformed_graph_rejected();
 
     printf("\n--- format_load() ---\n");
     test_format_load_gguf();
