@@ -306,7 +306,15 @@ static void test_can_vcan0_live(void)
         return;
     }
 
-    /* 3) Short buffer must return EAI_ERR_INVALID rather than silently truncating */
+    /* 3) Switch kernel filter to "0x1ABCD123", then verify short buffer rejects
+     * oversized frame with EAI_ERR_INVALID rather than truncating */
+    if (eai_connector_can_ops.read(&conn, "0x1ABCD123", buf, sizeof(buf), &nread) != EAI_ERR_TIMEOUT ||
+        nread != 0) {
+        close(tx);
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("installing 0x1ABCD123 filter did not time out on quiet vcan0");
+        return;
+    }
     if (write(tx, &tx_eff, sizeof(tx_eff)) != (ssize_t)sizeof(tx_eff)) {
         close(tx);
         eai_connector_can_ops.disconnect(&conn);
