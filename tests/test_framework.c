@@ -459,6 +459,473 @@ static void test_fw_mem_load_reports_rejected(void)
     PASS();
 }
 
+static bool test_updmgr_auth_cb(const char *version, const char *hash,
+                                const char *staged_path, void *user_data)
+{
+    (void)version;
+    (void)staged_path;
+    const char *expected_hash = (const char *)user_data;
+    if (!hash || !expected_hash) return false;
+    return strcmp(hash, expected_hash) == 0;
+}
+
+static void test_updmgr_clears_stale_hash_on_new_check(void)
+{
+    TEST(updmgr_clears_stale_hash_on_new_check);
+    eai_fw_update_manager_t mgr;
+    eai_fw_updmgr_init(&mgr, NULL);
+    eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_auth_cb, (void *)"sha256:aaa");
+
+    if (eai_fw_updmgr_check_update(&mgr, "1.1.0", "sha256:aaa") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.1.0.bin") != EAI_OK) {
+        FAIL("initial check_update/stage failed");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_OK) {
+        FAIL("verify with matching authenticator hash failed");
+        return;
+    }
+
+    /* Self-aliased pending_hash must not be erased before copying. */
+    if (eai_fw_updmgr_check_update(&mgr, "1.1.1", mgr.pending_hash) != EAI_OK ||
+        strcmp(mgr.pending_hash, "sha256:aaa") != 0) {
+        FAIL("aliased hash argument was erased");
+        return;
+    }
+
+    /* A subsequent update with no hash must not inherit 1.1.0's pending_hash. */
+    if (eai_fw_updmgr_check_update(&mgr, "1.2.0", NULL) != EAI_OK) {
+        FAIL("second check_update failed");
+        return;
+    }
+    if (mgr.pending_hash[0] != '\0' || mgr.verified) {
+        FAIL("stale pending_hash or verified flag was not cleared");
+        return;
+    }
+    if (eai_fw_updmgr_stage(&mgr, "pkg_1.2.0.bin") != EAI_OK) {
+        FAIL("stage failed");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_PERMISSION) {
+        FAIL("verify succeeded using stale hash from previous update");
+        return;
+    }
+    PASS();
+}
+
+static void test_updmgr_refuses_unverified_or_empty_apply(void)
+{
+    TEST(updmgr_refuses_unverified_or_empty_apply);
+    eai_fw_update_manager_t mgr;
+    eai_fw_updmgr_init(&mgr, NULL);
+
+    /* Nothing pending yet: stage, verify, and apply must all refuse. */
+    if (eai_fw_updmgr_stage(&mgr, "pkg_1.1.0.bin") != EAI_ERR_INVALID) {
+        FAIL("stage succeeded with no pending update");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_INVALID) {
+        FAIL("verify succeeded with no pending update");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_INVALID) {
+        FAIL("apply succeeded with no pending update");
+        return;
+    }
+
+    /* Signature required without authenticator must fail verify(). */
+    if (eai_fw_updmgr_check_update(&mgr, "1.1.0", "sha256:valid") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.1.0.bin") != EAI_OK) {
+        FAIL("check_update/stage failed");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_PERMISSION || mgr.verified) {
+        FAIL("verify succeeded without an authenticator configured");
+        return;
+    }
+
+    /* Direct apply without calling verify() must fail even with a non-empty hash. */
+    eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_auth_cb, (void *)"sha256:valid");
+    if (eai_fw_updmgr_check_update(&mgr, "1.1.0", "sha256:valid") != EAI_OK) {
+        FAIL("check_update failed");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION ||
+        mgr.active_partition != EAI_PARTITION_A) {
+        FAIL("apply succeeded without verify()");
+        return;
+    }
+
+    /* Authenticator mismatch must block verify() and apply(). */
+    if (eai_fw_updmgr_check_update(&mgr, "1.1.0", "sha256:wrong") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.1.0.bin") != EAI_OK) {
+        FAIL("check_update/stage failed");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_PERMISSION ||
+        eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION ||
+        mgr.active_partition != EAI_PARTITION_A || mgr.history_count != 0 ||
+        mgr.current_version[0] != '\0') {
+        FAIL("authenticator mismatch did not block apply");
+        return;
+    }
+
+    /* Re-staging after verify() must clear verified until re-verified. */
+    if (eai_fw_updmgr_check_update(&mgr, "1.1.0", "sha256:valid") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.1.0.bin") != EAI_OK ||
+        eai_fw_updmgr_verify(&mgr) != EAI_OK || !mgr.verified) {
+        FAIL("verify with valid authenticator failed");
+        return;
+    }
+    if (eai_fw_updmgr_stage(&mgr, "pkg_1.1.0.bin") != EAI_OK ||
+        mgr.state != EAI_UPDMGR_STAGING || mgr.verified ||
+        strcmp(mgr.staged_path, "pkg_1.1.0.bin") != 0) {
+        FAIL("stage did not store staged_path, keep STAGING state, and reset verified");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION) {
+        FAIL("apply succeeded after re-staging without re-verifying");
+        return;
+    }
+
+    /* verify() itself must refuse when no artifact has been staged. */
+    if (eai_fw_updmgr_check_update(&mgr, "1.1.0", "sha256:valid") != EAI_OK) {
+        FAIL("check_update failed");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_INVALID || mgr.verified) {
+        FAIL("verify succeeded with nothing staged");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION ||
+        mgr.active_partition != EAI_PARTITION_A) {
+        FAIL("apply succeeded without stage() under A/B partitions");
+        return;
+    }
+
+    /* Valid check + stage + verify + apply succeeds once and clears pending state. */
+    if (eai_fw_updmgr_check_update(&mgr, "1.1.0", "sha256:valid") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.1.0.bin") != EAI_OK ||
+        eai_fw_updmgr_verify(&mgr) != EAI_OK ||
+        eai_fw_updmgr_apply(&mgr) != EAI_OK) {
+        FAIL("valid update sequence failed");
+        return;
+    }
+    if (mgr.active_partition != EAI_PARTITION_B ||
+        strcmp(mgr.current_version, "1.1.0") != 0 ||
+        mgr.history_count != 1 || mgr.verified || mgr.staged_path[0] != '\0') {
+        FAIL("valid apply did not update or clear state");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_INVALID ||
+        mgr.active_partition != EAI_PARTITION_B) {
+        FAIL("repeat apply was not refused");
+        return;
+    }
+    PASS();
+}
+
+static void test_updmgr_rejects_oversized_and_empty_inputs(void)
+{
+    TEST(updmgr_rejects_oversized_and_empty_inputs);
+    eai_fw_update_manager_t mgr;
+    eai_fw_updmgr_init(&mgr, NULL);
+
+    if (eai_fw_updmgr_set_partitions(&mgr, "slot_a", "slot_b") != EAI_OK) {
+        FAIL("valid set_partitions failed");
+        return;
+    }
+
+    char long_path[EAI_UPDMGR_PATH_MAX + 4];
+    memset(long_path, 'a', sizeof(long_path) - 1);
+    long_path[sizeof(long_path) - 1] = '\0';
+
+    if (eai_fw_updmgr_set_partitions(&mgr, "", "slot_b") != EAI_ERR_INVALID ||
+        eai_fw_updmgr_set_partitions(&mgr, long_path, "slot_b") != EAI_ERR_INVALID ||
+        eai_fw_updmgr_set_partitions(&mgr, "slot_a", long_path) != EAI_ERR_INVALID) {
+        FAIL("set_partitions accepted empty or oversized path");
+        return;
+    }
+    if (strcmp(mgr.partition_a_path, "slot_a") != 0 ||
+        strcmp(mgr.partition_b_path, "slot_b") != 0) {
+        FAIL("rejected set_partitions overwrote existing paths");
+        return;
+    }
+
+    if (eai_fw_updmgr_check_update(&mgr, "1.0.0", "sha256:keep") != EAI_OK) {
+        FAIL("setup check_update failed");
+        return;
+    }
+
+    char long_ver[sizeof(((eai_fw_update_manager_t *)0)->pending_version) + 4];
+    memset(long_ver, '1', sizeof(long_ver) - 1);
+    long_ver[sizeof(long_ver) - 1] = '\0';
+
+    char long_hash[EAI_UPDMGR_HASH_MAX + 4];
+    memset(long_hash, 'f', sizeof(long_hash) - 1);
+    long_hash[sizeof(long_hash) - 1] = '\0';
+
+    if (eai_fw_updmgr_check_update(&mgr, "", "sha256:abc") != EAI_ERR_INVALID ||
+        eai_fw_updmgr_check_update(&mgr, long_ver, "sha256:abc") != EAI_ERR_INVALID ||
+        eai_fw_updmgr_check_update(&mgr, "1.0.0", "") != EAI_ERR_INVALID ||
+        eai_fw_updmgr_check_update(&mgr, "1.0.0", long_hash) != EAI_ERR_INVALID) {
+        FAIL("check_update accepted empty/oversized version or hash");
+        return;
+    }
+    if (strcmp(mgr.pending_version, "1.0.0") != 0 ||
+        strcmp(mgr.pending_hash, "sha256:keep") != 0) {
+        FAIL("rejected check_update overwrote pending state");
+        return;
+    }
+
+    if (eai_fw_updmgr_stage(&mgr, "") != EAI_ERR_INVALID ||
+        eai_fw_updmgr_stage(&mgr, long_path) != EAI_ERR_INVALID) {
+        FAIL("stage accepted empty or oversized update_path");
+        return;
+    }
+    PASS();
+}
+
+static void test_updmgr_up_to_date_clears_pending(void)
+{
+    TEST(updmgr_up_to_date_clears_pending);
+    eai_fw_update_manager_t mgr;
+    eai_fw_updmgr_init(&mgr, NULL);
+    eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_auth_cb, (void *)"sha256:v1");
+
+    if (eai_fw_updmgr_check_update(&mgr, "1.0.0", "sha256:v1") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.0.0.bin") != EAI_OK ||
+        eai_fw_updmgr_verify(&mgr) != EAI_OK ||
+        eai_fw_updmgr_apply(&mgr) != EAI_OK) {
+        FAIL("initial 1.0.0 apply failed");
+        return;
+    }
+
+    /* Stage 2.0.0, then check against already-running 1.0.0. */
+    if (eai_fw_updmgr_check_update(&mgr, "2.0.0", "sha256:v2") != EAI_OK ||
+        strcmp(mgr.pending_version, "2.0.0") != 0) {
+        FAIL("setup 2.0.0 check_update failed");
+        return;
+    }
+    if (eai_fw_updmgr_check_update(&mgr, "1.0.0", NULL) != EAI_OK) {
+        FAIL("check_update for current version failed");
+        return;
+    }
+    if (mgr.state != EAI_UPDMGR_IDLE ||
+        mgr.pending_version[0] != '\0' ||
+        mgr.pending_hash[0] != '\0' ||
+        mgr.verified) {
+        FAIL("already-up-to-date check left stale pending update");
+        return;
+    }
+    PASS();
+}
+
+static void test_updmgr_history_overflow_tracks_drops(void)
+{
+    TEST(updmgr_history_overflow_tracks_drops);
+    eai_updmgr_config_t cfg = {
+        .ab_partition_enabled = true,
+        .auto_rollback = true,
+        .max_consecutive_failures = 3,
+        .maintenance_window_start_hour = 2,
+        .maintenance_window_end_hour = 5,
+        .require_signature = false,
+        .require_compatibility_check = true,
+    };
+    eai_fw_update_manager_t mgr;
+    eai_fw_updmgr_init(&mgr, &cfg);
+
+    for (int i = 0; i < EAI_UPDMGR_HISTORY_MAX + 2; i++) {
+        char ver[16];
+        snprintf(ver, sizeof(ver), "1.0.%d", i);
+        if (eai_fw_updmgr_check_update(&mgr, ver, NULL) != EAI_OK ||
+            eai_fw_updmgr_stage(&mgr, "pkg_loop.bin") != EAI_OK ||
+            eai_fw_updmgr_verify(&mgr) != EAI_OK ||
+            eai_fw_updmgr_apply(&mgr) != EAI_OK) {
+            FAIL("unsigned apply failed when require_signature=false");
+            return;
+        }
+    }
+    if (mgr.history_count != EAI_UPDMGR_HISTORY_MAX || mgr.dropped_history != 2) {
+        FAIL("dropped_history did not count overflow entries");
+        return;
+    }
+    PASS();
+}
+
+static void test_updmgr_retains_rejection_and_requires_staging(void)
+{
+    TEST(updmgr_retains_rejection_and_requires_staging);
+    eai_fw_update_manager_t mgr;
+    eai_updmgr_config_t cfg;
+
+    /* Swapping the authenticator must drop a previous authenticator's acceptance. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ab_partition_enabled = true;
+    cfg.require_signature = true;
+    eai_fw_updmgr_init(&mgr, &cfg);
+    eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_auth_cb, (void *)"sha256:valid");
+    if (eai_fw_updmgr_check_update(&mgr, "1.1.0", "sha256:valid") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.1.0.bin") != EAI_OK ||
+        eai_fw_updmgr_verify(&mgr) != EAI_OK || !mgr.verified) {
+        FAIL("staged verify with matching authenticator failed");
+        return;
+    }
+    /* This authenticator would refuse the same artifact. */
+    eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_auth_cb, (void *)"sha256:other");
+    if (mgr.verified) {
+        FAIL("replacing the authenticator kept the previous acceptance");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION ||
+        mgr.active_partition != EAI_PARTITION_A || mgr.current_version[0] != '\0') {
+        FAIL("apply succeeded under an authenticator that never approved the update");
+        return;
+    }
+
+    /* An authenticator rejection must survive re-staging and rollback. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ab_partition_enabled = true;
+    cfg.require_signature = false;
+    eai_fw_updmgr_init(&mgr, &cfg);
+    eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_auth_cb, (void *)"sha256:other");
+    if (eai_fw_updmgr_check_update(&mgr, "2.0.0", "sha256:valid") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_2.0.0.bin") != EAI_OK) {
+        FAIL("check_update/stage failed");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_PERMISSION || !mgr.auth_rejected) {
+        FAIL("rejection was not recorded");
+        return;
+    }
+    if (eai_fw_updmgr_stage(&mgr, "pkg_2.0.0.bin") != EAI_OK) {
+        FAIL("re-stage failed");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION ||
+        mgr.active_partition != EAI_PARTITION_A || mgr.current_version[0] != '\0' ||
+        mgr.history_count != 0) {
+        FAIL("re-staging cleared an authenticator rejection");
+        return;
+    }
+    /* Rollback abandons the pending candidate outright, so apply() has nothing to resume. */
+    eai_fw_updmgr_rollback(&mgr);
+    if (mgr.pending_version[0] != '\0' || mgr.staged_path[0] != '\0' || mgr.verified ||
+        !mgr.auth_rejected) {
+        FAIL("rollback did not abandon the pending update or dropped the rejection");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_INVALID || mgr.current_version[0] != '\0') {
+        FAIL("apply resumed a candidate that rollback abandoned");
+        return;
+    }
+    /* A fresh check_update supersedes the rejection. */
+    if (eai_fw_updmgr_check_update(&mgr, "2.1.0", "sha256:other") != EAI_OK ||
+        mgr.auth_rejected) {
+        FAIL("check_update did not clear the rejection");
+        return;
+    }
+
+    /* Without A/B partitions and without a required signature, apply() must still
+       require a staged artifact -- nothing else refuses this combination. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ab_partition_enabled = false;
+    cfg.require_signature = false;
+    eai_fw_updmgr_init(&mgr, &cfg);
+    if (eai_fw_updmgr_check_update(&mgr, "3.0.0", "sha256:valid") != EAI_OK) {
+        FAIL("check_update failed");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION ||
+        mgr.history_count != 0 || mgr.current_version[0] != '\0') {
+        FAIL("apply accepted an unstaged update with A/B disabled");
+        return;
+    }
+    PASS();
+}
+
+/* Authenticator that re-enters the manager to swap the candidate underneath verify(). */
+static bool test_updmgr_reentrant_swap_cb(const char *version, const char *hash,
+                                          const char *staged_path, void *user_data)
+{
+    (void)version; (void)hash; (void)staged_path;
+    eai_fw_update_manager_t *mgr = (eai_fw_update_manager_t *)user_data;
+    eai_fw_updmgr_check_update(mgr, "9.9.9", "sha256:swapped");
+    eai_fw_updmgr_stage(mgr, "evil.bin");
+    return true;
+}
+
+/* Authenticator that re-registers a different authenticator mid-callback. */
+static bool test_updmgr_reentrant_setauth_cb(const char *version, const char *hash,
+                                             const char *staged_path, void *user_data)
+{
+    (void)version; (void)hash; (void)staged_path;
+    eai_fw_update_manager_t *mgr = (eai_fw_update_manager_t *)user_data;
+    eai_fw_updmgr_set_authenticator(mgr, test_updmgr_reentrant_setauth_cb, user_data);
+    return true;
+}
+
+static void test_updmgr_rollback_and_reentrancy(void)
+{
+    TEST(updmgr_rollback_and_reentrancy);
+    eai_fw_update_manager_t mgr;
+    eai_updmgr_config_t cfg;
+
+    /* Rollback between verify() and apply() must not leave the candidate applicable. */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ab_partition_enabled = true;
+    cfg.require_signature = true;
+    eai_fw_updmgr_init(&mgr, &cfg);
+    eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_auth_cb, (void *)"sha256:valid");
+    if (eai_fw_updmgr_check_update(&mgr, "1.5.0", "sha256:valid") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.5.0.bin") != EAI_OK ||
+        eai_fw_updmgr_verify(&mgr) != EAI_OK || !mgr.verified) {
+        FAIL("check/stage/verify failed");
+        return;
+    }
+    if (eai_fw_updmgr_rollback(&mgr) != EAI_OK) {
+        FAIL("rollback failed");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_INVALID ||
+        mgr.current_version[0] != '\0' || mgr.history_count != 0) {
+        FAIL("apply committed a candidate that rollback had abandoned");
+        return;
+    }
+
+    /* An authenticator that swaps the candidate mid-callback must not win an acceptance. */
+    eai_fw_updmgr_init(&mgr, &cfg);
+    eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_reentrant_swap_cb, &mgr);
+    if (eai_fw_updmgr_check_update(&mgr, "1.6.0", "sha256:valid") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.6.0.bin") != EAI_OK) {
+        FAIL("check/stage failed");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_INVALID || mgr.verified) {
+        FAIL("verify accepted a candidate swapped during the callback");
+        return;
+    }
+    if (eai_fw_updmgr_apply(&mgr) != EAI_ERR_PERMISSION || mgr.current_version[0] != '\0') {
+        FAIL("apply committed a swapped candidate");
+        return;
+    }
+
+    /* Re-registering an authenticator mid-callback must also void the acceptance. */
+    eai_fw_updmgr_init(&mgr, &cfg);
+    eai_fw_updmgr_set_authenticator(&mgr, test_updmgr_reentrant_setauth_cb, &mgr);
+    if (eai_fw_updmgr_check_update(&mgr, "1.7.0", "sha256:valid") != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_1.7.0.bin") != EAI_OK) {
+        FAIL("check/stage failed");
+        return;
+    }
+    if (eai_fw_updmgr_verify(&mgr) != EAI_ERR_INVALID || mgr.verified) {
+        FAIL("verify accepted after the authenticator was replaced mid-callback");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -476,6 +943,13 @@ int main(void)
     test_fw_mem_value_bounds_and_nul_terminated();
     test_fw_mem_delimiters_and_roundtrip();
     test_fw_mem_load_reports_rejected();
+    test_updmgr_clears_stale_hash_on_new_check();
+    test_updmgr_refuses_unverified_or_empty_apply();
+    test_updmgr_rejects_oversized_and_empty_inputs();
+    test_updmgr_up_to_date_clears_pending();
+    test_updmgr_history_overflow_tracks_drops();
+    test_updmgr_retains_rejection_and_requires_staging();
+    test_updmgr_rollback_and_reentrancy();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
