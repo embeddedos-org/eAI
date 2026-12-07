@@ -87,6 +87,7 @@ EAI_BCI_EXPORT eai_bci_handle_t *eai_bci_create(const char *device_name,
     return h;
 
 fail:
+    eai_bci_device_shutdown(&h->device);
     free(h);
     return NULL;
 }

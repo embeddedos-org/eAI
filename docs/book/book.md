@@ -528,6 +528,7 @@ int main(void) {
     // Network security for connectors
     eai_fw_network_security_t netsec;
     eai_fw_netsec_init(&netsec, NULL);
+    // Default config enables local cert-pinning flag: call add_cert + pin_cert before open_session.
 
     // Sensor fusion
     eai_fw_sensor_fusion_t fusion;

@@ -7,6 +7,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include <time.h>
 #include "eai/gguf.h"
 #include "eai/onnx.h"
 
@@ -450,10 +451,32 @@ static void test_gguf_multi_kv_types(void)
 
 /* ========== ONNX: richer protobuf ========== */
 
+/* Create a fixture nobody else can be holding, and hand back the open file.
+ * The candidate name is <tag>.<time>.<counter>.tmp, but the name alone is not
+ * the guarantee: two processes can produce the same timestamp and counter, so
+ * probing with "rb" first and opening with "wb" after would be a TOCTOU race
+ * and could truncate a fixture another process was about to load. The reserve
+ * is therefore the create itself -- "wbx" is C11 exclusive-create and fails if
+ * the file already exists, so exactly one process can win a given name. The
+ * caller writes through the returned handle and never reopens the path.
+ * Supported by glibc (long predates C11) and by MSVC. */
+static FILE *create_unique_fixture(const char *tag, char *out, size_t outsz)
+{
+    static unsigned counter = 0;
+    for (int attempt = 0; attempt < 1000; attempt++) {
+        snprintf(out, outsz, "%s.%llu.%u.tmp", tag,
+                 (unsigned long long)time(NULL), counter++);
+        FILE *fp = fopen(out, "wbx");
+        if (fp) return fp; /* we created it, so it is ours to remove */
+    }
+    return NULL;
+}
+
+
 static const char *create_onnx_multi_field(void)
 {
-    static const char *path = "test_onnx_multi.onnx";
-    FILE *fp = fopen(path, "wb");
+    static char path[256];
+    FILE *fp = create_unique_fixture("test_onnx_multi", path, sizeof(path));
     if (!fp) return NULL;
 
     /* Field 1 (ir_version) = 8: tag = (1<<3)|0 = 0x08, value = 8 */
@@ -481,6 +504,9 @@ static void test_onnx_multi_field(void)
 
     onnx_context_t ctx;
     eai_status_t st = eai_onnx_load(path, &ctx);
+    /* The loader has read the whole file into memory, so the fixture can go
+     * now — this is the one exit point every branch below passes through. */
+    remove(path);
     if (st != EAI_OK) { FAIL("load failed"); eai_onnx_free(&ctx); return; }
 
     if (ctx.ir_version != 8) {
@@ -498,8 +524,8 @@ static void test_onnx_multi_field(void)
 static void test_onnx_empty_file(void)
 {
     TEST(onnx_empty_file);
-    const char *path = "test_onnx_empty.onnx";
-    FILE *fp = fopen(path, "wb");
+    char path[256];
+    FILE *fp = create_unique_fixture("test_onnx_empty", path, sizeof(path));
     if (!fp) { FAIL("create failed"); return; }
     fclose(fp);
 
@@ -509,6 +535,240 @@ static void test_onnx_empty_file(void)
     if (st != EAI_ERR_FORMAT) { FAIL("expected FORMAT error for empty file"); remove(path); return; }
 
     remove(path);
+    PASS();
+}
+
+static eai_status_t load_onnx_bytes(const char *tag, const uint8_t *bytes, size_t nbytes, onnx_context_t *ctx)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    char path[256];
+    FILE *fp = create_unique_fixture(tag, path, sizeof(path));
+    if (!fp) return EAI_ERR_IO;
+    if (fwrite(bytes, 1, nbytes, fp) != nbytes) {
+        fclose(fp);
+        remove(path);
+        return EAI_ERR_IO;
+    }
+    fclose(fp);
+    eai_status_t st = eai_onnx_load(path, ctx);
+    remove(path);
+    return st;
+}
+
+static void test_onnx_len_overflow(void)
+{
+    TEST(onnx_len_overflow);
+    /* Field 7 (LEN), slen = UINT64_MAX (10-byte varint) would wrap pos + slen */
+    const uint8_t data[] = {
+        0x3A,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01
+    };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_overflow", data, sizeof(data), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on UINT64_MAX length");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_len_past_eof(void)
+{
+    TEST(onnx_len_past_eof);
+    const uint8_t data[] = { 0x3A, 0x64, 0x01, 0x02 }; /* slen=100, only 2 bytes follow */
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_past_eof", data, sizeof(data), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error when LEN exceeds EOF");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_truncated_varint(void)
+{
+    TEST(onnx_truncated_varint);
+    const uint8_t data[] = { 0x08, 0x80 }; /* continuation bit set at EOF */
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_trunc_varint", data, sizeof(data), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on truncated varint");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_varint_64bit_overflow(void)
+{
+    TEST(onnx_varint_64bit_overflow);
+    const uint8_t data[] = {
+        0x08,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02 /* >64-bit at shift == 63 */
+    };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_varint_64bit_overflow", data, sizeof(data), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on 64-bit varint overflow");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_varint_zero_padded(void)
+{
+    TEST(onnx_varint_zero_padded);
+    /* Non-minimal zero-padded varint (protobuf decoders accept this).
+     * The value MUST be non-zero: onnx_context_t is memset to 0 before the
+     * load, so asserting ir_version == 0 would also pass if the loader never
+     * decoded the field at all.
+     * 0x87 0x00 = (0x07) | (0x00 << 7) = 7, encoded in two bytes instead of one. */
+    const uint8_t data[] = { 0x08, 0x87, 0x00 };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_zero_padded_varint", data, sizeof(data), &ctx);
+    if (st != EAI_OK || ctx.ir_version != 7) {
+        FAIL("expected OK with ir_version=7 for zero-padded varint");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    eai_onnx_free(&ctx);
+    PASS();
+}
+
+static void test_onnx_unreadable_path(void)
+{
+    TEST(onnx_unreadable_path);
+    onnx_context_t ctx;
+    memset(&ctx, 0xA5, sizeof(ctx)); /* poisoned: prove the loader clears it */
+
+    /* A directory is not a loadable ONNX file. WHICH guard refuses it is not
+     * fixed: it varies by OS *and* by filesystem, so the status below is
+     * deliberately accepted loosely. Measured on one Linux 7.0 host:
+     *   ext4  : fopen OK, fseek(END) OK, ftell == LONG_MAX, so the 500 MB
+     *           size cap refuses it                    -> EAI_ERR_FORMAT
+     *   tmpfs : fseek(END) fails outright              -> EAI_ERR_IO
+     *   Windows MSVC: fopen(".") fails                 -> EAI_ERR_IO
+     * What IS invariant, and what this test actually pins down, is that a
+     * directory never loads and never leaves parsed state behind.
+     * NOTE: this test does NOT cover the `nread != len` short-read branch —
+     * none of the paths above reach it. Covering that branch needs an
+     * injectable IO seam and is tracked separately. */
+    eai_status_t st = eai_onnx_load(".", &ctx);
+    if (st == EAI_OK) {
+        FAIL("a directory must never load as an ONNX model");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    if (st != EAI_ERR_IO && st != EAI_ERR_FORMAT) {
+        FAIL("expected IO/FORMAT error when the path cannot be read");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    /* eai_onnx_load() memsets the context on entry, so a refused load must
+     * leave no parsed state behind for the caller to misread. */
+    if (ctx.ir_version != 0 || ctx.node_count != 0 || ctx.nodes != NULL) {
+        /* Deliberately NOT calling eai_onnx_free() here: the context is not
+         * known to be valid, and freeing its pointers is the very corruption
+         * this check exists to catch. Returning early also keeps the FAIL
+         * line on stdout instead of losing it to a crash. */
+        FAIL("refused load left parsed state in the context");
+        return;
+    }
+    eai_onnx_free(&ctx);
+    PASS();
+}
+
+static void test_onnx_truncated_tag_and_len_varint(void)
+{
+    TEST(onnx_truncated_tag_and_len_varint);
+    /* Truncated tag varint (EOF with continuation bit set) */
+    const uint8_t trunc_tag[] = { 0x80 };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_trunc_tag", trunc_tag, sizeof(trunc_tag), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on truncated tag varint");
+        eai_onnx_free(&ctx);
+        return;
+    }
+
+    /* Truncated LEN varint (field 7 LEN tag followed by EOF mid-length) */
+    const uint8_t trunc_len[] = { 0x3A, 0x80 };
+    st = load_onnx_bytes("test_onnx_trunc_len", trunc_len, sizeof(trunc_len), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on truncated LEN varint");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_truncated_fixed_wires(void)
+{
+    TEST(onnx_truncated_fixed_wires);
+    /* Field 3 wire 5 (32-bit): 0x1D with only 2 trailing bytes */
+    const uint8_t d32[] = { 0x08, 0x07, 0x1D, 0x01, 0x02 };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_trunc32", d32, sizeof(d32), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on truncated 32-bit field");
+        eai_onnx_free(&ctx);
+        return;
+    }
+
+    /* Field 3 wire 1 (64-bit): 0x19 with only 4 trailing bytes */
+    const uint8_t d64[] = { 0x08, 0x07, 0x19, 0x01, 0x02, 0x03, 0x04 };
+    st = load_onnx_bytes("test_onnx_trunc64", d64, sizeof(d64), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on truncated 64-bit field");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_unknown_wire_type_and_zero_field(void)
+{
+    TEST(onnx_unknown_wire_type_and_zero_field);
+    /* Invalid wire type 6 for field 2: (2<<3)|6 = 0x16 */
+    const uint8_t bad_wire[] = { 0x08, 0x07, 0x16 };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_bad_wire", bad_wire, sizeof(bad_wire), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on unknown wire type");
+        eai_onnx_free(&ctx);
+        return;
+    }
+
+    /* Field 0 wire 0: tag = 0x00 */
+    const uint8_t zero_field[] = { 0x00, 0x01 };
+    st = load_onnx_bytes("test_onnx_zero_field", zero_field, sizeof(zero_field), &ctx);
+    if (st != EAI_ERR_FORMAT) {
+        FAIL("expected FORMAT error on field 0");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_valid_fixed_wire_types(void)
+{
+    TEST(onnx_valid_fixed_wire_types);
+    const uint8_t data[] = {
+        0x08, 0x09,                                     /* field 1 (ir_version) = 9 */
+        0x1D, 0x01, 0x02, 0x03, 0x04,                   /* field 3 (32-bit) */
+        0x19, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 /* field 3 (64-bit) */
+    };
+    onnx_context_t ctx;
+    eai_status_t st = load_onnx_bytes("test_onnx_fixed_ok", data, sizeof(data), &ctx);
+    if (st != EAI_OK || ctx.ir_version != 9) {
+        FAIL("expected valid fixed-width fields to load with ir_version=9");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    eai_onnx_free(&ctx);
     PASS();
 }
 
@@ -540,6 +800,7 @@ static void test_format_load_onnx(void)
     onnx_context_t ctx;
     eai_format_t fmt = EAI_FORMAT_UNKNOWN;
     eai_status_t st = eai_format_load(path, &ctx, &fmt);
+    remove(path); /* single exit point for every branch below */
     if (st != EAI_OK) { FAIL("format_load failed"); eai_onnx_free(&ctx); return; }
     if (fmt != EAI_FORMAT_ONNX) { FAIL("format not detected as ONNX"); eai_onnx_free(&ctx); return; }
     if (ctx.ir_version != 8) { FAIL("ir_version wrong"); eai_onnx_free(&ctx); return; }
@@ -592,8 +853,8 @@ static void cleanup(void)
     remove("test_gguf_multi_kv.gguf");
     remove("test_gguf_str_tmp.gguf");
     remove("test_gguf_16bit_kv.gguf");
-    remove("test_onnx_multi.onnx");
-    remove("test_onnx_empty.onnx");
+    /* The ONNX fixtures use unique per-run paths and each test removes the
+     * file it created, so there is nothing fixed left to clean up here. */
     remove("test_unknown_fmt.bin");
 }
 
@@ -619,6 +880,16 @@ int main(void)
     printf("\n--- ONNX extended ---\n");
     test_onnx_multi_field();
     test_onnx_empty_file();
+    test_onnx_len_overflow();
+    test_onnx_len_past_eof();
+    test_onnx_truncated_varint();
+    test_onnx_varint_64bit_overflow();
+    test_onnx_varint_zero_padded();
+    test_onnx_unreadable_path();
+    test_onnx_truncated_tag_and_len_varint();
+    test_onnx_truncated_fixed_wires();
+    test_onnx_unknown_wire_type_and_zero_field();
+    test_onnx_valid_fixed_wire_types();
 
     printf("\n--- format_load() ---\n");
     test_format_load_gguf();

@@ -81,8 +81,10 @@ with BciPipeline(device="openbci", simulator=use_fake_data) as bci:
 
 Its default is `simulator=False`, so a named `device` takes effect without
 having to pass the flag as well. The device names are the ones the native
-library registers: `simulator`, and `openbci`, `emotiv` or `muse` when the
-library was built with the matching backend enabled.
+library registers: `simulator`, and `openbci` when the library was built with
+`EAI_BCI_OPENBCI=ON` (POSIX serial only; on Windows `openbci` compiles and
+registers but operations return `EAI_ERR_UNSUPPORTED`). `emotiv` and `muse` remain
+acquisition stubs and are not selectable by name.
 
 ## MCU Deployment
 

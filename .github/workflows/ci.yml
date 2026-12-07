@@ -58,6 +58,15 @@ jobs:
             ./build-san/tests/eai_test_can | tee "$log_file"
           grep -q "0 skipped, 0 failed" "$log_file"
           rm -f "$log_file"
+      - name: Build & test OpenBCI backend (EAI_BCI_OPENBCI=ON)
+        run: |
+          cmake -B build-openbci -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-12 \
+            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DEAI_BUILD_TESTS=ON \
+            -DEAI_BCI_OPENBCI=ON
+          cmake --build build-openbci --parallel $(nproc)
+          ctest --test-dir build-openbci -R bci --output-on-failure --no-tests=error
 
   # ── EIPC integration build ────────────────────────────────────────────────
   # EAI_EIPC_ENABLED=ON adds common/src/eipc_listener.c and bci/src/bci_eipc.c,

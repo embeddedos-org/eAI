@@ -37,6 +37,8 @@ typedef struct {
                           void *buf, size_t buf_size, size_t *bytes_read);
     eai_status_t (*write)(eai_fw_connector_t *conn, const char *address,
                            const void *data, size_t data_len);
+    /* Reserved: callback is not invoked by any current connector;
+     * callers must poll read() to retrieve subscribed messages. */
     eai_status_t (*subscribe)(eai_fw_connector_t *conn, const char *topic,
                                void (*callback)(const char *topic, const void *data, size_t len));
 } eai_connector_ops_t;
