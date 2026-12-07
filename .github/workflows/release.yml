@@ -24,7 +24,7 @@ jobs:
         run: |
           cmake -B build -DEAI_BUILD_TESTS=ON
           cmake --build build --parallel
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --output-on-failure --no-tests=error
 
   linux-build:
     name: Linux (${{ matrix.arch }})

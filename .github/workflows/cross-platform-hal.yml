@@ -86,7 +86,7 @@ jobs:
         run: cmake --build build --config Release --parallel 4
 
       - name: Run all tests
-        run: ctest --test-dir build --output-on-failure -C Release --parallel 4
+        run: ctest --test-dir build --output-on-failure -C Release --parallel 4 --no-tests=error
 
       - name: Run HAL-specific tests
         shell: bash
@@ -397,7 +397,7 @@ jobs:
 
       - name: Test
         run: |
-          cd build && ctest --output-on-failure --parallel 4
+          cd build && ctest --output-on-failure --parallel 4 --no-tests=error
           echo ""
           echo "=== Container detection ==="
           tests/eai_test_platform 2>&1 || true
