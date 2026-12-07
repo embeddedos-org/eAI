@@ -7,6 +7,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "eai/manifest.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,12 +26,7 @@ typedef enum {
     EAI_QUANT_IQ2   = 9
 } eai_quant_t;
 
-typedef enum {
-    EAI_RUNTIME_LLAMA_CPP  = 0,
-    EAI_RUNTIME_ONNX       = 1,
-    EAI_RUNTIME_TFLITE     = 2,
-    EAI_RUNTIME_CUSTOM     = 3
-} eai_model_runtime_t;
+typedef eai_runtime_type_t eai_model_runtime_t;
 
 typedef enum {
     EAI_MODEL_TIER_MICRO  = 0,   /* < 100MB, smallest models (low-end SBC) */
