@@ -56,7 +56,7 @@ jobs:
           ASAN_OPTIONS=detect_leaks=1 \
             UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
             ./build-san/tests/eai_test_can | tee "$log_file"
-          grep -q "0 skipped, 0 failed" "$log_file"
+          grep -qE "^Results: [0-9]+/[0-9]+ passed, 0 skipped, 0 failed$" "$log_file"
           rm -f "$log_file"
       - name: Build & test OpenBCI backend (EAI_BCI_OPENBCI=ON)
         run: |
