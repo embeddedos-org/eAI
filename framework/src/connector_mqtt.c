@@ -105,11 +105,9 @@ typedef struct {
     bool connected;
     sock_t sock;
     uint16_t packet_id;
-    void (*sub_callback)(const char *, const void *, size_t);
-    char sub_topic[128];
 } mqtt_ctx_t;
 
-static mqtt_ctx_t g_mqtt_ctx;
+static mqtt_ctx_t g_mqtt_ctx = { .sock = SOCK_INVALID };
 
 static void mqtt_drop_connection(eai_fw_connector_t *conn, mqtt_ctx_t *ctx)
 {
@@ -248,6 +246,12 @@ static eai_status_t mqtt_connect(eai_fw_connector_t *conn,
                                   const eai_kv_t *params, int param_count)
 {
     if (!conn) return EAI_ERR_INVALID;
+    mqtt_ctx_t *ctx = &g_mqtt_ctx;
+    if (ctx->sock != SOCK_INVALID) {
+        sock_close(ctx->sock);
+        ctx->sock = SOCK_INVALID;
+    }
+    ctx->connected = false;
     if (param_count < 0 || (param_count > 0 && !params)) {
         conn->state = EAI_CONN_ERROR;
         return EAI_ERR_INVALID;
@@ -308,10 +312,6 @@ static eai_status_t mqtt_connect(eai_fw_connector_t *conn,
         }
     }
 
-    mqtt_ctx_t *ctx = &g_mqtt_ctx;
-    if (ctx->connected && ctx->sock != SOCK_INVALID) {
-        sock_close(ctx->sock);
-    }
     memset(ctx, 0, sizeof(*ctx));
     ctx->sock = SOCK_INVALID;
     memcpy(ctx->broker, broker, sizeof(ctx->broker));
@@ -404,17 +404,8 @@ static eai_status_t mqtt_disconnect(eai_fw_connector_t *conn)
         /* Send DISCONNECT packet */
         uint8_t disc[2] = { MQTT_DISCONNECT, 0x00 };
         mqtt_send_raw(ctx, disc, 2);
-        mqtt_drop_connection(conn, ctx);
-    } else {
-        if (ctx) {
-            if (ctx->sock != SOCK_INVALID) {
-                sock_close(ctx->sock);
-                ctx->sock = SOCK_INVALID;
-            }
-            ctx->connected = false;
-        }
-        conn->state = EAI_CONN_DISCONNECTED;
     }
+    mqtt_drop_connection(conn, ctx);
     EAI_LOG_INFO(LOG_MOD, "disconnected");
     return EAI_OK;
 }
@@ -546,6 +537,7 @@ static eai_status_t mqtt_read(eai_fw_connector_t *conn, const char *topic,
 static eai_status_t mqtt_subscribe(eai_fw_connector_t *conn, const char *topic,
                                     void (*callback)(const char *, const void *, size_t))
 {
+    (void)callback;
     if (!conn || !topic || topic[0] == '\0') return EAI_ERR_INVALID;
 
     mqtt_ctx_t *ctx = (mqtt_ctx_t *)conn->ctx;
@@ -554,13 +546,10 @@ static eai_status_t mqtt_subscribe(eai_fw_connector_t *conn, const char *topic,
     size_t tlen_sz = strlen(topic);
     uint8_t pkt[256];
     /* Reserve 5 header/varint bytes + 2 packet_id + 2 topic_len + 1 QoS = 10 bytes */
-    if (tlen_sz >= sizeof(ctx->sub_topic) || tlen_sz > sizeof(pkt) - 10u) {
+    if (tlen_sz > sizeof(pkt) - 10u) {
         EAI_LOG_ERROR(LOG_MOD, "subscribe topic too long (%zu bytes)", tlen_sz);
         return EAI_ERR_INVALID;
     }
-
-    ctx->sub_callback = callback;
-    memcpy(ctx->sub_topic, topic, tlen_sz + 1);
 
     uint16_t topic_len = (uint16_t)tlen_sz;
     ctx->packet_id++;
@@ -591,9 +580,10 @@ static eai_status_t mqtt_subscribe(eai_fw_connector_t *conn, const char *topic,
     }
     uint16_t ack_pid = ((uint16_t)suback[2] << 8) | suback[3];
     if (suback[0] != MQTT_SUBACK || suback[1] != 0x03 ||
-        ack_pid != ctx->packet_id || suback[4] == 0x80) {
+        ack_pid != ctx->packet_id || suback[4] > 0x02) {
         EAI_LOG_ERROR(LOG_MOD, "SUBACK rejected: type=0x%02x pid=%u rc=0x%02x",
                       suback[0], (unsigned)ack_pid, suback[4]);
+        mqtt_drop_connection(conn, ctx);
         return EAI_ERR_PROTOCOL;
     }
 

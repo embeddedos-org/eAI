@@ -373,7 +373,7 @@ static void test_mqtt_rejects_oversized_topics_and_suback_fail(void)
     memset(huge_topic, 't', sizeof(huge_topic) - 1);
     huge_topic[sizeof(huge_topic) - 1] = '\0';
 
-    char sub_long[200];
+    char sub_long[260];
     memset(sub_long, 's', sizeof(sub_long) - 1);
     sub_long[sizeof(sub_long) - 1] = '\0';
 
@@ -389,6 +389,10 @@ static void test_mqtt_rejects_oversized_topics_and_suback_fail(void)
     } else if (eai_connector_mqtt_ops.subscribe(&conn, "t/deny", NULL) != EAI_ERR_PROTOCOL) {
         ok = 0;
         FAIL("subscribe did not reject SUBACK 0x80");
+    } else if (conn.state != EAI_CONN_DISCONNECTED ||
+               eai_connector_mqtt_ops.write(&conn, "t/ok", "x", 1) != EAI_ERR_CONNECT) {
+        ok = 0;
+        FAIL("SUBACK rejection did not drop connection");
     }
 
     eai_connector_mqtt_ops.disconnect(&conn);
@@ -494,6 +498,51 @@ static void test_mqtt_connect_timeout_on_stalling_broker(void)
     }
     PASS();
 }
+
+static void test_mqtt_failed_reconnect_tears_down_session(void)
+{
+    TEST(mqtt_failed_reconnect_tears_down_session);
+    mock_broker_t srv;
+    mqtt_thread_t th;
+    int port = 0;
+    if (start_broker(&srv, MOCK_BROKER_NORMAL, &port, &th) != 0) {
+        FAIL("start broker"); return;
+    }
+
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", port);
+    eai_kv_t params[2] = { { "broker", "127.0.0.1" }, { "port", port_str } };
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+
+    if (eai_connector_mqtt_ops.connect(&conn, params, 2) != EAI_OK ||
+        conn.state != EAI_CONN_CONNECTED) {
+        stop_broker(&srv, th);
+        FAIL("initial connect failed"); return;
+    }
+
+    eai_kv_t bad_port = { "port", "70000" };
+    char buf[32];
+    size_t nread = 99;
+    int ok = 1;
+    if (eai_connector_mqtt_ops.connect(&conn, &bad_port, 1) != EAI_ERR_INVALID ||
+        conn.state != EAI_CONN_ERROR) {
+        ok = 0;
+        FAIL("invalid reconnect should return EAI_ERR_INVALID and set EAI_CONN_ERROR");
+    } else if (eai_connector_mqtt_ops.write(&conn, "t/ok", "x", 1) != EAI_ERR_CONNECT ||
+               eai_connector_mqtt_ops.read(&conn, "t/ok", buf, sizeof(buf), &nread) != EAI_ERR_CONNECT ||
+               nread != 0) {
+        ok = 0;
+        FAIL("failed reconnect left prior session active");
+    } else if (eai_connector_mqtt_ops.disconnect(&conn) != EAI_OK ||
+               conn.state != EAI_CONN_DISCONNECTED) {
+        ok = 0;
+        FAIL("disconnect after failed reconnect did not reset state");
+    }
+
+    stop_broker(&srv, th);
+    if (ok) PASS();
+}
 #else
 static void test_mqtt_baremetal_stubs(void)
 {
@@ -528,6 +577,7 @@ int main(void)
     test_mqtt_read_rejects_short_publish_hdr();
     test_mqtt_read_rejects_oversized_packet();
     test_mqtt_connect_timeout_on_stalling_broker();
+    test_mqtt_failed_reconnect_tears_down_session();
 #else
     test_mqtt_baremetal_stubs();
 #endif
