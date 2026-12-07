@@ -51,7 +51,13 @@ jobs:
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-san --target eai_test_can --parallel $(nproc)
-          ASAN_OPTIONS=detect_leaks=1 ./build-san/tests/eai_test_can
+          set -o pipefail
+          log_file=$(mktemp)
+          ASAN_OPTIONS=detect_leaks=1 \
+            UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            ./build-san/tests/eai_test_can | tee "$log_file"
+          grep -q "0 skipped, 0 failed" "$log_file"
+          rm -f "$log_file"
 
   # ── EIPC integration build ────────────────────────────────────────────────
   # EAI_EIPC_ENABLED=ON adds common/src/eipc_listener.c and bci/src/bci_eipc.c,

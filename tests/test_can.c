@@ -285,7 +285,8 @@ static void test_can_vcan0_live(void)
         nread != 0) {
         close(tx);
         eai_connector_can_ops.disconnect(&conn);
-        FAIL("SFF filter did not reject pre-queued EFF frame with EAI_ERR_TIMEOUT");
+        FAIL("pre-queued EFF frame was not dropped in-kernel with EAI_ERR_TIMEOUT "
+             "(expected on Linux >= 6.8; kernels retaining queued frames return EAI_OK/0 per connector.h)");
         return;
     }
 
