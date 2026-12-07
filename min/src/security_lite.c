@@ -176,12 +176,11 @@ eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec) {
 #endif /* __linux__ || _WIN32 */
 
     /* No executable integrity verification backend on this platform: fail
-     * closed instead of reporting success for an unverified image. */
+     * closed without flagging a security violation on an untampered host. */
     sec->boot_verified = false;
-    EAI_LOG_ERROR(MOD, "boot integrity verification not implemented on this platform");
-    eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
+    EAI_LOG_WARN(MOD, "boot integrity verification not implemented on this platform");
+    eai_min_sec_audit(sec, EAI_AUDIT_BOOT_CHECK,
                       "boot verification not implemented on this platform");
-    sec->violations++;
     return EAI_ERR_NOT_IMPLEMENTED;
 }
 

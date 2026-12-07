@@ -572,10 +572,10 @@ static void test_sec_verify_boot_fails_closed_without_integrity_backend(void)
         FAIL("boot marked verified despite missing integrity verification");
         return;
     }
-    if (sec.violations != 1 || eai_min_sec_audit_count(&sec) != 1 ||
-        sec.audit_log[0].event != EAI_AUDIT_SECURITY_VIOLATION ||
-        !sec.audit_log[0].flagged) {
-        FAIL("verify_boot refusal did not record violation and audit entry");
+    if (sec.violations != 0 || eai_min_sec_audit_count(&sec) != 1 ||
+        sec.audit_log[0].event != EAI_AUDIT_BOOT_CHECK ||
+        sec.audit_log[0].flagged) {
+        FAIL("verify_boot refusal without integrity backend did not record unflagged BOOT_CHECK with 0 violations");
         return;
     }
     PASS();
