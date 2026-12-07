@@ -773,6 +773,33 @@ static void test_onnx_valid_fixed_wire_types(void)
     PASS();
 }
 
+static eai_status_t load_nested_attr_graph(const char *tag, uint8_t attr_tag, int hops,
+                                           onnx_context_t *ctx)
+{
+    uint8_t buf[256];
+    size_t pos = sizeof(buf);
+    for (int i = 0; i < hops; i++) {
+        size_t inner_len = sizeof(buf) - pos;
+        if (pos < 6 || inner_len >= 128) return EAI_ERR_INVALID;
+        /* AttributeProto subgraph field (6 = g [0x32] or 11 = graphs [0x5A]) */
+        buf[--pos] = (uint8_t)inner_len;
+        buf[--pos] = attr_tag;
+        inner_len = sizeof(buf) - pos;
+        /* NodeProto field 5 (attribute, tag = 0x2A) */
+        buf[--pos] = (uint8_t)inner_len;
+        buf[--pos] = 0x2A;
+        inner_len = sizeof(buf) - pos;
+        /* GraphProto field 1 (node, tag = 0x0A) */
+        buf[--pos] = (uint8_t)inner_len;
+        buf[--pos] = 0x0A;
+    }
+    size_t graph_len = sizeof(buf) - pos;
+    if (pos < 2 || graph_len >= 128) return EAI_ERR_INVALID;
+    buf[--pos] = (uint8_t)graph_len;
+    buf[--pos] = 0x3A; /* ModelProto field 7 (graph) */
+    return load_onnx_bytes(tag, buf + pos, sizeof(buf) - pos, ctx);
+}
+
 static void test_onnx_malformed_graph_rejected(void)
 {
     TEST(onnx_malformed_graph_rejected);
@@ -816,51 +843,74 @@ static void test_onnx_malformed_graph_rejected(void)
         return;
     }
 
-    /* Valid nested GraphProto + NodeProto + TensorProto.raw_data (arbitrary bytes) loads cleanly. */
+    /* Corrupt nested GraphProto inside AttributeProto.g (field 6, tag 0x32). */
+    const uint8_t bad_attr_subgraph[] = {
+        0x3A, 0x08,             /* graph len=8 */
+        0x0A, 0x06,             /* GraphProto.node len=6 */
+        0x2A, 0x04,             /* NodeProto.attribute len=4 */
+        0x32, 0x02,             /* AttributeProto.g (field 6) len=2 */
+        0x00, 0x01              /* corrupt field-0 tag inside AttributeProto.g */
+    };
+    if (load_onnx_bytes("test_onnx_bad_attr_g", bad_attr_subgraph,
+                        sizeof(bad_attr_subgraph), &ctx) != EAI_ERR_FORMAT) {
+        FAIL("corrupt AttributeProto.g subgraph was accepted");
+        eai_onnx_free(&ctx);
+        return;
+    }
+
+    /* Corrupt TensorProto.segment (field 3) and ModelProto.functions (field 25). */
+    const uint8_t bad_tensor_seg[] = {
+        0x3A, 0x06,             /* graph len=6 */
+        0x2A, 0x04,             /* initializer (TensorProto) len=4 */
+        0x1A, 0x02, 0x00, 0x01  /* TensorProto.segment (field 3) with field-0 tag */
+    };
+    const uint8_t bad_model_fn[] = {
+        0xCA, 0x01, 0x02, 0x00, 0x01 /* ModelProto.functions (field 25) with field-0 tag */
+    };
+    if (load_onnx_bytes("test_onnx_bad_seg", bad_tensor_seg, sizeof(bad_tensor_seg), &ctx) != EAI_ERR_FORMAT ||
+        load_onnx_bytes("test_onnx_bad_fn", bad_model_fn, sizeof(bad_model_fn), &ctx) != EAI_ERR_FORMAT) {
+        FAIL("corrupt TensorProto.segment or ModelProto.functions was accepted");
+        eai_onnx_free(&ctx);
+        return;
+    }
+
+    /* Valid nested GraphProto + AttributeProto.s ("SAME_UPPER", starts with 0x53 wire 3)
+     * + TensorProto.string_data (field 6) + TensorProto.raw_data (field 9) loads cleanly. */
     const uint8_t valid_nested[] = {
         0x08, 0x09,                                     /* ir_version = 9 */
-        0x12, 0x02, 0x67, 0x31,                         /* producer_name = "g1" (wire 7 bytes) */
-        0x3A, 0x16,                                     /* graph len=22 */
+        0x12, 0x02, 0x67, 0x31,                         /* producer_name = "g1" (0x67 is wire 7) */
+        0x3A, 0x30,                                     /* graph len=48 */
         0x12, 0x02, 0x67, 0x31,                         /* graph.name = "g1" */
-        0x0A, 0x06, 0x22, 0x04, 'R', 'e', 'l', 'u',     /* graph.node: op_type="Relu" */
-        0x2A, 0x08, 0x4A, 0x06, 0x00, 0xFF, 0x80, 0x67, 0x16, 0x3F /* initializer.raw_data */
+        0x0A, 0x14,                                     /* graph.node len=20 */
+            0x22, 0x04, 'R', 'e', 'l', 'u',             /* NodeProto.op_type = "Relu" */
+            0x2A, 0x0C,                                 /* NodeProto.attribute len=12 */
+                0x22, 0x0A, 'S', 'A', 'M', 'E', '_', 'U', 'P', 'P', 'E', 'R', /* Attr.s (field 4) */
+        0x2A, 0x14,                                     /* TensorProto initializer len=20 */
+            0x32, 0x0A, 'S', 'A', 'M', 'E', '_', 'U', 'P', 'P', 'E', 'R',     /* string_data (field 6) */
+            0x4A, 0x06, 0x00, 0xFF, 0x80, 0x67, 0x16, 0x3F /* raw_data (field 9) */
     };
     if (load_onnx_bytes("test_onnx_valid_nested", valid_nested,
                         sizeof(valid_nested), &ctx) != EAI_OK ||
         ctx.ir_version != 9) {
-        FAIL("valid nested GraphProto with NodeProto and TensorProto.raw_data failed");
+        FAIL("valid ONNX with AttributeProto.s / TensorProto.string_data failed");
         eai_onnx_free(&ctx);
         return;
     }
     eai_onnx_free(&ctx);
 
-    /* Pathological nesting depth (> ONNX_PB_MAX_DEPTH = 16) via Graph->Node->Attr->Graph. */
-    uint8_t deep[256];
-    size_t pos = sizeof(deep);
-    const int hops = 10; /* 3 levels per hop (Graph->Node->Attr->Graph) = 30 > 16 */
-    for (int i = 0; i < hops; i++) {
-        size_t inner_len = sizeof(deep) - pos;
-        /* AttributeProto field 5 (g = GraphProto, tag = 0x2A) */
-        deep[--pos] = (uint8_t)inner_len;
-        deep[--pos] = 0x2A;
-        inner_len = sizeof(deep) - pos;
-        /* NodeProto field 5 (attribute, tag = 0x2A) */
-        deep[--pos] = (uint8_t)inner_len;
-        deep[--pos] = 0x2A;
-        inner_len = sizeof(deep) - pos;
-        /* GraphProto field 1 (node, tag = 0x0A) */
-        deep[--pos] = (uint8_t)inner_len;
-        deep[--pos] = 0x0A;
-    }
-    size_t graph_len = sizeof(deep) - pos;
-    if (graph_len >= 128) {
-        FAIL("depth fixture exceeded single-byte varint");
+    /* Shallow valid nesting via AttributeProto.g (depth 3 <= ONNX_PB_MAX_DEPTH) loads. */
+    if (load_nested_attr_graph("test_onnx_shallow_g", 0x32, 1, &ctx) != EAI_OK) {
+        FAIL("valid shallow AttributeProto.g subgraph failed");
+        eai_onnx_free(&ctx);
         return;
     }
-    deep[--pos] = (uint8_t)graph_len;
-    deep[--pos] = 0x3A;
-    if (load_onnx_bytes("test_onnx_depth_cap", deep + pos, sizeof(deep) - pos, &ctx) != EAI_ERR_FORMAT) {
-        FAIL("over-nested GraphProto exceeded depth cap without EAI_ERR_FORMAT");
+    eai_onnx_free(&ctx);
+
+    /* Pathological nesting depth (> ONNX_PB_MAX_DEPTH = 16) via AttributeProto.g (0x32)
+     * and AttributeProto.graphs (0x5A) both trip EAI_ERR_FORMAT. */
+    if (load_nested_attr_graph("test_onnx_depth_g", 0x32, 10, &ctx) != EAI_ERR_FORMAT ||
+        load_nested_attr_graph("test_onnx_depth_graphs", 0x5A, 10, &ctx) != EAI_ERR_FORMAT) {
+        FAIL("over-nested AttributeProto.g or graphs exceeded depth cap without EAI_ERR_FORMAT");
         eai_onnx_free(&ctx);
         return;
     }

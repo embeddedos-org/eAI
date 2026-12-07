@@ -30,13 +30,15 @@ typedef enum {
     PB_MSG_LEAF,
 } pb_msg_kind_t;
 
+/* Schema-driven dispatch against onnx/onnx.proto3: recurse only into nested
+ * message fields, leaving string/bytes/packed-scalar LEN fields unparsed. */
 static pb_msg_kind_t pb_child_kind(pb_msg_kind_t parent, uint64_t field)
 {
     switch (parent) {
         case PB_MSG_MODEL:
             if (field == 7)  return PB_MSG_GRAPH;      /* graph */
-            if (field == 8 || field == 14 || field == 20 || field == 22) {
-                return PB_MSG_LEAF;                    /* opset_import/metadata/functions/training_info */
+            if (field == 8 || field == 14 || field == 20 || field == 25) {
+                return PB_MSG_LEAF;                    /* opset_import/metadata_props/training_info/functions */
             }
             return PB_MSG_SCALAR;
         case PB_MSG_GRAPH:
@@ -45,19 +47,21 @@ static pb_msg_kind_t pb_child_kind(pb_msg_kind_t parent, uint64_t field)
             if (field == 11 || field == 12 || field == 13) {
                 return PB_MSG_VALUE_INFO;              /* input/output/value_info */
             }
-            if (field == 14 || field == 15) {
-                return PB_MSG_LEAF;                    /* quantization_annotation/sparse_initializer */
+            if (field == 14 || field == 15 || field == 16) {
+                return PB_MSG_LEAF;                    /* quantization_annotation/sparse_initializer/metadata_props */
             }
             return PB_MSG_SCALAR;
         case PB_MSG_NODE:
             return (field == 5) ? PB_MSG_ATTR : PB_MSG_SCALAR; /* attribute */
         case PB_MSG_ATTR:
-            if (field == 4 || field == 9)  return PB_MSG_TENSOR; /* t / tensors */
-            if (field == 5 || field == 10) return PB_MSG_GRAPH;  /* g / graphs */
-            if (field >= 20 && field <= 23) return PB_MSG_LEAF;  /* tp / type_protos / sparse_tensor(s) */
-            return PB_MSG_SCALAR;
+            if (field == 5 || field == 10)  return PB_MSG_TENSOR; /* t / tensors */
+            if (field == 6 || field == 11)  return PB_MSG_GRAPH;  /* g / graphs */
+            if (field == 14 || field == 15 || field == 22 || field == 23) {
+                return PB_MSG_LEAF;                               /* tp / type_protos / sparse_tensor(s) */
+            }
+            return PB_MSG_SCALAR; /* s (4), strings (9), ref_attr_name (21), etc. */
         case PB_MSG_TENSOR:
-            return (field == 6 || field == 13) ? PB_MSG_LEAF : PB_MSG_SCALAR; /* segment / external_data */
+            return (field == 3 || field == 13) ? PB_MSG_LEAF : PB_MSG_SCALAR; /* segment / external_data */
         case PB_MSG_VALUE_INFO:
             return (field == 2 || field == 4) ? PB_MSG_LEAF : PB_MSG_SCALAR; /* type / metadata_props */
         default:
