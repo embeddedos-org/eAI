@@ -86,6 +86,19 @@ static void test_optional_device_matches_its_build_flag(void)
     eai_bci_handle_t *h = eai_bci_create("openbci", "threshold", "log");
 #ifdef EAI_BCI_OPENBCI_ENABLED
     if (!h) { FAIL("openbci is enabled in this build and must be selectable"); return; }
+    eai_bci_handle_t *h2 = eai_bci_create("openbci", "threshold", "log");
+    if (!h2 || h2 == h) {
+        if (h2) eai_bci_destroy(h2);
+        eai_bci_destroy(h);
+        FAIL("second openbci handle should succeed independently");
+        return;
+    }
+    eai_bci_destroy(h2);
+    if (eai_bci_get_channel_count(h) != 8 || eai_bci_get_sample_rate(h) != 250) {
+        eai_bci_destroy(h);
+        FAIL("destroying second openbci handle corrupted first handle");
+        return;
+    }
     eai_bci_destroy(h);
 #else
     if (h) {
