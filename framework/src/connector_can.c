@@ -35,7 +35,9 @@ typedef struct {
     int  timeout_ms;
     bool connected;
 #if CAN_SOCKET_SUPPORT
-    int  sock;
+    int      sock;
+    bool     has_filter;
+    uint32_t active_filter_id;
 #endif
 } can_ctx_t;
 
@@ -226,8 +228,9 @@ static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
     if (bytes_read) *bytes_read = 0;
     if (!conn || !buf || buf_size == 0) return EAI_ERR_INVALID;
 
+    bool has_filter = (can_id && can_id[0] != '\0');
     uint32_t filter_id = 0;
-    if (can_id && can_id[0] != '\0' && !can_parse_id(can_id, &filter_id)) {
+    if (has_filter && !can_parse_id(can_id, &filter_id)) {
         EAI_LOG_ERROR(LOG_MOD, "invalid CAN ID filter: %s", can_id);
         return EAI_ERR_INVALID;
     }
@@ -238,6 +241,28 @@ static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
 #else
     can_ctx_t *ctx = (can_ctx_t *)conn->ctx;
     if (!ctx || !ctx->connected || ctx->sock < 0) return EAI_ERR_CONNECT;
+
+    if (ctx->has_filter != has_filter ||
+        (has_filter && ctx->active_filter_id != filter_id)) {
+        struct can_filter rfilter;
+        if (has_filter) {
+            bool filter_eff = (filter_id > 0x7FFu);
+            rfilter.can_id = (canid_t)(filter_eff ? (filter_id | CAN_EFF_FLAG) : filter_id);
+            rfilter.can_mask = (canid_t)((filter_eff ? CAN_EFF_MASK : CAN_SFF_MASK) |
+                                         CAN_EFF_FLAG | CAN_RTR_FLAG);
+        } else {
+            rfilter.can_id = 0;
+            rfilter.can_mask = 0;
+        }
+        if (setsockopt(ctx->sock, SOL_CAN_RAW, CAN_RAW_FILTER,
+                       &rfilter, sizeof(rfilter)) != 0) {
+            EAI_LOG_ERROR(LOG_MOD, "failed to configure CAN_RAW_FILTER");
+            can_drop_connection(conn, ctx);
+            return EAI_ERR_CONNECT;
+        }
+        ctx->has_filter = has_filter;
+        ctx->active_filter_id = filter_id;
+    }
 
     struct can_frame frame;
     ssize_t nbytes = read(ctx->sock, &frame, sizeof(frame));
@@ -255,22 +280,38 @@ static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
         return EAI_ERR_INVALID;
     }
 
-    /* Optionally filter by CAN ID */
-    if (can_id && can_id[0] != '\0') {
-        uint32_t mask = (filter_id > 0x7FFu) ? CAN_EFF_MASK : CAN_SFF_MASK;
-        if ((frame.can_id & mask) != filter_id) {
+    if (frame.can_id & (CAN_ERR_FLAG | CAN_RTR_FLAG)) {
+        EAI_LOG_WARN(LOG_MOD, "dropping non-data CAN frame (can_id=0x%08X)",
+                     (unsigned)frame.can_id);
+        return EAI_ERR_INVALID;
+    }
+
+    bool frame_eff = (frame.can_id & CAN_EFF_FLAG) != 0;
+    uint32_t id_mask = frame_eff ? CAN_EFF_MASK : CAN_SFF_MASK;
+
+    /* Enforce ID and frame-format match in userspace in addition to CAN_RAW_FILTER */
+    if (has_filter) {
+        bool filter_eff = (filter_id > 0x7FFu);
+        if (frame_eff != filter_eff || (frame.can_id & id_mask) != filter_id) {
             if (bytes_read) *bytes_read = 0;
-            return EAI_OK; /* Not matching ID, return empty */
+            return EAI_OK;
         }
     }
 
-    size_t dlc = frame.can_dlc <= sizeof(frame.data) ? frame.can_dlc : sizeof(frame.data);
-    size_t copy = dlc < buf_size ? dlc : buf_size;
-    memcpy(buf, frame.data, copy);
-    if (bytes_read) *bytes_read = copy;
+    if (frame.can_dlc > sizeof(frame.data)) {
+        EAI_LOG_ERROR(LOG_MOD, "invalid CAN DLC: %u", (unsigned)frame.can_dlc);
+        return EAI_ERR_INVALID;
+    }
+    size_t dlc = frame.can_dlc;
+    if (buf_size < dlc) {
+        EAI_LOG_ERROR(LOG_MOD, "CAN buffer too small (%zu < %zu)", buf_size, dlc);
+        return EAI_ERR_INVALID;
+    }
+    if (dlc > 0) memcpy(buf, frame.data, dlc);
+    if (bytes_read) *bytes_read = dlc;
 
-    EAI_LOG_DEBUG(LOG_MOD, "read CAN id=0x%03X dlc=%zu",
-                  (unsigned)(frame.can_id & CAN_SFF_MASK), dlc);
+    EAI_LOG_DEBUG(LOG_MOD, "read CAN id=0x%X dlc=%zu",
+                  (unsigned)(frame.can_id & id_mask), dlc);
     return EAI_OK;
 #endif
 }
@@ -371,16 +412,18 @@ eai_status_t eai_fw_conn_connect_all(eai_fw_connector_mgr_t *mgr,
                                       const eai_kv_t *params, int param_count)
 {
     if (!mgr) return EAI_ERR_INVALID;
+    eai_status_t first_err = EAI_OK;
     for (int i = 0; i < mgr->count; i++) {
-        if (mgr->connectors[i].ops->connect) {
+        if (mgr->connectors[i].ops && mgr->connectors[i].ops->connect) {
             eai_status_t s = mgr->connectors[i].ops->connect(
                 &mgr->connectors[i], params, param_count);
             if (s != EAI_OK) {
                 EAI_LOG_ERROR("conn-mgr", "failed to connect: %s", mgr->connectors[i].name);
+                if (first_err == EAI_OK) first_err = s;
             }
         }
     }
-    return EAI_OK;
+    return first_err;
 }
 
 void eai_fw_conn_disconnect_all(eai_fw_connector_mgr_t *mgr)

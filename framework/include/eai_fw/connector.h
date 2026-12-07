@@ -57,6 +57,8 @@ eai_status_t eai_fw_conn_mgr_init(eai_fw_connector_mgr_t *mgr);
 eai_status_t eai_fw_conn_add(eai_fw_connector_mgr_t *mgr, const char *name,
                               const eai_connector_ops_t *ops);
 eai_fw_connector_t *eai_fw_conn_find(eai_fw_connector_mgr_t *mgr, const char *name);
+/* Connect all registered connectors; attempts every entry and returns the
+ * first non-EAI_OK status if any fail. */
 eai_status_t eai_fw_conn_connect_all(eai_fw_connector_mgr_t *mgr,
                                       const eai_kv_t *params, int param_count);
 void         eai_fw_conn_disconnect_all(eai_fw_connector_mgr_t *mgr);
@@ -65,9 +67,14 @@ void         eai_fw_conn_disconnect_all(eai_fw_connector_mgr_t *mgr);
 extern const eai_connector_ops_t eai_connector_mqtt_ops;
 extern const eai_connector_ops_t eai_connector_opcua_ops;
 extern const eai_connector_ops_t eai_connector_modbus_ops;
-/* CAN connector: uses Linux SocketCAN raw sockets (8-byte frames).
- * Supports optional "interface" (default "can0"), "bitrate" (default 500000),
- * and "timeout_ms" (default 5000) connect params.
+/* CAN connector: uses Linux SocketCAN raw sockets (up to 8-byte data frames).
+ * Supports optional "interface" (default "can0", max 15 chars), "bitrate"
+ * (default 500000; validated and logged — Linux SocketCAN bit timing is
+ * configured out-of-band via `ip link`), and "timeout_ms" (default 5000,
+ * sets SO_RCVTIMEO/SO_SNDTIMEO; I/O timeouts return EAI_ERR_TIMEOUT).
+ * read() requires buf_size >= frame.can_dlc (returns EAI_ERR_INVALID instead
+ * of truncating), drops non-data RTR/ERR frames with EAI_ERR_INVALID, and
+ * returns EAI_OK with *bytes_read = 0 if a frame misses an active ID/format filter.
  * Non-Linux hosts without SocketCAN return EAI_ERR_UNSUPPORTED (with
  * EAI_CONN_ERROR on connect, and *bytes_read = 0 with unchanged buf on read). */
 extern const eai_connector_ops_t eai_connector_can_ops;

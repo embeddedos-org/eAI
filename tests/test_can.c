@@ -7,8 +7,17 @@
  */
 
 #include "eai_fw/connector.h"
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
+
+#ifdef __linux__
+#include <net/if.h>
+#include <sys/socket.h>
+#include <linux/can.h>
+#include <linux/can/raw.h>
+#include <unistd.h>
+#endif
 
 static int tests_run = 0;
 static int tests_passed = 0;
@@ -159,6 +168,15 @@ static void test_can_platform_behavior(void)
         FAIL("disconnected write should fail with EAI_ERR_CONNECT");
         return;
     }
+
+    int probe = socket(PF_CAN, SOCK_RAW, CAN_RAW);
+    if (probe < 0) {
+        printf("[SKIP PF_CAN unavailable errno=%d] ", errno);
+        PASS();
+        return;
+    }
+    close(probe);
+
     eai_kv_t missing[2] = { { "interface", "no_can_if99" }, { "timeout_ms", "150" } };
     if (eai_connector_can_ops.connect(&conn, missing, 2) != EAI_ERR_CONNECT ||
         conn.state != EAI_CONN_ERROR || conn.ctx != NULL) {
@@ -175,6 +193,116 @@ static void test_can_platform_behavior(void)
     PASS();
 }
 
+#ifdef __linux__
+static void test_can_vcan0_live(void)
+{
+    TEST(can_vcan0_live);
+
+    if (if_nametoindex("vcan0") == 0) {
+        printf("[SKIP vcan0 not present] ");
+        PASS();
+        return;
+    }
+
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+    eai_kv_t params[2] = { { "interface", "vcan0" }, { "timeout_ms", "100" } };
+    if (eai_connector_can_ops.connect(&conn, params, 2) != EAI_OK ||
+        conn.state != EAI_CONN_CONNECTED) {
+        FAIL("connect to vcan0 failed");
+        return;
+    }
+
+    uint8_t buf[8];
+    size_t nread = 99;
+    eai_status_t st = eai_connector_can_ops.read(&conn, NULL, buf, sizeof(buf), &nread);
+    if (st != EAI_ERR_TIMEOUT || nread != 0) {
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("quiet vcan0 read did not return EAI_ERR_TIMEOUT");
+        return;
+    }
+
+    /* Send extended frame 0x1ABCD123 and ensure SFF filter "0x123" rejects it */
+    const uint8_t eff_payload[5] = { 1, 2, 3, 4, 5 };
+    if (eai_connector_can_ops.write(&conn, "0x1ABCD123", eff_payload, 5) != EAI_OK) {
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("vcan0 EFF write failed");
+        return;
+    }
+
+    int tx = socket(PF_CAN, SOCK_RAW, CAN_RAW);
+    struct sockaddr_can addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.can_family = AF_CAN;
+    addr.can_ifindex = (int)if_nametoindex("vcan0");
+    if (tx >= 0 && bind(tx, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+        /* Wait for EFF frame with matching filter after proving SFF filter 0x123 skips it */
+        struct can_frame tx_eff = { .can_id = 0x1ABCD123u | CAN_EFF_FLAG, .can_dlc = 5 };
+        memcpy(tx_eff.data, eff_payload, 5);
+        ssize_t nw = write(tx, &tx_eff, sizeof(tx_eff));
+        (void)nw;
+        if (eai_connector_can_ops.read(&conn, "0x123", buf, sizeof(buf), &nread) != EAI_ERR_TIMEOUT) {
+            close(tx);
+            eai_connector_can_ops.disconnect(&conn);
+            FAIL("SFF filter 0x123 matched EFF frame");
+            return;
+        }
+        nw = write(tx, &tx_eff, sizeof(tx_eff));
+        if (eai_connector_can_ops.read(&conn, "0x1ABCD123", buf, 2, &nread) != EAI_ERR_INVALID) {
+            close(tx);
+            eai_connector_can_ops.disconnect(&conn);
+            FAIL("short buffer did not reject oversized CAN frame");
+            return;
+        }
+        nw = write(tx, &tx_eff, sizeof(tx_eff));
+        if (eai_connector_can_ops.read(&conn, "0x1ABCD123", buf, sizeof(buf), &nread) != EAI_OK ||
+            nread != 5 || memcmp(buf, eff_payload, 5) != 0) {
+            close(tx);
+            eai_connector_can_ops.disconnect(&conn);
+            FAIL("EFF filter failed to receive matching extended frame");
+            return;
+        }
+
+        struct can_frame tx_rtr = { .can_id = 0x123u | CAN_RTR_FLAG, .can_dlc = 4 };
+        nw = write(tx, &tx_rtr, sizeof(tx_rtr));
+        if (eai_connector_can_ops.read(&conn, NULL, buf, sizeof(buf), &nread) != EAI_ERR_INVALID ||
+            nread != 0) {
+            close(tx);
+            eai_connector_can_ops.disconnect(&conn);
+            FAIL("RTR frame was not rejected with EAI_ERR_INVALID");
+            return;
+        }
+        close(tx);
+    } else if (tx >= 0) {
+        close(tx);
+    }
+
+    eai_connector_can_ops.disconnect(&conn);
+    PASS();
+}
+#endif
+
+static eai_status_t stub_ok_connect(eai_fw_connector_t *conn, const eai_kv_t *params, int n)
+{
+    (void)params;
+    (void)n;
+    conn->state = EAI_CONN_CONNECTED;
+    return EAI_OK;
+}
+
+static eai_status_t stub_ok_disconnect(eai_fw_connector_t *conn)
+{
+    conn->state = EAI_CONN_DISCONNECTED;
+    return EAI_OK;
+}
+
+static const eai_connector_ops_t mock_ok_ops = {
+    .name = "mock-ok",
+    .type = EAI_CONN_CAN,
+    .connect = stub_ok_connect,
+    .disconnect = stub_ok_disconnect,
+};
+
 static void test_can_conn_manager(void)
 {
     TEST(can_conn_manager);
@@ -189,28 +317,38 @@ static void test_can_conn_manager(void)
     if (eai_fw_conn_add(NULL, "can", &eai_connector_can_ops) != EAI_ERR_INVALID ||
         eai_fw_conn_add(&mgr, NULL, &eai_connector_can_ops) != EAI_ERR_INVALID ||
         eai_fw_conn_add(&mgr, "can", NULL) != EAI_ERR_INVALID ||
-        eai_fw_conn_add(&mgr, "can", &eai_connector_can_ops) != EAI_OK) {
+        eai_fw_conn_add(&mgr, "ok1", &mock_ok_ops) != EAI_OK ||
+        eai_fw_conn_add(&mgr, "can1", &eai_connector_can_ops) != EAI_OK ||
+        eai_fw_conn_add(&mgr, "can2", &eai_connector_can_ops) != EAI_OK) {
         FAIL("conn_add validation or registration failed");
         return;
     }
 
-    eai_fw_connector_t *found = eai_fw_conn_find(&mgr, "can");
-    if (!found || found->ops != &eai_connector_can_ops ||
+    eai_fw_connector_t *ok1  = eai_fw_conn_find(&mgr, "ok1");
+    eai_fw_connector_t *can1 = eai_fw_conn_find(&mgr, "can1");
+    eai_fw_connector_t *can2 = eai_fw_conn_find(&mgr, "can2");
+    if (!ok1 || !can1 || !can2 ||
+        can1->ops != &eai_connector_can_ops ||
         eai_fw_conn_find(&mgr, "missing") != NULL) {
         FAIL("conn_find mismatch");
         return;
     }
 
     eai_kv_t bad = { "bitrate", "0" };
-    if (eai_fw_conn_connect_all(&mgr, &bad, 1) != EAI_OK ||
-        found->state != EAI_CONN_ERROR) {
-        FAIL("conn_connect_all did not propagate error state");
+    if (eai_fw_conn_connect_all(NULL, &bad, 1) != EAI_ERR_INVALID ||
+        eai_fw_conn_connect_all(&mgr, &bad, 1) != EAI_ERR_INVALID ||
+        ok1->state != EAI_CONN_CONNECTED ||
+        can1->state != EAI_CONN_ERROR ||
+        can2->state != EAI_CONN_ERROR) {
+        FAIL("conn_connect_all did not attempt all connectors and return error");
         return;
     }
 
     eai_fw_conn_disconnect_all(&mgr);
-    if (found->state != EAI_CONN_DISCONNECTED) {
-        FAIL("conn_disconnect_all did not reset state");
+    if (ok1->state != EAI_CONN_DISCONNECTED ||
+        can1->state != EAI_CONN_DISCONNECTED ||
+        can2->state != EAI_CONN_DISCONNECTED) {
+        FAIL("conn_disconnect_all did not reset all states");
         return;
     }
 
@@ -224,6 +362,9 @@ int main(void)
     test_can_connect_validation();
     test_can_read_write_arg_validation();
     test_can_platform_behavior();
+#ifdef __linux__
+    test_can_vcan0_live();
+#endif
     test_can_conn_manager();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
