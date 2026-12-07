@@ -1307,6 +1307,15 @@ static void test_netsec_replace_cert_lifecycle(void)
         return;
     }
 
+    /* Revocation binds to key material: replacing with the same fingerprint refuses. */
+    if (eai_fw_netsec_replace_cert(&ns, "api.local", "AB:CD",
+                                   now - 30, now + 7200, false) != EAI_ERR_PERMISSION ||
+        ns.certs[0].status != EAI_CERT_REVOKED ||
+        eai_fw_netsec_check_cert(&ns, "api.local") != EAI_ERR_PERMISSION) {
+        FAIL("replace_cert reinstated revoked cert with unchanged fingerprint");
+        return;
+    }
+
     /* Replace in place (passing aliased CN pointer) clears revocation and pinned. */
     if (eai_fw_netsec_replace_cert(&ns, ns.certs[0].common_name, "EF:01",
                                    now - 30, now + 7200, true) != EAI_OK ||

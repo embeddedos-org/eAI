@@ -143,12 +143,13 @@ eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
 /* Replace an existing registered certificate in place (same slot index).
  *
  * Updates the fingerprint, validity window and CA flag for `cn`, recomputes
- * `status` against the current time (clearing any prior EAI_CERT_REVOKED or
- * EAI_CERT_EXPIRED state if the new window is valid), and clears `pinned` so
- * rotated key material must be re-pinned deliberately via eai_fw_netsec_pin_cert().
- * Existing open sessions are not disturbed or re-validated; the replacement takes
- * effect on subsequent eai_fw_netsec_check_cert() and eai_fw_netsec_open_session()
- * calls.
+ * `status` against the current time, and clears `pinned` so rotated key material
+ * must be re-pinned deliberately via eai_fw_netsec_pin_cert(). A revoked
+ * certificate (`EAI_CERT_REVOKED`) cannot be re-activated with the same
+ * `fingerprint` (returns EAI_ERR_PERMISSION); rotating it requires a different
+ * `fingerprint`. Existing open sessions are not disturbed or re-validated; the
+ * replacement takes effect on subsequent eai_fw_netsec_check_cert() and
+ * eai_fw_netsec_open_session() calls.
  *
  * @param ns           Initialized context. Must not be NULL.
  * @param cn           Common name of an existing certificate, non-empty,
@@ -160,7 +161,9 @@ eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
  * @return EAI_OK on success;
  *         EAI_ERR_INVALID for a NULL/empty/oversized argument, an inverted window
  *         (not_before > not_after), or a context whose counts are out of range;
- *         EAI_ERR_NOT_FOUND if no certificate carries `cn`.
+ *         EAI_ERR_NOT_FOUND if no certificate carries `cn`;
+ *         EAI_ERR_PERMISSION if the stored certificate for `cn` is revoked and
+ *         `fingerprint` matches the revoked fingerprint.
  *
  * Example:
  *   eai_fw_netsec_replace_cert(&ns, "api.example.com", "EF:01",
@@ -191,11 +194,11 @@ eai_status_t eai_fw_netsec_pin_cert(eai_fw_network_security_t *ns, const char *c
 
 /* Mark a registered certificate as revoked.
  *
- * There is no un-revoke operation; to install rotated/renewed credentials for
- * a revoked or expired CN, call eai_fw_netsec_replace_cert() (which clears
- * `pinned`, so the caller must re-pin explicitly). Existing sessions are not
- * torn down; the revocation takes effect on the next check or open.
- * revocation takes effect on the next check or open.
+ * Revocation binds to the key material: a revoked CN may be replaced via
+ * eai_fw_netsec_replace_cert() only with a different fingerprint (which clears
+ * `pinned`, so the caller must re-pin explicitly); attempting to replace it with
+ * the same fingerprint is refused with EAI_ERR_PERMISSION. Existing sessions are
+ * not torn down; the revocation takes effect on the next check or open.
  *
  * @param ns  Initialized context. Must not be NULL.
  * @param cn  Common name of a registered certificate. Must not be NULL.

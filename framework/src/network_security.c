@@ -162,6 +162,13 @@ eai_status_t eai_fw_netsec_replace_cert(eai_fw_network_security_t *ns,
     int idx = find_cert_index(ns, cn);
     if (idx < 0) return EAI_ERR_NOT_FOUND;
 
+    if (ns->certs[idx].status == EAI_CERT_REVOKED &&
+        strcmp(ns->certs[idx].fingerprint, fingerprint) == 0) {
+        EAI_LOG_ERROR(MOD, "refusing to reinstate revoked certificate %s with identical fingerprint",
+                      cn);
+        return EAI_ERR_PERMISSION;
+    }
+
     populate_cert(&ns->certs[idx], cn, cn_len, fingerprint, fp_len,
                   not_before, not_after, is_ca);
     EAI_LOG_INFO(MOD, "replaced certificate: %s (CA=%s)",
