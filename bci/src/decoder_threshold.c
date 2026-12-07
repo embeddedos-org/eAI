@@ -4,6 +4,7 @@
 
 #include "eai_bci/decoder.h"
 #include "eai_bci/signal.h"
+#include "bci_internal.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,8 +20,6 @@ typedef struct {
     int      primary_channel;
 } threshold_ctx_t;
 
-static threshold_ctx_t g_threshold_ctx;
-
 static const char *default_labels[] = {
     "rest", "left_hand", "right_hand", "feet",
     "tongue", "mental_math", "relax", "focus"
@@ -31,35 +30,57 @@ static const char *default_labels[] = {
 static eai_status_t threshold_init(eai_bci_decoder_t *dec, const eai_kv_t *params,
                                     int param_count)
 {
-    memset(&g_threshold_ctx, 0, sizeof(g_threshold_ctx));
+    if (!dec) return EAI_ERR_INVALID;
+    if (param_count < 0 || (param_count > 0 && !params)) return EAI_ERR_INVALID;
 
-    g_threshold_ctx.num_classes     = 4;
-    g_threshold_ctx.window_size     = 64;
-    g_threshold_ctx.primary_channel = 0;
+    threshold_ctx_t *ctx = (threshold_ctx_t *)calloc(1, sizeof(threshold_ctx_t));
+    if (!ctx) return EAI_ERR_NOMEM;
+
+    ctx->num_classes     = 4;
+    ctx->window_size     = 64;
+    ctx->primary_channel = 0;
 
     /* Default thresholds for band-power classification */
-    g_threshold_ctx.thresholds[0] = 5.0f;    /* rest: low power */
-    g_threshold_ctx.thresholds[1] = 15.0f;   /* left_hand: medium */
-    g_threshold_ctx.thresholds[2] = 30.0f;   /* right_hand: high */
-    g_threshold_ctx.thresholds[3] = 50.0f;   /* feet: very high */
+    ctx->thresholds[0] = 5.0f;    /* rest: low power */
+    ctx->thresholds[1] = 15.0f;   /* left_hand: medium */
+    ctx->thresholds[2] = 30.0f;   /* right_hand: high */
+    ctx->thresholds[3] = 50.0f;   /* feet: very high */
+    ctx->thresholds[4] = 75.0f;
+    ctx->thresholds[5] = 100.0f;
+    ctx->thresholds[6] = 150.0f;
+    ctx->thresholds[7] = 200.0f;
 
     for (int i = 0; i < EAI_BCI_MAX_CLASSES && i < 8; i++) {
-        strncpy(g_threshold_ctx.labels[i], default_labels[i], EAI_BCI_LABEL_MAX - 1);
+        strncpy(ctx->labels[i], default_labels[i], EAI_BCI_LABEL_MAX - 1);
     }
 
-    for (int i = 0; i < param_count && params; i++) {
-        if (strcmp(params[i].key, "num_classes") == 0)
-            g_threshold_ctx.num_classes = atoi(params[i].value);
-        else if (strcmp(params[i].key, "window_size") == 0)
-            g_threshold_ctx.window_size = atoi(params[i].value);
-        else if (strcmp(params[i].key, "channel") == 0)
-            g_threshold_ctx.primary_channel = atoi(params[i].value);
+    for (int i = 0; i < param_count; i++) {
+        if (!params[i].key || !params[i].value) {
+            free(ctx);
+            return EAI_ERR_INVALID;
+        }
+        if (strcmp(params[i].key, "num_classes") == 0) {
+            if (!bci_parse_int_range(params[i].value, 1, EAI_BCI_MAX_CLASSES,
+                                     &ctx->num_classes)) {
+                free(ctx);
+                return EAI_ERR_INVALID;
+            }
+        } else if (strcmp(params[i].key, "window_size") == 0) {
+            if (!bci_parse_int_range(params[i].value, 1, EAI_BCI_RING_SIZE,
+                                     &ctx->window_size)) {
+                free(ctx);
+                return EAI_ERR_INVALID;
+            }
+        } else if (strcmp(params[i].key, "channel") == 0) {
+            if (!bci_parse_int_range(params[i].value, 0, EAI_BCI_MAX_CHANNELS - 1,
+                                     &ctx->primary_channel)) {
+                free(ctx);
+                return EAI_ERR_INVALID;
+            }
+        }
     }
 
-    if (g_threshold_ctx.num_classes > EAI_BCI_MAX_CLASSES)
-        g_threshold_ctx.num_classes = EAI_BCI_MAX_CLASSES;
-
-    dec->ctx         = &g_threshold_ctx;
+    dec->ctx         = ctx;
     dec->initialized = true;
     return EAI_OK;
 }
@@ -67,9 +88,11 @@ static eai_status_t threshold_init(eai_bci_decoder_t *dec, const eai_kv_t *param
 static eai_status_t threshold_decode(eai_bci_decoder_t *dec, const eai_bci_signal_t *signal,
                                       eai_bci_intent_t *intent)
 {
-    threshold_ctx_t *ctx = (threshold_ctx_t *)dec->ctx;
+    if (!dec || !dec->ctx || !signal || !intent)
+        return EAI_ERR_INVALID;
 
-    if (!ctx || !signal || !intent)
+    threshold_ctx_t *ctx = (threshold_ctx_t *)dec->ctx;
+    if (ctx->num_classes <= 0)
         return EAI_ERR_INVALID;
 
     if (signal->count < 4)
@@ -121,14 +144,19 @@ static eai_status_t threshold_decode(eai_bci_decoder_t *dec, const eai_bci_signa
 
 static eai_status_t threshold_reset(eai_bci_decoder_t *dec)
 {
-    (void)dec;
+    if (!dec || !dec->ctx) return EAI_ERR_INVALID;
     return EAI_OK;
 }
 
 static void threshold_shutdown(eai_bci_decoder_t *dec)
 {
+    if (!dec) return;
+    threshold_ctx_t *ctx = (threshold_ctx_t *)dec->ctx;
+    if (ctx) {
+        free(ctx);
+        dec->ctx = NULL;
+    }
     dec->initialized = false;
-    dec->ctx = NULL;
 }
 
 /* ========== Decoder Convenience Functions ========== */

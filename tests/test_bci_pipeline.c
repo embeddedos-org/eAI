@@ -36,8 +36,9 @@ static void test_pipeline_init(void)
 
     eai_status_t st = eai_bci_pipeline_init(&pipe, &dev, &dec, &out, 1.0f, 50.0f, 50.0f);
     if (st != EAI_OK) { FAIL("pipeline init failed"); return; }
-    if (pipe.running) { FAIL("should not be running"); return; }
+    if (pipe.running) { eai_bci_pipeline_shutdown(&pipe); FAIL("should not be running"); return; }
 
+    eai_bci_pipeline_shutdown(&pipe);
     PASS();
 }
 
@@ -55,13 +56,14 @@ static void test_pipeline_start_stop(void)
     eai_bci_pipeline_init(&pipe, &dev, &dec, &out, 1.0f, 50.0f, 50.0f);
 
     eai_status_t st = eai_bci_pipeline_start(&pipe);
-    if (st != EAI_OK) { FAIL("start failed"); return; }
-    if (!pipe.running) { FAIL("should be running"); return; }
+    if (st != EAI_OK) { eai_bci_pipeline_shutdown(&pipe); FAIL("start failed"); return; }
+    if (!pipe.running) { eai_bci_pipeline_shutdown(&pipe); FAIL("should be running"); return; }
 
     st = eai_bci_pipeline_stop(&pipe);
-    if (st != EAI_OK) { FAIL("stop failed"); return; }
-    if (pipe.running) { FAIL("should not be running"); return; }
+    if (st != EAI_OK) { eai_bci_pipeline_shutdown(&pipe); FAIL("stop failed"); return; }
+    if (pipe.running) { eai_bci_pipeline_shutdown(&pipe); FAIL("should not be running"); return; }
 
+    eai_bci_pipeline_shutdown(&pipe);
     PASS();
 }
 
@@ -82,17 +84,17 @@ static void test_pipeline_step(void)
     /* Run several pipeline steps */
     for (int i = 0; i < 10; i++) {
         eai_status_t st = eai_bci_pipeline_step(&pipe);
-        if (st != EAI_OK) { FAIL("step failed"); return; }
+        if (st != EAI_OK) { eai_bci_pipeline_shutdown(&pipe); FAIL("step failed"); return; }
     }
 
-    if (pipe.samples_processed == 0) { FAIL("no samples processed"); return; }
-    if (pipe.intents_decoded == 0) { FAIL("no intents decoded"); return; }
+    if (pipe.samples_processed == 0) { eai_bci_pipeline_shutdown(&pipe); FAIL("no samples processed"); return; }
+    if (pipe.intents_decoded == 0) { eai_bci_pipeline_shutdown(&pipe); FAIL("no intents decoded"); return; }
 
     const eai_bci_intent_t *intent = eai_bci_pipeline_last_intent(&pipe);
-    if (!intent) { FAIL("no last intent"); return; }
-    if (intent->label[0] == '\0') { FAIL("empty intent label"); return; }
+    if (!intent) { eai_bci_pipeline_shutdown(&pipe); FAIL("no last intent"); return; }
+    if (intent->label[0] == '\0') { eai_bci_pipeline_shutdown(&pipe); FAIL("empty intent label"); return; }
 
-    eai_bci_pipeline_stop(&pipe);
+    eai_bci_pipeline_shutdown(&pipe);
     PASS();
 }
 
@@ -117,10 +119,10 @@ static void test_pipeline_observer(void)
         eai_bci_pipeline_step(&pipe);
     }
 
-    if (observer_call_count != 5) { FAIL("observer not called 5 times"); return; }
-    if (last_observed_intent.label[0] == '\0') { FAIL("observer got empty intent"); return; }
+    if (observer_call_count != 5) { eai_bci_pipeline_shutdown(&pipe); FAIL("observer not called 5 times"); return; }
+    if (last_observed_intent.label[0] == '\0') { eai_bci_pipeline_shutdown(&pipe); FAIL("observer got empty intent"); return; }
 
-    eai_bci_pipeline_stop(&pipe);
+    eai_bci_pipeline_shutdown(&pipe);
     PASS();
 }
 
@@ -137,9 +139,9 @@ static void test_pipeline_no_output(void)
 
     eai_bci_pipeline_start(&pipe);
     eai_status_t st = eai_bci_pipeline_step(&pipe);
-    if (st != EAI_OK) { FAIL("step without output should succeed"); return; }
+    if (st != EAI_OK) { eai_bci_pipeline_shutdown(&pipe); FAIL("step without output should succeed"); return; }
 
-    eai_bci_pipeline_stop(&pipe);
+    eai_bci_pipeline_shutdown(&pipe);
     PASS();
 }
 
@@ -207,6 +209,172 @@ static void test_threshold_decoder(void)
     PASS();
 }
 
+static void test_threshold_decoder_isolation_and_validation(void)
+{
+    TEST(threshold_decoder_isolation);
+    eai_kv_t params_a[] = {
+        { "num_classes", "8" },
+        { "window_size", "64" },
+        { "channel", "3" },
+    };
+    eai_kv_t params_b[] = {
+        { "num_classes", "2" },
+    };
+    eai_bci_decoder_t dec_a, dec_b;
+    if (eai_bci_decoder_init(&dec_a, &eai_bci_decoder_threshold_ops, params_a, 3) != EAI_OK ||
+        eai_bci_decoder_init(&dec_b, &eai_bci_decoder_threshold_ops, params_b, 1) != EAI_OK) {
+        FAIL("threshold init failed");
+        return;
+    }
+    if (dec_a.ctx == dec_b.ctx) {
+        eai_bci_decoder_shutdown(&dec_a);
+        eai_bci_decoder_shutdown(&dec_b);
+        FAIL("two threshold decoders share the same context");
+        return;
+    }
+
+    eai_bci_decoder_shutdown(&dec_b);
+
+    eai_bci_signal_t sig;
+    eai_bci_signal_init(&sig, 4, 250);
+    eai_bci_sample_t sample = {0};
+    for (int i = 0; i < 64; i++) {
+        for (int c = 0; c < 4; c++) sample.channels[c] = 10.0f;
+        eai_bci_signal_push(&sig, &sample);
+    }
+
+    eai_bci_intent_t intent;
+    eai_status_t st = eai_bci_decoder_decode(&dec_a, &sig, &intent);
+    eai_bci_decoder_shutdown(&dec_a);
+    /* Power ~100 matches class 5 ("mental_math"); proves dec_b did not reset num_classes to 2 */
+    if (st != EAI_OK || intent.class_id < 2) {
+        FAIL("dec_a configuration was clobbered or freed by dec_b");
+        return;
+    }
+
+    eai_bci_decoder_t bad;
+    eai_kv_t bad_cls = { "num_classes", "0" };
+    eai_kv_t bad_win = { "window_size", "0" };
+    eai_kv_t bad_ch  = { "channel", "-1" };
+    eai_kv_t bad_txt = { "num_classes", "abc" };
+    if (eai_bci_decoder_init(&bad, &eai_bci_decoder_threshold_ops, NULL, 1) != EAI_ERR_INVALID ||
+        eai_bci_decoder_init(&bad, &eai_bci_decoder_threshold_ops, &bad_cls, -1) != EAI_ERR_INVALID ||
+        eai_bci_decoder_init(&bad, &eai_bci_decoder_threshold_ops, &bad_cls, 1) != EAI_ERR_INVALID ||
+        eai_bci_decoder_init(&bad, &eai_bci_decoder_threshold_ops, &bad_win, 1) != EAI_ERR_INVALID ||
+        eai_bci_decoder_init(&bad, &eai_bci_decoder_threshold_ops, &bad_ch, 1) != EAI_ERR_INVALID ||
+        eai_bci_decoder_init(&bad, &eai_bci_decoder_threshold_ops, &bad_txt, 1) != EAI_ERR_INVALID) {
+        FAIL("invalid threshold params were not rejected");
+        return;
+    }
+
+    PASS();
+}
+
+static void test_snn_decoder_isolation_and_validation(void)
+{
+    TEST(snn_decoder_isolation);
+    eai_kv_t params_a[] = { { "hidden", "24" }, { "classes", "6" } };
+    eai_kv_t params_b[] = { { "hidden", "4" },  { "classes", "2" } };
+    eai_bci_decoder_t snn_a, snn_b;
+
+    if (eai_bci_decoder_init(&snn_a, &eai_bci_decoder_snn_ops, params_a, 2) != EAI_OK ||
+        eai_bci_decoder_init(&snn_b, &eai_bci_decoder_snn_ops, params_b, 2) != EAI_OK) {
+        FAIL("snn init failed");
+        return;
+    }
+    if (snn_a.ctx == snn_b.ctx) {
+        eai_bci_decoder_shutdown(&snn_a);
+        eai_bci_decoder_shutdown(&snn_b);
+        FAIL("two SNN decoders share the same context");
+        return;
+    }
+
+    eai_bci_decoder_shutdown(&snn_b);
+
+    eai_bci_signal_t sig;
+    eai_bci_signal_init(&sig, 4, 250);
+    eai_bci_sample_t sample = {0};
+    for (int i = 0; i < 32; i++) {
+        sample.channels[0] = 5.0f;
+        eai_bci_signal_push(&sig, &sample);
+    }
+
+    eai_bci_intent_t intent;
+    eai_status_t st = eai_bci_decoder_decode(&snn_a, &sig, &intent);
+    eai_status_t rst = eai_bci_decoder_reset(&snn_a);
+    eai_bci_decoder_shutdown(&snn_a);
+    if (st != EAI_OK || rst != EAI_OK || intent.class_id >= 6) {
+        FAIL("snn_a failed after snn_b shutdown");
+        return;
+    }
+
+    eai_bci_decoder_t bad;
+    eai_kv_t bad_hid_zero = { "hidden", "0" };
+    eai_kv_t bad_hid_max  = { "hidden", "99" };
+    eai_kv_t bad_cls_zero = { "classes", "0" };
+    eai_kv_t bad_cls_txt  = { "classes", "bad" };
+    if (eai_bci_decoder_init(&bad, &eai_bci_decoder_snn_ops, NULL, 1) != EAI_ERR_INVALID ||
+        eai_bci_decoder_init(&bad, &eai_bci_decoder_snn_ops, &bad_hid_zero, 1) != EAI_ERR_INVALID ||
+        eai_bci_decoder_init(&bad, &eai_bci_decoder_snn_ops, &bad_hid_max, 1) != EAI_ERR_INVALID ||
+        eai_bci_decoder_init(&bad, &eai_bci_decoder_snn_ops, &bad_cls_zero, 1) != EAI_ERR_INVALID ||
+        eai_bci_decoder_init(&bad, &eai_bci_decoder_snn_ops, &bad_cls_txt, 1) != EAI_ERR_INVALID) {
+        FAIL("invalid SNN params were not rejected");
+        return;
+    }
+
+    PASS();
+}
+
+static void test_gpio_output_isolation_and_validation(void)
+{
+    TEST(gpio_output_isolation);
+    eai_kv_t params_a[] = { { "num_pins", "6" }, { "gpio_0", "25" }, { "gpio_5", "26" } };
+    eai_kv_t params_b[] = { { "num_pins", "2" }, { "gpio_0", "4" } };
+    eai_bci_output_t out_a, out_b;
+
+    if (eai_bci_output_init(&out_a, &eai_bci_output_gpio_ops, params_a, 3) != EAI_OK ||
+        eai_bci_output_init(&out_b, &eai_bci_output_gpio_ops, params_b, 2) != EAI_OK) {
+        FAIL("gpio init failed");
+        return;
+    }
+    if (out_a.ctx == out_b.ctx) {
+        eai_bci_output_shutdown(&out_a);
+        eai_bci_output_shutdown(&out_b);
+        FAIL("two GPIO outputs share the same context");
+        return;
+    }
+
+    eai_bci_output_shutdown(&out_b);
+
+    eai_bci_intent_t intent;
+    memset(&intent, 0, sizeof(intent));
+    intent.class_id = 5;
+    strncpy(intent.label, "mental_math", sizeof(intent.label) - 1);
+    eai_status_t st_ok  = eai_bci_output_execute(&out_a, &intent);
+    intent.class_id = 6;
+    eai_status_t st_oob = eai_bci_output_execute(&out_a, &intent);
+    eai_bci_output_shutdown(&out_a);
+
+    if (st_ok != EAI_OK || st_oob != EAI_ERR_INVALID) {
+        FAIL("out_a num_pins was clobbered or freed by out_b");
+        return;
+    }
+
+    eai_bci_output_t bad;
+    eai_kv_t bad_pins = { "num_pins", "0" };
+    eai_kv_t bad_pin  = { "gpio_0", "-1" };
+    eai_kv_t bad_idx  = { "gpio_9", "12" };
+    if (eai_bci_output_init(&bad, &eai_bci_output_gpio_ops, NULL, 1) != EAI_ERR_INVALID ||
+        eai_bci_output_init(&bad, &eai_bci_output_gpio_ops, &bad_pins, 1) != EAI_ERR_INVALID ||
+        eai_bci_output_init(&bad, &eai_bci_output_gpio_ops, &bad_pin, 1) != EAI_ERR_INVALID ||
+        eai_bci_output_init(&bad, &eai_bci_output_gpio_ops, &bad_idx, 1) != EAI_ERR_INVALID) {
+        FAIL("invalid GPIO params were not rejected");
+        return;
+    }
+
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI BCI Pipeline Tests ===\n");
@@ -218,6 +386,9 @@ int main(void)
     test_pipeline_no_output();
     test_pipeline_end_to_end();
     test_threshold_decoder();
+    test_threshold_decoder_isolation_and_validation();
+    test_snn_decoder_isolation_and_validation();
+    test_gpio_output_isolation_and_validation();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
