@@ -10,6 +10,7 @@ on:
       - 'formats/**'
       - 'common/**'
       - 'framework/**'
+      - 'min/**'
   pull_request:
     paths:
       - 'platform/**'
@@ -17,6 +18,7 @@ on:
       - 'formats/**'
       - 'common/**'
       - 'framework/**'
+      - 'min/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
