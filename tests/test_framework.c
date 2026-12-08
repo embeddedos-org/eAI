@@ -1258,6 +1258,160 @@ static void test_netsec_rejects_out_of_range_counts(void)
     PASS();
 }
 
+static void test_sc_duplicate_name_blocked_vendor_not_shadowed(void)
+{
+    TEST(sc_duplicate_name_blocked_vendor_not_shadowed);
+    eai_fw_supply_chain_t sc;
+    if (eai_fw_sc_init(&sc, "app", "1.0.0") != EAI_OK) {
+        FAIL("sc init failed");
+        return;
+    }
+
+    if (eai_fw_sc_add_component(&sc, "libcrypto", "1.0", "trusted-vendor",
+                                "sha256:aaa", EAI_LICENSE_MIT) != EAI_OK ||
+        eai_fw_sc_add_component(&sc, "libcrypto", "2.0", "blocked-vendor",
+                                "sha256:bbb", EAI_LICENSE_MIT) != EAI_OK ||
+        eai_fw_sc_set_vendor_trust(&sc, "trusted-vendor", EAI_VENDOR_VERIFIED) != EAI_OK ||
+        eai_fw_sc_set_vendor_trust(&sc, "blocked-vendor", EAI_VENDOR_BLOCKED) != EAI_OK) {
+        FAIL("setup for duplicate-name SBOM failed");
+        return;
+    }
+
+    /* Non-blocked duplicate entry must not shadow blocked-vendor entry in verify_all/verify_component. */
+    if (eai_fw_sc_verify_all(&sc) != EAI_ERR_PERMISSION ||
+        sc.all_verified ||
+        !sc.components[0].integrity_verified ||
+        sc.components[1].integrity_verified) {
+        FAIL("verify_all allowed blocked-vendor component shadowed by duplicate name");
+        return;
+    }
+    if (eai_fw_sc_verify_component(&sc, "libcrypto") != EAI_ERR_PERMISSION ||
+        sc.all_verified ||
+        sc.components[1].integrity_verified) {
+        FAIL("verify_component missed duplicate-name blocked entry");
+        return;
+    }
+
+    /* Vulnerability flagging applies to all entries matching the component name. */
+    if (eai_fw_sc_flag_vulnerability(&sc, "libcrypto", "CVE-2026-0001") != EAI_OK ||
+        !sc.components[0].vulnerability_known ||
+        !sc.components[1].vulnerability_known ||
+        strcmp(sc.components[1].vulnerability_id, "CVE-2026-0001") != 0) {
+        FAIL("flag_vulnerability missed duplicate-name entry");
+        return;
+    }
+    PASS();
+}
+
+static void test_sc_trust_downgrade_and_add_invalidate_verification(void)
+{
+    TEST(sc_trust_downgrade_and_add_invalidate_verification);
+    eai_fw_supply_chain_t sc;
+    if (eai_fw_sc_init(&sc, "app2", "1.0.0") != EAI_OK ||
+        eai_fw_sc_add_component(&sc, "mod1", "1.0", "vendor-x",
+                                "sha256:ccc", EAI_LICENSE_MIT) != EAI_OK ||
+        eai_fw_sc_set_vendor_trust(&sc, "vendor-x", EAI_VENDOR_TRUSTED) != EAI_OK ||
+        eai_fw_sc_verify_all(&sc) != EAI_OK ||
+        !sc.all_verified || !sc.components[0].integrity_verified) {
+        FAIL("initial verification failed");
+        return;
+    }
+
+    /* Adding a new unverified component must clear all_verified. */
+    if (eai_fw_sc_add_component(&sc, "mod2", "1.0", "vendor-y",
+                                "sha256:ddd", EAI_LICENSE_MIT) != EAI_OK ||
+        sc.all_verified ||
+        sc.components[1].integrity_verified) {
+        FAIL("add_component left all_verified stale");
+        return;
+    }
+    if (eai_fw_sc_verify_all(&sc) != EAI_OK || !sc.all_verified) {
+        FAIL("re-verify_all failed");
+        return;
+    }
+
+    /* Blocking vendor-x must clear integrity_verified and all_verified immediately. */
+    if (eai_fw_sc_set_vendor_trust(&sc, "vendor-x", EAI_VENDOR_BLOCKED) != EAI_OK ||
+        sc.components[0].integrity_verified ||
+        sc.all_verified) {
+        FAIL("blocking vendor left integrity_verified or all_verified stale");
+        return;
+    }
+    if (eai_fw_sc_verify_component(&sc, "mod1") != EAI_ERR_PERMISSION ||
+        sc.components[0].integrity_verified ||
+        sc.all_verified) {
+        FAIL("verify_component accepted or left blocked component verified");
+        return;
+    }
+
+    /* Downgrading vendor-y to UNTRUSTED must also invalidate prior verification. */
+    if (eai_fw_sc_set_vendor_trust(&sc, "vendor-y", EAI_VENDOR_UNTRUSTED) != EAI_OK ||
+        sc.components[1].integrity_verified) {
+        FAIL("downgrading to UNTRUSTED left integrity_verified stale");
+        return;
+    }
+    PASS();
+}
+
+static void test_sc_validation_bounds_and_license(void)
+{
+    TEST(sc_validation_bounds_and_license);
+    eai_fw_supply_chain_t sc;
+    if (eai_fw_sc_init(&sc, "app3", "1.0.0") != EAI_OK) {
+        FAIL("init failed");
+        return;
+    }
+
+    char long_name[EAI_SBOM_NAME_MAX + 8];
+    memset(long_name, 'n', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+
+    char long_vuln[40];
+    memset(long_vuln, 'v', sizeof(long_vuln) - 1);
+    long_vuln[sizeof(long_vuln) - 1] = '\0';
+
+    if (eai_fw_sc_init(&sc, "", "1.0") != EAI_ERR_INVALID ||
+        eai_fw_sc_init(&sc, long_name, "1.0") != EAI_ERR_INVALID ||
+        eai_fw_sc_add_component(&sc, "", "1.0", "v", "h", EAI_LICENSE_MIT) != EAI_ERR_INVALID ||
+        eai_fw_sc_add_component(&sc, long_name, "1.0", "v", "h", EAI_LICENSE_MIT) != EAI_ERR_INVALID ||
+        eai_fw_sc_add_component(&sc, "a", "", "v", "h", EAI_LICENSE_MIT) != EAI_ERR_INVALID ||
+        eai_fw_sc_add_component(&sc, "a", "1.0", "", "h", EAI_LICENSE_MIT) != EAI_ERR_INVALID ||
+        eai_fw_sc_add_component(&sc, "a", "1.0", "v", "h", (eai_license_type_t)99) != EAI_ERR_INVALID ||
+        eai_fw_sc_set_vendor_trust(&sc, "missing", EAI_VENDOR_TRUSTED) != EAI_ERR_NOT_FOUND ||
+        eai_fw_sc_set_vendor_trust(&sc, "v", (eai_vendor_trust_t)99) != EAI_ERR_INVALID) {
+        FAIL("supply_chain validation accepted invalid inputs");
+        return;
+    }
+
+    if (eai_fw_sc_add_component(&sc, "gpl-dep", "1.0", "open", "sha256:1",
+                                EAI_LICENSE_GPL_3_0) != EAI_OK ||
+        eai_fw_sc_flag_vulnerability(&sc, "gpl-dep", long_vuln) != EAI_ERR_INVALID ||
+        eai_fw_sc_flag_vulnerability(&sc, "gpl-dep", "") != EAI_ERR_INVALID ||
+        eai_fw_sc_license_compatible(&sc, EAI_LICENSE_MIT) ||
+        eai_fw_sc_license_compatible(&sc, EAI_LICENSE_PROPRIETARY) ||
+        !eai_fw_sc_license_compatible(&sc, EAI_LICENSE_GPL_3_0)) {
+        FAIL("license check or vulnerability validation failed");
+        return;
+    }
+
+    /* Out-of-range sc->count must be refused cleanly without OOB reads. */
+    int saved = sc.count;
+    sc.count = EAI_SBOM_MAX_COMPONENTS + 4;
+    if (eai_fw_sc_verify_all(&sc) != EAI_ERR_INVALID ||
+        eai_fw_sc_add_component(&sc, "x", "1", "v", "h", EAI_LICENSE_MIT) != EAI_ERR_INVALID ||
+        eai_fw_sc_count_by_trust(&sc, EAI_VENDOR_UNKNOWN) != 0) {
+        sc.count = saved;
+        FAIL("out-of-range sc->count was not refused");
+        return;
+    }
+    sc.count = saved;
+    if (eai_fw_sc_count_by_trust(&sc, EAI_VENDOR_UNKNOWN) != 1) {
+        FAIL("valid context count failed after guard");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -1289,6 +1443,9 @@ int main(void)
     test_netsec_expiring_certs_accuracy();
     test_netsec_duplicate_and_aliased_sessions();
     test_netsec_rejects_out_of_range_counts();
+    test_sc_duplicate_name_blocked_vendor_not_shadowed();
+    test_sc_trust_downgrade_and_add_invalidate_verification();
+    test_sc_validation_bounds_and_license();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);

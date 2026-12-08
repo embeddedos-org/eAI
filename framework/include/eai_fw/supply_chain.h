@@ -54,20 +54,52 @@ typedef struct {
     bool                 all_verified;
 } eai_fw_supply_chain_t;
 
+/* Initialize an SBOM supply-chain tracking context.
+ * Must be called before any other eai_fw_sc_* function.
+ * Returns EAI_ERR_INVALID for NULL, empty, or oversized project_name/version. */
 eai_status_t eai_fw_sc_init(eai_fw_supply_chain_t *sc, const char *project_name,
                              const char *project_version);
+
+/* Append a component entry with initial trust EAI_VENDOR_UNKNOWN and clear
+ * sc->all_verified. Rejects NULL/empty/oversized inputs, invalid license enum,
+ * or corrupted sc->count with EAI_ERR_INVALID, and full tables (>=
+ * EAI_SBOM_MAX_COMPONENTS) with EAI_ERR_NOMEM. */
 eai_status_t eai_fw_sc_add_component(eai_fw_supply_chain_t *sc, const char *name,
                                       const char *version, const char *vendor,
                                       const char *hash, eai_license_type_t license);
+
+/* Update vendor_trust for all components belonging to vendor. Downgrading to
+ * EAI_VENDOR_BLOCKED / EAI_VENDOR_UNTRUSTED (or from TRUSTED/VERIFIED back to
+ * UNKNOWN) invalidates integrity_verified on affected entries and clears
+ * sc->all_verified. Returns EAI_ERR_NOT_FOUND if no component matches vendor. */
 eai_status_t eai_fw_sc_set_vendor_trust(eai_fw_supply_chain_t *sc, const char *vendor,
                                          eai_vendor_trust_t trust);
+
+/* Evaluate local vendor-trust status for every SBOM entry matching name
+ * (bookkeeping only: does not compute cryptographic hashes; Section 28 status:
+ * Experimental). If any matching entry belongs to EAI_VENDOR_BLOCKED, clears
+ * integrity_verified on that entry and sc->all_verified and returns
+ * EAI_ERR_PERMISSION. */
 eai_status_t eai_fw_sc_verify_component(eai_fw_supply_chain_t *sc, const char *name);
+
+/* Evaluate every SBOM slot directly (so duplicate component names cannot shadow
+ * an EAI_VENDOR_BLOCKED entry). Sets sc->all_verified to true only when all slots
+ * pass; returns EAI_ERR_PERMISSION otherwise. */
 eai_status_t eai_fw_sc_verify_all(eai_fw_supply_chain_t *sc);
+
+/* Flag all SBOM entries matching name with vuln_id (< 32 chars). */
 eai_status_t eai_fw_sc_flag_vulnerability(eai_fw_supply_chain_t *sc, const char *name,
                                            const char *vuln_id);
+
+/* Count components with the given trust level (returns 0 on invalid inputs). */
 int          eai_fw_sc_count_by_trust(const eai_fw_supply_chain_t *sc, eai_vendor_trust_t trust);
+
+/* Check whether all SBOM component licenses are compatible with project_license
+ * (refuses GPL-3.0 dependencies for MIT, BSD-3, and Proprietary projects). */
 bool         eai_fw_sc_license_compatible(const eai_fw_supply_chain_t *sc,
                                            eai_license_type_t project_license);
+
+/* Print the SBOM summary table for an initialized sc to stdout. */
 void         eai_fw_sc_report(const eai_fw_supply_chain_t *sc);
 
 #endif /* EAI_FW_SUPPLY_CHAIN_H */
