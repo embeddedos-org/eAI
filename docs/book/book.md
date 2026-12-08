@@ -1002,23 +1002,28 @@ eai_fw_sc_add_component(&sbom,
 eai_fw_sc_add_component(&sbom,
     "tflite-micro", "2.15",
     "tensorflow", "sha256:...",
-    EAI_LICENSE_APACHE2);
+    EAI_LICENSE_APACHE_2_0);
 
-// Verify all components
+// Mark trusted vendor and evaluate vendor-trust bookkeeping (Experimental)
+eai_fw_sc_set_vendor_trust(&sbom, "ggerganov", EAI_VENDOR_TRUSTED);
 eai_fw_sc_verify_all(&sbom);
 
-// Check for known vulnerabilities
-eai_fw_sc_check_vulnerabilities(&sbom);
+// Flag a known CVE (invalidates verification until remediated) and check licenses
+eai_fw_sc_flag_vulnerability(&sbom, "tflite-micro", "CVE-2026-0001");
+eai_fw_sc_license_compatible(&sbom, EAI_LICENSE_MIT);
 ```
 
 ### 21.2 Vendor Trust Levels
 
-| Level | Description |
-|---|---|
-| TRUSTED | Verified vendor, signed components |
-| VERIFIED | Known vendor, hash-verified |
-| UNVERIFIED | Unknown vendor, use with caution |
-| BLOCKED | Known-bad vendor, reject |
+`eai_fw_sc_verify_component()` and `eai_fw_sc_verify_all()` perform local vendor-trust bookkeeping only (Section 28 status: Experimental; `EAI_OK` indicates no entry is explicitly refused or flagged vulnerable):
+
+| Level | `verify_*` Behaviour | Description |
+|---|---|---|
+| `EAI_VENDOR_VERIFIED` | Passes (`EAI_OK`) | Known vendor, verified bookkeeping state |
+| `EAI_VENDOR_TRUSTED` | Passes (`EAI_OK`) | Trusted vendor, verified bookkeeping state |
+| `EAI_VENDOR_UNKNOWN` | Passes (`EAI_OK`) | Default trust assigned by `eai_fw_sc_add_component()` |
+| `EAI_VENDOR_UNTRUSTED` | Fails (`EAI_ERR_PERMISSION`) | Downgraded untrusted vendor; clears verification state |
+| `EAI_VENDOR_BLOCKED` | Fails (`EAI_ERR_PERMISSION`) | Explicitly blocked vendor; clears verification state |
 
 ---
 

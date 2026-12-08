@@ -1262,8 +1262,10 @@ static void test_sc_duplicate_name_blocked_vendor_not_shadowed(void)
 {
     TEST(sc_duplicate_name_blocked_vendor_not_shadowed);
     eai_fw_supply_chain_t sc;
-    if (eai_fw_sc_init(&sc, "app", "1.0.0") != EAI_OK) {
-        FAIL("sc init failed");
+    if (eai_fw_sc_init(&sc, "app", "1.0.0") != EAI_OK ||
+        eai_fw_sc_verify_all(&sc) != EAI_ERR_NOT_FOUND ||
+        sc.all_verified) {
+        FAIL("sc init failed or empty SBOM verify_all passed vacuously");
         return;
     }
 
@@ -1428,6 +1430,36 @@ static void test_sc_validation_bounds_and_license(void)
     sc.count = saved;
     if (eai_fw_sc_count_by_trust(&sc, EAI_VENDOR_UNKNOWN) != 1) {
         FAIL("valid context count failed after guard");
+        return;
+    }
+
+    /* Flagging a CVE invalidates verification state and refuses subsequent verify_* calls. */
+    eai_fw_supply_chain_t cve_sc;
+    if (eai_fw_sc_init(&cve_sc, "cve-app", "1.0.0") != EAI_OK ||
+        eai_fw_sc_add_component(&cve_sc, "libz", "1.3", "trusted-vendor",
+                                "sha256:zzz", EAI_LICENSE_MIT) != EAI_OK ||
+        eai_fw_sc_set_vendor_trust(&cve_sc, "trusted-vendor", EAI_VENDOR_TRUSTED) != EAI_OK ||
+        eai_fw_sc_verify_all(&cve_sc) != EAI_OK ||
+        !cve_sc.all_verified || !cve_sc.components[0].integrity_verified) {
+        FAIL("setup for CVE invalidation check failed");
+        return;
+    }
+    if (eai_fw_sc_flag_vulnerability(&cve_sc, "libz", "CVE-2026-9999") != EAI_OK ||
+        !cve_sc.components[0].vulnerability_known ||
+        cve_sc.components[0].integrity_verified ||
+        cve_sc.all_verified ||
+        eai_fw_sc_verify_all(&cve_sc) != EAI_ERR_PERMISSION ||
+        cve_sc.all_verified ||
+        cve_sc.components[0].integrity_verified) {
+        FAIL("flag_vulnerability left verification intact or allowed re-verification");
+        return;
+    }
+    cve_sc.components[0].integrity_verified = true;
+    cve_sc.all_verified = true;
+    if (eai_fw_sc_verify_component(&cve_sc, "libz") != EAI_ERR_PERMISSION ||
+        cve_sc.components[0].integrity_verified ||
+        cve_sc.all_verified) {
+        FAIL("verify_component passed vulnerable component or left stale flags");
         return;
     }
     PASS();

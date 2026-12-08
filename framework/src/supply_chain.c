@@ -46,6 +46,13 @@ static eai_status_t verify_slot(eai_sbom_component_t *c, uint64_t now) {
                       c->vendor);
         return EAI_ERR_PERMISSION;
     }
+    if (c->vulnerability_known) {
+        c->integrity_verified = false;
+        c->last_checked_ts = now;
+        EAI_LOG_ERROR(MOD, "component '%s' (%s) has known vulnerability (%s)",
+                      c->name, c->version, c->vulnerability_id);
+        return EAI_ERR_PERMISSION;
+    }
     c->integrity_verified = true;
     c->last_checked_ts = now;
     EAI_LOG_INFO(MOD, "verified component: %s", c->name);
@@ -190,6 +197,11 @@ eai_status_t eai_fw_sc_verify_component(eai_fw_supply_chain_t *sc, const char *n
 
 eai_status_t eai_fw_sc_verify_all(eai_fw_supply_chain_t *sc) {
     if (!sc || !sc_counts_valid(sc)) return EAI_ERR_INVALID;
+    if (sc->count == 0) {
+        sc->all_verified = false;
+        EAI_LOG_WARN(MOD, "SBOM verification failed: no components registered");
+        return EAI_ERR_NOT_FOUND;
+    }
 
     uint64_t now = sc_now();
     bool all_ok = true;
@@ -217,12 +229,16 @@ eai_status_t eai_fw_sc_flag_vulnerability(eai_fw_supply_chain_t *sc, const char 
     for (int i = 0; i < sc->count; i++) {
         if (strcmp(sc->components[i].name, name) == 0) {
             sc->components[i].vulnerability_known = true;
+            sc->components[i].integrity_verified = false;
+            sc->components[i].last_checked_ts = 0;
             memcpy(sc->components[i].vulnerability_id, vuln_id, vlen + 1);
             EAI_LOG_WARN(MOD, "vulnerability flagged: %s (%s)", name, vuln_id);
             matches++;
         }
     }
-    return (matches > 0) ? EAI_OK : EAI_ERR_NOT_FOUND;
+    if (matches == 0) return EAI_ERR_NOT_FOUND;
+    sc->all_verified = false;
+    return EAI_OK;
 }
 
 int eai_fw_sc_count_by_trust(const eai_fw_supply_chain_t *sc, eai_vendor_trust_t trust) {

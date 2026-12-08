@@ -109,38 +109,56 @@ eai_status_t eai_fw_sc_add_component(eai_fw_supply_chain_t *sc, const char *name
 eai_status_t eai_fw_sc_set_vendor_trust(eai_fw_supply_chain_t *sc, const char *vendor,
                                          eai_vendor_trust_t trust);
 
-/* Evaluate local vendor-trust status for every SBOM entry matching name.
+/* Evaluate local vendor-trust and vulnerability status for every SBOM entry
+ * matching name.
  *
  * Bookkeeping only: does not compute cryptographic hashes (Section 28 status:
- * Experimental). Refuses any entry with EAI_VENDOR_BLOCKED or
- * EAI_VENDOR_UNTRUSTED, clearing integrity_verified on that entry and
- * sc->all_verified before returning EAI_ERR_PERMISSION.
+ * Experimental). EAI_VENDOR_UNKNOWN (default on add), EAI_VENDOR_VERIFIED, and
+ * EAI_VENDOR_TRUSTED all pass unless vulnerability_known is set — so EAI_OK
+ * means no matched entry is explicitly refused, not that provenance has been
+ * affirmatively verified. Refuses any entry with EAI_VENDOR_BLOCKED,
+ * EAI_VENDOR_UNTRUSTED, or vulnerability_known == true, clearing
+ * integrity_verified on that entry and sc->all_verified before returning
+ * EAI_ERR_PERMISSION.
  *
  * @param sc    Initialized context. Must not be NULL.
  * @param name  Component name, non-empty, < EAI_SBOM_NAME_MAX chars.
- * @return EAI_OK if all matching entries pass; EAI_ERR_INVALID on invalid args/counts;
- *         EAI_ERR_NOT_FOUND if no entry matches name; EAI_ERR_PERMISSION if any
- *         matching entry is from a blocked or untrusted vendor.
+ * @return EAI_OK if all matching entries pass (including EAI_VENDOR_UNKNOWN,
+ *         EAI_VENDOR_VERIFIED, and EAI_VENDOR_TRUSTED);
+ *         EAI_ERR_INVALID on invalid args/counts;
+ *         EAI_ERR_NOT_FOUND if no entry matches name;
+ *         EAI_ERR_PERMISSION if any matching entry is BLOCKED, UNTRUSTED, or
+ *         has vulnerability_known == true.
  *
  * Example:
- *   eai_fw_sc_verify_component(&sc, "mod1");                                 // 0 (or 6 if blocked/untrusted)
+ *   eai_fw_sc_verify_component(&sc, "mod1");                                 // 0 (or 6 if refused)
  */
 eai_status_t eai_fw_sc_verify_component(eai_fw_supply_chain_t *sc, const char *name);
 
 /* Evaluate every SBOM slot directly so duplicate component names cannot shadow
- * an EAI_VENDOR_BLOCKED or EAI_VENDOR_UNTRUSTED entry.
+ * an EAI_VENDOR_BLOCKED, EAI_VENDOR_UNTRUSTED, or vulnerable entry.
+ *
+ * EAI_VENDOR_UNKNOWN (initial trust from add_component), EAI_VENDOR_VERIFIED,
+ * and EAI_VENDOR_TRUSTED all pass unless vulnerability_known is set; EAI_OK
+ * means no registered component is explicitly refused, not that every vendor
+ * has been affirmatively vouched for. Empty SBOMs fail closed (EAI_ERR_NOT_FOUND).
  *
  * @param sc  Initialized context. Must not be NULL.
- * @return EAI_OK if every slot passes (sets sc->all_verified = true);
+ * @return EAI_OK if count > 0 and all entries pass (including EAI_VENDOR_UNKNOWN,
+ *         sets sc->all_verified = true);
  *         EAI_ERR_INVALID if sc is NULL or counts are out of range;
- *         EAI_ERR_PERMISSION if any slot fails (sets sc->all_verified = false).
+ *         EAI_ERR_NOT_FOUND if sc->count == 0 (sets sc->all_verified = false);
+ *         EAI_ERR_PERMISSION if any slot is BLOCKED, UNTRUSTED, or vulnerable
+ *         (sets sc->all_verified = false).
  *
  * Example:
- *   eai_fw_sc_verify_all(&sc);                                               // 0 (or 6 if any rejected)
+ *   eai_fw_sc_verify_all(&sc);                                               // 0 (or 3 empty / 6 refused)
  */
 eai_status_t eai_fw_sc_verify_all(eai_fw_supply_chain_t *sc);
 
-/* Flag every SBOM entry matching name with a known vulnerability identifier.
+/* Flag every SBOM entry matching name with a known vulnerability identifier
+ * and clear integrity_verified / last_checked_ts and sc->all_verified so
+ * subsequent verify_* calls refuse vulnerable components with EAI_ERR_PERMISSION.
  *
  * @param sc       Initialized context. Must not be NULL.
  * @param name     Component name, non-empty, < EAI_SBOM_NAME_MAX chars.
