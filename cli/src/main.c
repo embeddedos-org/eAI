@@ -261,48 +261,60 @@ int main(int argc, char *argv[])
         return cmd_profile(argv[2]);
     }
     if (strcmp(cmd, "run") == 0) {
-        const char *profile_name = NULL;
-        const char *config_path  = NULL;
+        eai_config_t cfg;
+        eai_config_init(&cfg);
 
-        /* --profile NAME and --config FILE. A name or file that does not
-         * load stops here, as it does for `eai profile` and `eai config`,
-         * instead of running the agent on the default configuration. */
+        const char **config_paths = (const char **)calloc((size_t)argc, sizeof(const char *));
+        if (!config_paths) {
+            fprintf(stderr, "Error: out of memory\n");
+            eai_config_free(&cfg);
+            return 1;
+        }
+        int config_count = 0;
+
+        /* Validate and apply --profile occurrences in argv order so every bad
+         * profile stops immediately, while collecting --config paths to layer
+         * after the profile regardless of --config vs --profile flag order. */
         for (int i = 2; i < argc; i++) {
             int is_profile = strcmp(argv[i], "--profile") == 0;
             if (!is_profile && strcmp(argv[i], "--config") != 0)
                 continue;
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: %s needs a value\n", argv[i]);
-                return 1;
-            }
-            if (is_profile)
-                profile_name = argv[++i];
-            else
-                config_path = argv[++i];
-        }
-
-        eai_config_t cfg;
-        eai_config_init(&cfg);
-
-        /* Apply profile defaults first and layer --config overrides second so
-         * flag order does not cause eai_config_load_profile() to wipe the file. */
-        if (profile_name) {
-            eai_status_t st = eai_config_load_profile(&cfg, profile_name);
-            if (st != EAI_OK) {
-                fprintf(stderr, "Error: unknown profile '%s'\n", profile_name);
+                free(config_paths);
                 eai_config_free(&cfg);
                 return 1;
             }
+            const char *val = argv[++i];
+            if (is_profile) {
+                eai_status_t st = eai_config_load_profile(&cfg, val);
+                if (st != EAI_OK) {
+                    if (st == EAI_ERR_NOT_FOUND) {
+                        fprintf(stderr, "Error: unknown profile '%s'\n", val);
+                    } else {
+                        fprintf(stderr, "Error loading profile '%s': %s\n",
+                                val, eai_status_str(st));
+                    }
+                    free(config_paths);
+                    eai_config_free(&cfg);
+                    return 1;
+                }
+            } else {
+                config_paths[config_count++] = val;
+            }
         }
-        if (config_path) {
-            eai_status_t st = eai_config_load_file(&cfg, config_path);
+
+        for (int i = 0; i < config_count; i++) {
+            eai_status_t st = eai_config_load_file(&cfg, config_paths[i]);
             if (st != EAI_OK) {
                 fprintf(stderr, "Error loading config '%s': %s\n",
-                        config_path, eai_status_str(st));
+                        config_paths[i], eai_status_str(st));
+                free(config_paths);
                 eai_config_free(&cfg);
                 return 1;
             }
         }
+        free(config_paths);
 
         int rc = cmd_run(&cfg);
         eai_config_free(&cfg);
