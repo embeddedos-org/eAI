@@ -1359,8 +1359,13 @@ static void test_netsec_replace_cert_lifecycle(void)
     }
     if (eai_fw_netsec_open_session(&ns, "api.local", EAI_TLS_1_3, false) != EAI_ERR_PERMISSION ||
         eai_fw_netsec_pin_cert(&ns, "api.local") != EAI_OK ||
-        eai_fw_netsec_open_session(&ns, "api.local", EAI_TLS_1_3, false) != EAI_OK) {
-        FAIL("re-pinning workflow after replace_cert failed");
+        eai_fw_netsec_open_session(&ns, "api.local", EAI_TLS_1_3, false) != EAI_OK ||
+        eai_fw_netsec_open_session(&ns, "API.local", EAI_TLS_1_3, false) != EAI_OK ||
+        ns.session_count != 1 ||
+        eai_fw_netsec_close_session(&ns, "Api.Local") != EAI_OK ||
+        ns.sessions[0].active ||
+        eai_fw_netsec_close_session(&ns, "api.local") != EAI_ERR_NOT_FOUND) {
+        FAIL("re-pinning or case-insensitive session lifecycle after replace_cert failed");
         return;
     }
 

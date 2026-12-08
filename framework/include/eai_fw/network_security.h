@@ -245,15 +245,18 @@ eai_status_t eai_fw_netsec_check_cert(eai_fw_network_security_t *ns, const char 
  * locally recorded certificate status and pinning state for `endpoint`. All
  * certificate trust/validity failures are mapped onto EAI_ERR_PERMISSION here;
  * direct callers of eai_fw_netsec_check_cert() still receive the finer-grained code.
- * An already-active session for the same endpoint is refreshed in place rather than
- * consuming a second slot, and closed slots are reused before new ones are taken.
+ * An already-active session for the same endpoint (matched on the same ASCII
+ * case-insensitive RFC 4343 canonical form as certificate CNs) is refreshed in
+ * place rather than consuming a second slot, and closed slots are reused before
+ * new ones are taken.
  * NOTE: no peer certificate is presented to this API; enable_cert_pinning gates on
  * local registration and pinned == true only, and fingerprint is not compared
  * against peer material. Status per section 28: Experimental.
  *
  * @param ns        Initialized context. Must not be NULL.
  * @param endpoint  Endpoint name, non-empty, < EAI_NETSEC_CERT_CN_MAX chars. Matched
- *                  against certificate CNs ASCII case-insensitively (RFC 4343).
+ *                  ASCII case-insensitively (RFC 4343) against both certificate
+ *                  CNs and active session endpoints.
  * @param version   Negotiated TLS/DTLS version for this session.
  * @param mtls      True if mutual TLS was performed.
  * @return EAI_OK on success;
@@ -276,6 +279,10 @@ eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
                                          bool mtls);
 
 /* Close the active session for an endpoint, freeing its slot for reuse.
+ *
+ * Endpoints are matched ASCII case-insensitively (RFC 4343) using the same
+ * canonical form as certificate CNs and open_session(), so a session opened
+ * under one casing can be torn down under any casing.
  *
  * @param ns        Initialized context. Must not be NULL.
  * @param endpoint  Endpoint name. Must not be NULL.

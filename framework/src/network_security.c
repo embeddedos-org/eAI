@@ -68,6 +68,15 @@ static int find_cert_index(const eai_fw_network_security_t *ns, const char *cn) 
     return -1;
 }
 
+static int find_active_session_index(const eai_fw_network_security_t *ns, const char *endpoint) {
+    for (int i = 0; i < ns->session_count; i++) {
+        if (ns->sessions[i].active && cn_equals_ci(ns->sessions[i].endpoint, endpoint)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 eai_status_t eai_fw_netsec_init(eai_fw_network_security_t *ns, const eai_netsec_config_t *cfg) {
     if (!ns) return EAI_ERR_INVALID;
     memset(ns, 0, sizeof(*ns));
@@ -307,16 +316,15 @@ eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
     memcpy(ep_copy, endpoint, elen + 1);
 
     /* Refresh an existing active session for this endpoint instead of consuming another slot. */
-    for (int i = 0; i < ns->session_count; i++) {
-        eai_net_session_t *existing = &ns->sessions[i];
-        if (existing->active && strcmp(existing->endpoint, ep_copy) == 0) {
-            existing->tls_version = version;
-            existing->mutual_tls = mtls;
-            existing->last_activity_ts = netsec_now();
-            EAI_LOG_INFO(MOD, "refreshed active session to %s (%s, mTLS=%s)",
-                         ep_copy, tls_version_str(version), mtls ? "yes" : "no");
-            return EAI_OK;
-        }
+    int active_idx = find_active_session_index(ns, ep_copy);
+    if (active_idx >= 0) {
+        eai_net_session_t *existing = &ns->sessions[active_idx];
+        existing->tls_version = version;
+        existing->mutual_tls = mtls;
+        existing->last_activity_ts = netsec_now();
+        EAI_LOG_INFO(MOD, "refreshed active session to %s (%s, mTLS=%s)",
+                     existing->endpoint, tls_version_str(version), mtls ? "yes" : "no");
+        return EAI_OK;
     }
 
     int slot = -1;
@@ -349,14 +357,12 @@ eai_status_t eai_fw_netsec_close_session(eai_fw_network_security_t *ns, const ch
     if (!ns || !endpoint) return EAI_ERR_INVALID;
     if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
 
-    for (int i = 0; i < ns->session_count; i++) {
-        if (strcmp(ns->sessions[i].endpoint, endpoint) == 0 && ns->sessions[i].active) {
-            ns->sessions[i].active = false;
-            EAI_LOG_INFO(MOD, "closed session to %s", endpoint);
-            return EAI_OK;
-        }
-    }
-    return EAI_ERR_NOT_FOUND;
+    int idx = find_active_session_index(ns, endpoint);
+    if (idx < 0) return EAI_ERR_NOT_FOUND;
+
+    ns->sessions[idx].active = false;
+    EAI_LOG_INFO(MOD, "closed session to %s", ns->sessions[idx].endpoint);
+    return EAI_OK;
 }
 
 eai_status_t eai_fw_netsec_rotate_keys(eai_fw_network_security_t *ns) {
