@@ -1020,6 +1020,12 @@ static void test_opcua_refuses_unimplemented_read_and_write(void)
     snprintf(ep_url, sizeof(ep_url), "opc.tcp://127.0.0.1:%d", port);
     eai_kv_t bad_param = { .key = "endpoint", .value = NULL };
     eai_kv_t bad_timeout = { .key = "timeout_ms", .value = "0" };
+#ifndef _WIN32
+    /* Verify first failed connect() does not close fd 0 (guards .sock = SOCK_INVALID). */
+    int pre_fd0 = dup(0);
+    bool had_fd0 = (pre_fd0 >= 0);
+    if (had_fd0) close(pre_fd0);
+#endif
     if (eai_connector_opcua_ops.connect(&conn, &bad_param, 1) != EAI_ERR_INVALID ||
         conn.state != EAI_CONN_ERROR ||
         eai_connector_opcua_ops.connect(&conn, NULL, 1) != EAI_ERR_INVALID ||
@@ -1029,6 +1035,16 @@ static void test_opcua_refuses_unimplemented_read_and_write(void)
         FAIL("connect accepted malformed parameters or failed to set EAI_CONN_ERROR");
         goto join_srv;
     }
+#ifndef _WIN32
+    if (had_fd0) {
+        int post_fd0 = dup(0);
+        if (post_fd0 < 0) {
+            FAIL("first invalid opcua connect() closed fd 0");
+            goto join_srv;
+        }
+        close(post_fd0);
+    }
+#endif
 
     eai_kv_t param = { .key = "endpoint", .value = ep_url };
     if (eai_connector_opcua_ops.connect(&conn, &param, 1) != EAI_OK ||

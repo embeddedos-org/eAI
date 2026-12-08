@@ -9,17 +9,6 @@
 #include <stdint.h>
 #include <string.h>
 
-#if !defined(__STDC_NO_ATOMICS__) && !defined(_MSC_VER)
-#include <stdatomic.h>
-typedef atomic_int eai_test_stop_t;
-#define eai_test_stop_load(p) atomic_load((p))
-#define eai_test_stop_set(p) atomic_store((p), 1)
-#else
-typedef volatile int eai_test_stop_t;
-#define eai_test_stop_load(p) (*(p))
-#define eai_test_stop_set(p) (*(p) = 1)
-#endif
-
 #ifdef EAI_HAS_HOST_SOCKETS
 #ifdef _WIN32
 #include <winsock2.h>
@@ -62,6 +51,21 @@ static inline void eai_test_sleep_ms(int ms)
     tv.tv_usec = (ms % 1000) * 1000;
     select(0, NULL, NULL, NULL, &tv);
 }
+#endif
+
+#if !defined(__STDC_NO_ATOMICS__) && !defined(_MSC_VER)
+#include <stdatomic.h>
+typedef atomic_int eai_test_stop_t;
+#define eai_test_stop_load(p) atomic_load((p))
+#define eai_test_stop_set(p) atomic_store((p), 1)
+#elif defined(_MSC_VER) && defined(_WIN32)
+typedef volatile LONG eai_test_stop_t;
+#define eai_test_stop_load(p) (InterlockedCompareExchange((p), 0, 0) != 0)
+#define eai_test_stop_set(p) ((void)InterlockedExchange((p), 1))
+#else
+typedef volatile int eai_test_stop_t;
+#define eai_test_stop_load(p) (*(p))
+#define eai_test_stop_set(p) (*(p) = 1)
 #endif
 
 static inline int eai_test_thread_start(eai_test_thread_t *th,

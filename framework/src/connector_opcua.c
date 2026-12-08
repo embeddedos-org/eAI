@@ -92,6 +92,8 @@ typedef struct {
     uint32_t secure_channel_id;
 } opcua_ctx_t;
 
+/* Must initialize sock to SOCK_INVALID (not 0): opcua_connect() closes ctx->sock
+ * before parsing params, so zero-initialization on POSIX would close fd 0 (stdin). */
 static opcua_ctx_t g_opcua_ctx = { .sock = SOCK_INVALID };
 
 static int opcua_send_raw(opcua_ctx_t *ctx, const uint8_t *data, size_t len)
