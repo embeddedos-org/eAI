@@ -749,11 +749,13 @@ The CLI is the main entry point for interacting with EAI. It links all four libr
 | `eai version`         | Show version, variants, tools, protocols           |
 | `eai help`            | Show usage information                             |
 
+When both `--profile` and `--config` are passed to `eai run`, all `--profile` options are validated and applied in `argv` order first, and all `--config` files then layer on top in `argv` order — so `--config` overrides `--profile` regardless of flag position (and any invalid `--profile` or `--config` fails with exit `1`).
+
 ### How `eai run` Works
 
 ```
 1. Parse CLI flags (--profile, --config)
-2. Load configuration (eai_config_t)
+2. Apply --profile presets in argv order, then layer --config files on top (eai_config_t)
 3. Register built-in tools
 4. Check cfg.variant:
    ├── EAI_VARIANT_MIN:
