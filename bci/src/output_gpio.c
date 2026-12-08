@@ -4,6 +4,7 @@
 
 #include "eai_bci/output.h"
 #include "eai/log.h"
+#include "bci_internal.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -14,35 +15,51 @@ typedef struct {
     int num_pins;
 } gpio_ctx_t;
 
-static gpio_ctx_t g_gpio_ctx;
-
 static eai_status_t gpio_init(eai_bci_output_t *out, const eai_kv_t *params, int param_count)
 {
-    memset(&g_gpio_ctx, 0, sizeof(g_gpio_ctx));
-    g_gpio_ctx.num_pins = 4;
-    g_gpio_ctx.gpio_pins[0] = 17;
-    g_gpio_ctx.gpio_pins[1] = 18;
-    g_gpio_ctx.gpio_pins[2] = 27;
-    g_gpio_ctx.gpio_pins[3] = 22;
+    if (!out) return EAI_ERR_INVALID;
+    if (param_count < 0 || (param_count > 0 && !params)) return EAI_ERR_INVALID;
 
-    for (int i = 0; i < param_count && params; i++) {
-        if (strncmp(params[i].key, "gpio_", 5) == 0) {
-            int idx = atoi(params[i].key + 5);
-            if (idx >= 0 && idx < EAI_BCI_MAX_CLASSES) {
-                g_gpio_ctx.gpio_pins[idx] = atoi(params[i].value);
+    gpio_ctx_t *ctx = (gpio_ctx_t *)calloc(1, sizeof(gpio_ctx_t));
+    if (!ctx) return EAI_ERR_NOMEM;
+
+    ctx->num_pins = 4;
+    ctx->gpio_pins[0] = 17;
+    ctx->gpio_pins[1] = 18;
+    ctx->gpio_pins[2] = 27;
+    ctx->gpio_pins[3] = 22;
+
+    for (int i = 0; i < param_count; i++) {
+        if (!params[i].key || !params[i].value) {
+            free(ctx);
+            return EAI_ERR_INVALID;
+        }
+        if (strcmp(params[i].key, "num_pins") == 0) {
+            if (!bci_parse_int_range(params[i].value, 1, EAI_BCI_MAX_CLASSES, &ctx->num_pins)) {
+                free(ctx);
+                return EAI_ERR_INVALID;
             }
+        } else if (strncmp(params[i].key, "gpio_", 5) == 0) {
+            int idx = -1;
+            int pin = -1;
+            if (!bci_parse_int_range(params[i].key + 5, 0, EAI_BCI_MAX_CLASSES - 1, &idx) ||
+                !bci_parse_int_range(params[i].value, 0, 1023, &pin)) {
+                free(ctx);
+                return EAI_ERR_INVALID;
+            }
+            ctx->gpio_pins[idx] = pin;
         }
     }
 
-    out->ctx         = &g_gpio_ctx;
+    out->ctx         = ctx;
     out->initialized = true;
     return EAI_OK;
 }
 
 static eai_status_t gpio_execute(eai_bci_output_t *out, const eai_bci_intent_t *intent)
 {
+    if (!out || !out->ctx || !intent) return EAI_ERR_INVALID;
     gpio_ctx_t *ctx = (gpio_ctx_t *)out->ctx;
-    if (!ctx || !intent) return EAI_ERR_INVALID;
 
     int class_id = (int)intent->class_id;
     if (class_id < 0 || class_id >= ctx->num_pins)
@@ -60,8 +77,13 @@ static eai_status_t gpio_execute(eai_bci_output_t *out, const eai_bci_intent_t *
 
 static void gpio_shutdown(eai_bci_output_t *out)
 {
+    if (!out) return;
+    gpio_ctx_t *ctx = (gpio_ctx_t *)out->ctx;
+    if (ctx) {
+        free(ctx);
+        out->ctx = NULL;
+    }
     out->initialized = false;
-    out->ctx = NULL;
 }
 
 /* ========== Output Convenience Functions ========== */

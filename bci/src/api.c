@@ -87,6 +87,8 @@ EAI_BCI_EXPORT eai_bci_handle_t *eai_bci_create(const char *device_name,
     return h;
 
 fail:
+    if (h->has_output) eai_bci_output_shutdown(&h->output);
+    eai_bci_decoder_shutdown(&h->decoder);
     eai_bci_device_shutdown(&h->device);
     free(h);
     return NULL;

@@ -5,6 +5,7 @@
 
 #include "eai_bci/decoder.h"
 #include "eai_bci/signal.h"
+#include "bci_internal.h"
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
@@ -36,8 +37,6 @@ typedef struct {
     int spike_window;
 } snn_ctx_t;
 
-static snn_ctx_t g_snn_ctx;
-
 static void snn_init_weights(snn_ctx_t *ctx)
 {
     /* Simple deterministic weight initialization */
@@ -68,31 +67,43 @@ static float lif_step(float v, float input, float tau, float threshold,
 
 static eai_status_t snn_init(eai_bci_decoder_t *dec, const eai_kv_t *params, int param_count)
 {
-    memset(&g_snn_ctx, 0, sizeof(g_snn_ctx));
+    if (!dec) return EAI_ERR_INVALID;
+    if (param_count < 0 || (param_count > 0 && !params)) return EAI_ERR_INVALID;
 
-    g_snn_ctx.tau_mem     = 20.0f;
-    g_snn_ctx.v_threshold = 1.0f;
-    g_snn_ctx.v_reset     = 0.0f;
-    g_snn_ctx.dt          = 1.0f;
-    g_snn_ctx.num_hidden  = 16;
-    g_snn_ctx.num_output  = 4;
-    g_snn_ctx.num_inputs  = 4;
-    g_snn_ctx.window_size = 32;
-    g_snn_ctx.spike_window = 10;
+    snn_ctx_t *ctx = (snn_ctx_t *)calloc(1, sizeof(snn_ctx_t));
+    if (!ctx) return EAI_ERR_NOMEM;
 
-    for (int i = 0; i < param_count && params; i++) {
-        if (strcmp(params[i].key, "hidden") == 0)
-            g_snn_ctx.num_hidden = atoi(params[i].value);
-        else if (strcmp(params[i].key, "classes") == 0)
-            g_snn_ctx.num_output = atoi(params[i].value);
+    ctx->tau_mem      = 20.0f;
+    ctx->v_threshold  = 1.0f;
+    ctx->v_reset      = 0.0f;
+    ctx->dt           = 1.0f;
+    ctx->num_hidden   = 16;
+    ctx->num_output   = 4;
+    ctx->num_inputs   = 4;
+    ctx->window_size  = 32;
+    ctx->spike_window = 10;
+
+    for (int i = 0; i < param_count; i++) {
+        if (!params[i].key || !params[i].value) {
+            free(ctx);
+            return EAI_ERR_INVALID;
+        }
+        if (strcmp(params[i].key, "hidden") == 0) {
+            if (!bci_parse_int_range(params[i].value, 1, SNN_MAX_HIDDEN, &ctx->num_hidden)) {
+                free(ctx);
+                return EAI_ERR_INVALID;
+            }
+        } else if (strcmp(params[i].key, "classes") == 0) {
+            if (!bci_parse_int_range(params[i].value, 1, SNN_MAX_OUTPUT, &ctx->num_output)) {
+                free(ctx);
+                return EAI_ERR_INVALID;
+            }
+        }
     }
 
-    if (g_snn_ctx.num_hidden > SNN_MAX_HIDDEN) g_snn_ctx.num_hidden = SNN_MAX_HIDDEN;
-    if (g_snn_ctx.num_output > SNN_MAX_OUTPUT) g_snn_ctx.num_output = SNN_MAX_OUTPUT;
+    snn_init_weights(ctx);
 
-    snn_init_weights(&g_snn_ctx);
-
-    dec->ctx = &g_snn_ctx;
+    dec->ctx = ctx;
     dec->initialized = true;
     return EAI_OK;
 }
@@ -100,8 +111,8 @@ static eai_status_t snn_init(eai_bci_decoder_t *dec, const eai_kv_t *params, int
 static eai_status_t snn_decode(eai_bci_decoder_t *dec, const eai_bci_signal_t *signal,
                                 eai_bci_intent_t *intent)
 {
+    if (!dec || !dec->ctx || !signal || !intent) return EAI_ERR_INVALID;
     snn_ctx_t *ctx = (snn_ctx_t *)dec->ctx;
-    if (!ctx || !signal || !intent) return EAI_ERR_INVALID;
     if (signal->count < 4) return EAI_ERR_BCI_SIGNAL;
 
     /* Reset spike counters */
@@ -177,8 +188,8 @@ static eai_status_t snn_decode(eai_bci_decoder_t *dec, const eai_bci_signal_t *s
 
 static eai_status_t snn_reset(eai_bci_decoder_t *dec)
 {
+    if (!dec || !dec->ctx) return EAI_ERR_INVALID;
     snn_ctx_t *ctx = (snn_ctx_t *)dec->ctx;
-    if (!ctx) return EAI_ERR_INVALID;
     memset(ctx->hidden_v, 0, sizeof(ctx->hidden_v));
     memset(ctx->output_v, 0, sizeof(ctx->output_v));
     return EAI_OK;
@@ -186,8 +197,13 @@ static eai_status_t snn_reset(eai_bci_decoder_t *dec)
 
 static void snn_shutdown(eai_bci_decoder_t *dec)
 {
+    if (!dec) return;
+    snn_ctx_t *ctx = (snn_ctx_t *)dec->ctx;
+    if (ctx) {
+        free(ctx);
+        dec->ctx = NULL;
+    }
     dec->initialized = false;
-    dec->ctx = NULL;
 }
 
 const eai_bci_decoder_ops_t eai_bci_decoder_snn_ops = {
