@@ -373,6 +373,74 @@ cleanup:
     eai_tensor_destroy(&out);
 }
 
+/* ---- CPU kernel: LayerNorm, non-constant input ---- */
+
+/*
+ * test_cpu_layernorm above feeds a constant input, where the variance is zero
+ * and every candidate denominator drives the output to ~0, so it cannot tell
+ * sqrt(var + eps) apart from the (std + eps) form that issue #106 found in the
+ * Python reference. This test uses a near-constant input, where the two differ
+ * by more than an order of magnitude, and checks the kernel against a
+ * double-precision sqrt(var + eps) reference.
+ */
+static void test_cpu_layernorm_nonconstant(void)
+{
+    TEST(cpu_layernorm_nonconstant);
+    ensure_cpu_registered();
+
+    int64_t shape[] = {4};
+    eai_tensor_t in, out;
+    eai_tensor_create(&in, EAI_DTYPE_F32, shape, 1);
+    eai_tensor_create(&out, EAI_DTYPE_F32, shape, 1);
+
+    /* Near-constant: var ~ 5e-9, which is far below eps = 1e-5. */
+    const float input[4] = {1.0f, 1.0f, 1.0001f, 0.9999f};
+    float *fi = (float *)in.data;
+    for (int i = 0; i < 4; i++) fi[i] = input[i];
+
+    int in_idx[] = {0};
+    int out_idx[] = {1};
+    eai_op_t op = {
+        .type = EAI_OP_LAYERNORM, .input_count = 1, .output_count = 1,
+        .input_indices = in_idx, .output_indices = out_idx,
+    };
+    eai_tensor_t tensors[] = {in, out};
+    eai_compute_graph_t graph = { .ops = &op, .op_count = 1, .tensors = tensors, .tensor_count = 2 };
+
+    eai_status_t st = eai_accel_dispatch(&graph);
+    if (st != EAI_OK) { FAIL("dispatch failed"); goto cleanup; }
+
+    /* Reference, in double: the dispatcher passes eps = 1e-5, gamma/beta NULL. */
+    const double eps = 1e-5;
+    double mean = 0.0;
+    for (int i = 0; i < 4; i++) mean += (double)input[i];
+    mean /= 4.0;
+    double var = 0.0;
+    for (int i = 0; i < 4; i++) { double dv = (double)input[i] - mean; var += dv * dv; }
+    var /= 4.0;
+    const double inv_std = 1.0 / sqrt(var + eps);
+
+    float *fo = (float *)tensors[1].data;
+    double sum_sq = 0.0;
+    for (int i = 0; i < 4; i++) {
+        double want = ((double)input[i] - mean) * inv_std;
+        if (fabs((double)fo[i] - want) > 1e-3) { FAIL("output does not match sqrt(var + eps)"); goto cleanup; }
+        sum_sq += (double)fo[i] * (double)fo[i];
+    }
+
+    /*
+     * Scale check. With sqrt(var + eps) this is ~5e-4; with the (std + eps)
+     * denominator it is ~0.77, the same number issue #106 reports.
+     */
+    if (sum_sq / 4.0 >= 0.01) { FAIL("normalized scale matches (std + eps), not sqrt(var + eps)"); goto cleanup; }
+
+    PASS();
+
+cleanup:
+    eai_tensor_destroy(&in);
+    eai_tensor_destroy(&out);
+}
+
 /* ---- CPU kernel: Softmax numerical stability ---- */
 
 static void test_cpu_softmax_large_values(void)
@@ -1253,6 +1321,7 @@ int main(void)
     test_cpu_add();
     test_cpu_mul();
     test_cpu_layernorm();
+    test_cpu_layernorm_nonconstant();
     test_cpu_softmax_large_values();
     test_cpu_matmul_identity();
     test_cpu_can_handle_only_implemented_ops();
