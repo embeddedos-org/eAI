@@ -158,7 +158,10 @@ eai_status_t eai_fw_sc_verify_all(eai_fw_supply_chain_t *sc);
 
 /* Flag every SBOM entry matching name with a known vulnerability identifier
  * and clear integrity_verified / last_checked_ts and sc->all_verified so
- * subsequent verify_* calls refuse vulnerable components with EAI_ERR_PERMISSION.
+ * subsequent verify_* calls refuse that name with EAI_ERR_PERMISSION. This
+ * flag persists for the lifetime of the sc context (there is no un-flag or
+ * remove-component API, so adding a newer entry under the same name still fails
+ * verification); remediation requires re-initializing via eai_fw_sc_init().
  *
  * @param sc       Initialized context. Must not be NULL.
  * @param name     Component name, non-empty, < EAI_SBOM_NAME_MAX chars.

@@ -1008,7 +1008,7 @@ eai_fw_sc_add_component(&sbom,
 eai_fw_sc_set_vendor_trust(&sbom, "ggerganov", EAI_VENDOR_TRUSTED);
 eai_fw_sc_verify_all(&sbom);
 
-// Flag a known CVE (invalidates verification until remediated) and check licenses
+// Flag a known CVE (persists for the life of this context; re-init SBOM to remediate) and check licenses
 eai_fw_sc_flag_vulnerability(&sbom, "tflite-micro", "CVE-2026-0001");
 eai_fw_sc_license_compatible(&sbom, EAI_LICENSE_MIT);
 ```
