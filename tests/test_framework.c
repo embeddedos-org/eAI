@@ -1285,10 +1285,14 @@ static void test_sc_duplicate_name_blocked_vendor_not_shadowed(void)
         FAIL("verify_all allowed blocked-vendor component shadowed by duplicate name");
         return;
     }
+    /* Pre-set stale verified flags on the blocked slot and sc->all_verified to prove
+     * verify_component() itself clears them rather than relying on verify_all(). */
+    sc.components[1].integrity_verified = true;
+    sc.all_verified = true;
     if (eai_fw_sc_verify_component(&sc, "libcrypto") != EAI_ERR_PERMISSION ||
         sc.all_verified ||
         sc.components[1].integrity_verified) {
-        FAIL("verify_component missed duplicate-name blocked entry");
+        FAIL("verify_component missed duplicate-name blocked entry or failed to clear stale flags");
         return;
     }
 
@@ -1337,6 +1341,8 @@ static void test_sc_trust_downgrade_and_add_invalidate_verification(void)
         FAIL("blocking vendor left integrity_verified or all_verified stale");
         return;
     }
+    sc.components[0].integrity_verified = true;
+    sc.all_verified = true;
     if (eai_fw_sc_verify_component(&sc, "mod1") != EAI_ERR_PERMISSION ||
         sc.components[0].integrity_verified ||
         sc.all_verified) {
@@ -1344,10 +1350,14 @@ static void test_sc_trust_downgrade_and_add_invalidate_verification(void)
         return;
     }
 
-    /* Downgrading vendor-y to UNTRUSTED must also invalidate prior verification. */
+    /* Downgrading vendor-y to UNTRUSTED must clear integrity_verified and refuse verification. */
     if (eai_fw_sc_set_vendor_trust(&sc, "vendor-y", EAI_VENDOR_UNTRUSTED) != EAI_OK ||
-        sc.components[1].integrity_verified) {
-        FAIL("downgrading to UNTRUSTED left integrity_verified stale");
+        sc.components[1].integrity_verified ||
+        eai_fw_sc_verify_component(&sc, "mod2") != EAI_ERR_PERMISSION ||
+        sc.components[1].integrity_verified ||
+        eai_fw_sc_verify_all(&sc) != EAI_ERR_PERMISSION ||
+        sc.all_verified) {
+        FAIL("downgrading to UNTRUSTED left integrity_verified stale or passed verification");
         return;
     }
     PASS();
@@ -1370,12 +1380,22 @@ static void test_sc_validation_bounds_and_license(void)
     memset(long_vuln, 'v', sizeof(long_vuln) - 1);
     long_vuln[sizeof(long_vuln) - 1] = '\0';
 
+    /* Unterminated buffer of exact EAI_SBOM_HASH_MAX bytes must be rejected via bounded scan;
+     * terminated string of max length (EAI_SBOM_HASH_MAX - 1) must be accepted. */
+    char unterminated_hash[EAI_SBOM_HASH_MAX];
+    memset(unterminated_hash, 'a', sizeof(unterminated_hash));
+    char max_hash[EAI_SBOM_HASH_MAX];
+    memset(max_hash, 'b', sizeof(max_hash) - 1);
+    max_hash[sizeof(max_hash) - 1] = '\0';
+
     if (eai_fw_sc_init(&sc, "", "1.0") != EAI_ERR_INVALID ||
         eai_fw_sc_init(&sc, long_name, "1.0") != EAI_ERR_INVALID ||
         eai_fw_sc_add_component(&sc, "", "1.0", "v", "h", EAI_LICENSE_MIT) != EAI_ERR_INVALID ||
         eai_fw_sc_add_component(&sc, long_name, "1.0", "v", "h", EAI_LICENSE_MIT) != EAI_ERR_INVALID ||
         eai_fw_sc_add_component(&sc, "a", "", "v", "h", EAI_LICENSE_MIT) != EAI_ERR_INVALID ||
         eai_fw_sc_add_component(&sc, "a", "1.0", "", "h", EAI_LICENSE_MIT) != EAI_ERR_INVALID ||
+        eai_fw_sc_add_component(&sc, "a", "1.0", "v", "", EAI_LICENSE_MIT) != EAI_ERR_INVALID ||
+        eai_fw_sc_add_component(&sc, "a", "1.0", "v", unterminated_hash, EAI_LICENSE_MIT) != EAI_ERR_INVALID ||
         eai_fw_sc_add_component(&sc, "a", "1.0", "v", "h", (eai_license_type_t)99) != EAI_ERR_INVALID ||
         eai_fw_sc_set_vendor_trust(&sc, "missing", EAI_VENDOR_TRUSTED) != EAI_ERR_NOT_FOUND ||
         eai_fw_sc_set_vendor_trust(&sc, "v", (eai_vendor_trust_t)99) != EAI_ERR_INVALID) {
@@ -1383,8 +1403,9 @@ static void test_sc_validation_bounds_and_license(void)
         return;
     }
 
-    if (eai_fw_sc_add_component(&sc, "gpl-dep", "1.0", "open", "sha256:1",
+    if (eai_fw_sc_add_component(&sc, "gpl-dep", "1.0", "open", max_hash,
                                 EAI_LICENSE_GPL_3_0) != EAI_OK ||
+        strlen(sc.components[0].hash) != EAI_SBOM_HASH_MAX - 1 ||
         eai_fw_sc_flag_vulnerability(&sc, "gpl-dep", long_vuln) != EAI_ERR_INVALID ||
         eai_fw_sc_flag_vulnerability(&sc, "gpl-dep", "") != EAI_ERR_INVALID ||
         eai_fw_sc_license_compatible(&sc, EAI_LICENSE_MIT) ||

@@ -55,51 +55,137 @@ typedef struct {
 } eai_fw_supply_chain_t;
 
 /* Initialize an SBOM supply-chain tracking context.
- * Must be called before any other eai_fw_sc_* function.
- * Returns EAI_ERR_INVALID for NULL, empty, or oversized project_name/version. */
+ *
+ * Caller-allocated context with no internal locking; not thread-safe. Must be
+ * called before any other eai_fw_sc_* function.
+ *
+ * @param sc               Caller-allocated context. Must not be NULL.
+ * @param project_name     Project name, non-empty, < EAI_SBOM_NAME_MAX chars.
+ * @param project_version  Project version, non-empty, < EAI_SBOM_VERSION_MAX chars.
+ * @return EAI_OK on success; EAI_ERR_INVALID for NULL/empty/oversized inputs.
+ *
+ * Example:
+ *   eai_fw_sc_init(&sc, "app", "1.0.0");                                    // 0
+ */
 eai_status_t eai_fw_sc_init(eai_fw_supply_chain_t *sc, const char *project_name,
                              const char *project_version);
 
 /* Append a component entry with initial trust EAI_VENDOR_UNKNOWN and clear
- * sc->all_verified. Rejects NULL/empty/oversized inputs, invalid license enum,
- * or corrupted sc->count with EAI_ERR_INVALID, and full tables (>=
- * EAI_SBOM_MAX_COMPONENTS) with EAI_ERR_NOMEM. */
+ * sc->all_verified.
+ *
+ * @param sc       Initialized context. Must not be NULL.
+ * @param name     Component name, non-empty, < EAI_SBOM_NAME_MAX chars.
+ * @param version  Version string, non-empty, < EAI_SBOM_VERSION_MAX chars.
+ * @param vendor   Vendor name, non-empty, < EAI_SBOM_VENDOR_MAX chars.
+ * @param hash     Optional hash token (NULL allowed; if non-NULL must be
+ *                 non-empty and < EAI_SBOM_HASH_MAX chars).
+ * @param license  SPDX/license enum value in [EAI_LICENSE_MIT, EAI_LICENSE_UNKNOWN].
+ * @return EAI_OK on success; EAI_ERR_INVALID on invalid args/counts/enum;
+ *         EAI_ERR_NOMEM when EAI_SBOM_MAX_COMPONENTS entries are already held.
+ *
+ * Example:
+ *   eai_fw_sc_add_component(&sc, "mod1", "1.0", "vendor-x",
+ *                           "sha256:ccc", EAI_LICENSE_MIT);                  // 0
+ */
 eai_status_t eai_fw_sc_add_component(eai_fw_supply_chain_t *sc, const char *name,
                                       const char *version, const char *vendor,
                                       const char *hash, eai_license_type_t license);
 
-/* Update vendor_trust for all components belonging to vendor. Downgrading to
- * EAI_VENDOR_BLOCKED / EAI_VENDOR_UNTRUSTED (or from TRUSTED/VERIFIED back to
- * UNKNOWN) invalidates integrity_verified on affected entries and clears
- * sc->all_verified. Returns EAI_ERR_NOT_FOUND if no component matches vendor. */
+/* Update vendor_trust for every component belonging to vendor.
+ *
+ * Downgrading to EAI_VENDOR_BLOCKED / EAI_VENDOR_UNTRUSTED (or from
+ * VERIFIED/TRUSTED back to UNKNOWN) clears integrity_verified and
+ * last_checked_ts on affected entries and resets sc->all_verified to false.
+ *
+ * @param sc      Initialized context. Must not be NULL.
+ * @param vendor  Vendor name, non-empty, < EAI_SBOM_VENDOR_MAX chars.
+ * @param trust   Trust enum value in [EAI_VENDOR_VERIFIED, EAI_VENDOR_BLOCKED].
+ * @return EAI_OK on success; EAI_ERR_INVALID on invalid args/counts/enum;
+ *         EAI_ERR_NOT_FOUND if no component carries vendor.
+ *
+ * Example:
+ *   eai_fw_sc_set_vendor_trust(&sc, "vendor-x", EAI_VENDOR_TRUSTED);         // 0
+ */
 eai_status_t eai_fw_sc_set_vendor_trust(eai_fw_supply_chain_t *sc, const char *vendor,
                                          eai_vendor_trust_t trust);
 
-/* Evaluate local vendor-trust status for every SBOM entry matching name
- * (bookkeeping only: does not compute cryptographic hashes; Section 28 status:
- * Experimental). If any matching entry belongs to EAI_VENDOR_BLOCKED, clears
- * integrity_verified on that entry and sc->all_verified and returns
- * EAI_ERR_PERMISSION. */
+/* Evaluate local vendor-trust status for every SBOM entry matching name.
+ *
+ * Bookkeeping only: does not compute cryptographic hashes (Section 28 status:
+ * Experimental). Refuses any entry with EAI_VENDOR_BLOCKED or
+ * EAI_VENDOR_UNTRUSTED, clearing integrity_verified on that entry and
+ * sc->all_verified before returning EAI_ERR_PERMISSION.
+ *
+ * @param sc    Initialized context. Must not be NULL.
+ * @param name  Component name, non-empty, < EAI_SBOM_NAME_MAX chars.
+ * @return EAI_OK if all matching entries pass; EAI_ERR_INVALID on invalid args/counts;
+ *         EAI_ERR_NOT_FOUND if no entry matches name; EAI_ERR_PERMISSION if any
+ *         matching entry is from a blocked or untrusted vendor.
+ *
+ * Example:
+ *   eai_fw_sc_verify_component(&sc, "mod1");                                 // 0 (or 6 if blocked/untrusted)
+ */
 eai_status_t eai_fw_sc_verify_component(eai_fw_supply_chain_t *sc, const char *name);
 
-/* Evaluate every SBOM slot directly (so duplicate component names cannot shadow
- * an EAI_VENDOR_BLOCKED entry). Sets sc->all_verified to true only when all slots
- * pass; returns EAI_ERR_PERMISSION otherwise. */
+/* Evaluate every SBOM slot directly so duplicate component names cannot shadow
+ * an EAI_VENDOR_BLOCKED or EAI_VENDOR_UNTRUSTED entry.
+ *
+ * @param sc  Initialized context. Must not be NULL.
+ * @return EAI_OK if every slot passes (sets sc->all_verified = true);
+ *         EAI_ERR_INVALID if sc is NULL or counts are out of range;
+ *         EAI_ERR_PERMISSION if any slot fails (sets sc->all_verified = false).
+ *
+ * Example:
+ *   eai_fw_sc_verify_all(&sc);                                               // 0 (or 6 if any rejected)
+ */
 eai_status_t eai_fw_sc_verify_all(eai_fw_supply_chain_t *sc);
 
-/* Flag all SBOM entries matching name with vuln_id (< 32 chars). */
+/* Flag every SBOM entry matching name with a known vulnerability identifier.
+ *
+ * @param sc       Initialized context. Must not be NULL.
+ * @param name     Component name, non-empty, < EAI_SBOM_NAME_MAX chars.
+ * @param vuln_id  Vulnerability ID, non-empty, < 32 chars.
+ * @return EAI_OK on success; EAI_ERR_INVALID on invalid args/counts;
+ *         EAI_ERR_NOT_FOUND if no entry matches name.
+ *
+ * Example:
+ *   eai_fw_sc_flag_vulnerability(&sc, "libcrypto", "CVE-2026-0001");         // 0
+ */
 eai_status_t eai_fw_sc_flag_vulnerability(eai_fw_supply_chain_t *sc, const char *name,
                                            const char *vuln_id);
 
-/* Count components with the given trust level (returns 0 on invalid inputs). */
+/* Count components carrying the specified vendor_trust level.
+ *
+ * @param sc     Initialized context. May be NULL.
+ * @param trust  Trust enum value in [EAI_VENDOR_VERIFIED, EAI_VENDOR_BLOCKED].
+ * @return Matching component count, or 0 if sc is NULL, counts are out of range,
+ *         or trust is invalid.
+ *
+ * Example:
+ *   eai_fw_sc_count_by_trust(&sc, EAI_VENDOR_UNKNOWN);                       // 1
+ */
 int          eai_fw_sc_count_by_trust(const eai_fw_supply_chain_t *sc, eai_vendor_trust_t trust);
 
-/* Check whether all SBOM component licenses are compatible with project_license
- * (refuses GPL-3.0 dependencies for MIT, BSD-3, and Proprietary projects). */
+/* Check whether all component licenses are compatible with project_license
+ * (refuses GPL-3.0 dependencies for MIT, BSD-3, and Proprietary projects).
+ *
+ * @param sc               Initialized context. May be NULL.
+ * @param project_license  Target project license enum value.
+ * @return true if compatible; false on GPL-3.0 conflict or invalid args/counts/enum.
+ *
+ * Example:
+ *   eai_fw_sc_license_compatible(&sc, EAI_LICENSE_MIT);                      // false if GPL-3.0 present
+ */
 bool         eai_fw_sc_license_compatible(const eai_fw_supply_chain_t *sc,
                                            eai_license_type_t project_license);
 
-/* Print the SBOM summary table for an initialized sc to stdout. */
+/* Print the SBOM summary table for an initialized context to stdout.
+ *
+ * @param sc  Initialized context. May be NULL (no-op on NULL or invalid counts).
+ *
+ * Example:
+ *   eai_fw_sc_report(&sc);
+ */
 void         eai_fw_sc_report(const eai_fw_supply_chain_t *sc);
 
 #endif /* EAI_FW_SUPPLY_CHAIN_H */

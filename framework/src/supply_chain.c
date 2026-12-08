@@ -27,21 +27,23 @@ static bool sc_license_valid(eai_license_type_t license) {
     return license >= EAI_LICENSE_MIT && license <= EAI_LICENSE_UNKNOWN;
 }
 
-static bool sc_valid_str(const char *s, size_t max_buf, bool allow_empty, size_t *len_out) {
-    if (!s) return false;
-    if (!allow_empty && s[0] == '\0') return false;
-    size_t len = strlen(s);
-    if (len >= max_buf) return false;
-    if (len_out) *len_out = len;
+static bool sc_valid_str(const char *s, size_t max_buf, size_t *len_out) {
+    if (!s || s[0] == '\0') return false;
+    const char *nul = (const char *)memchr(s, '\0', max_buf);
+    if (!nul) return false;
+    if (len_out) *len_out = (size_t)(nul - s);
     return true;
 }
 
 static eai_status_t verify_slot(eai_sbom_component_t *c, uint64_t now) {
-    if (c->vendor_trust == EAI_VENDOR_BLOCKED) {
+    if (c->vendor_trust == EAI_VENDOR_BLOCKED ||
+        c->vendor_trust == EAI_VENDOR_UNTRUSTED) {
         c->integrity_verified = false;
         c->last_checked_ts = now;
-        EAI_LOG_ERROR(MOD, "component '%s' (%s) from blocked vendor '%s'",
-                      c->name, c->version, c->vendor);
+        EAI_LOG_ERROR(MOD, "component '%s' (%s) rejected (%s vendor '%s')",
+                      c->name, c->version,
+                      c->vendor_trust == EAI_VENDOR_BLOCKED ? "blocked" : "untrusted",
+                      c->vendor);
         return EAI_ERR_PERMISSION;
     }
     c->integrity_verified = true;
@@ -77,8 +79,8 @@ eai_status_t eai_fw_sc_init(eai_fw_supply_chain_t *sc, const char *project_name,
                              const char *project_version) {
     size_t name_len = 0, ver_len = 0;
     if (!sc ||
-        !sc_valid_str(project_name, EAI_SBOM_NAME_MAX, false, &name_len) ||
-        !sc_valid_str(project_version, EAI_SBOM_VERSION_MAX, false, &ver_len)) {
+        !sc_valid_str(project_name, EAI_SBOM_NAME_MAX, &name_len) ||
+        !sc_valid_str(project_version, EAI_SBOM_VERSION_MAX, &ver_len)) {
         return EAI_ERR_INVALID;
     }
 
@@ -103,12 +105,12 @@ eai_status_t eai_fw_sc_add_component(eai_fw_supply_chain_t *sc, const char *name
         return EAI_ERR_INVALID;
     }
     size_t name_len = 0, ver_len = 0, vendor_len = 0, hash_len = 0;
-    if (!sc_valid_str(name, EAI_SBOM_NAME_MAX, false, &name_len) ||
-        !sc_valid_str(version, EAI_SBOM_VERSION_MAX, false, &ver_len) ||
-        !sc_valid_str(vendor, EAI_SBOM_VENDOR_MAX, false, &vendor_len)) {
+    if (!sc_valid_str(name, EAI_SBOM_NAME_MAX, &name_len) ||
+        !sc_valid_str(version, EAI_SBOM_VERSION_MAX, &ver_len) ||
+        !sc_valid_str(vendor, EAI_SBOM_VENDOR_MAX, &vendor_len)) {
         return EAI_ERR_INVALID;
     }
-    if (hash && !sc_valid_str(hash, EAI_SBOM_HASH_MAX, true, &hash_len)) {
+    if (hash && !sc_valid_str(hash, EAI_SBOM_HASH_MAX, &hash_len)) {
         return EAI_ERR_INVALID;
     }
     if (sc->count >= EAI_SBOM_MAX_COMPONENTS) return EAI_ERR_NOMEM;
@@ -134,7 +136,7 @@ eai_status_t eai_fw_sc_set_vendor_trust(eai_fw_supply_chain_t *sc, const char *v
     if (!sc || !sc_counts_valid(sc) || !sc_trust_valid(trust)) {
         return EAI_ERR_INVALID;
     }
-    if (!sc_valid_str(vendor, EAI_SBOM_VENDOR_MAX, false, NULL)) {
+    if (!sc_valid_str(vendor, EAI_SBOM_VENDOR_MAX, NULL)) {
         return EAI_ERR_INVALID;
     }
 
@@ -162,7 +164,7 @@ eai_status_t eai_fw_sc_set_vendor_trust(eai_fw_supply_chain_t *sc, const char *v
 
 eai_status_t eai_fw_sc_verify_component(eai_fw_supply_chain_t *sc, const char *name) {
     if (!sc || !sc_counts_valid(sc) ||
-        !sc_valid_str(name, EAI_SBOM_NAME_MAX, false, NULL)) {
+        !sc_valid_str(name, EAI_SBOM_NAME_MAX, NULL)) {
         return EAI_ERR_INVALID;
     }
 
@@ -206,8 +208,8 @@ eai_status_t eai_fw_sc_flag_vulnerability(eai_fw_supply_chain_t *sc, const char 
                                            const char *vuln_id) {
     size_t vlen = 0;
     if (!sc || !sc_counts_valid(sc) ||
-        !sc_valid_str(name, EAI_SBOM_NAME_MAX, false, NULL) ||
-        !sc_valid_str(vuln_id, sizeof(sc->components[0].vulnerability_id), false, &vlen)) {
+        !sc_valid_str(name, EAI_SBOM_NAME_MAX, NULL) ||
+        !sc_valid_str(vuln_id, sizeof(sc->components[0].vulnerability_id), &vlen)) {
         return EAI_ERR_INVALID;
     }
 
