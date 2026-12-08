@@ -119,6 +119,7 @@ eai_status_t eai_fw_netsec_init(eai_fw_network_security_t *ns, const eai_netsec_
  *
  * @param ns           Initialized context. Must not be NULL.
  * @param cn           Common name, non-empty, < EAI_NETSEC_CERT_CN_MAX chars.
+ *                     Matched ASCII case-insensitively (RFC 4343).
  * @param fingerprint  Fingerprint, non-empty, < EAI_NETSEC_HASH_MAX chars.
  * @param not_before   Start of validity (Unix seconds), <= not_after.
  * @param not_after    End of validity (Unix seconds).
@@ -140,6 +141,43 @@ eai_status_t eai_fw_netsec_add_cert(eai_fw_network_security_t *ns,
                                      uint64_t not_before, uint64_t not_after,
                                      bool is_ca);
 
+/* Replace an existing registered certificate in place (same slot index).
+ *
+ * Updates the fingerprint, validity window and CA flag for `cn`, recomputes
+ * `status` against the current time, and clears `pinned` so rotated key material
+ * must be re-pinned deliberately via eai_fw_netsec_pin_cert(). A revoked
+ * certificate (`EAI_CERT_REVOKED`) cannot be re-activated with an equivalent
+ * `fingerprint` (returns EAI_ERR_PERMISSION; comparisons fold ASCII case and
+ * ignore `:`, `-`, and whitespace so variants such as `ab:cd:ef` and `ABCDEF`
+ * still match); rotating it requires a different fingerprint. Existing open
+ * sessions are not disturbed or re-validated; the replacement takes effect on
+ * subsequent eai_fw_netsec_check_cert() and eai_fw_netsec_open_session() calls.
+ *
+ * @param ns           Initialized context. Must not be NULL.
+ * @param cn           Common name of an existing certificate, non-empty,
+ *                     < EAI_NETSEC_CERT_CN_MAX chars (matched ASCII case-insensitively).
+ * @param fingerprint  New fingerprint, non-empty, < EAI_NETSEC_HASH_MAX chars.
+ * @param not_before   Start of validity (Unix seconds), <= not_after.
+ * @param not_after    End of validity (Unix seconds).
+ * @param is_ca        True to record the replacement certificate as a CA.
+ * @return EAI_OK on success;
+ *         EAI_ERR_INVALID for a NULL/empty/oversized argument, an inverted window
+ *         (not_before > not_after), or a context whose counts are out of range;
+ *         EAI_ERR_NOT_FOUND if no certificate carries `cn`;
+ *         EAI_ERR_PERMISSION if the stored certificate for `cn` is revoked and
+ *         `fingerprint` matches the revoked fingerprint.
+ *
+ * Example:
+ *   eai_fw_netsec_replace_cert(&ns, "api.example.com", "EF:01",
+ *                              now - 60, now + 86400*30, false);              // 0
+ *   eai_fw_netsec_replace_cert(&ns, "missing.example.com", "EF:01",
+ *                              now, now + 86400, false);                      // 3
+ */
+eai_status_t eai_fw_netsec_replace_cert(eai_fw_network_security_t *ns,
+                                          const char *cn, const char *fingerprint,
+                                          uint64_t not_before, uint64_t not_after,
+                                          bool is_ca);
+
 /* Mark a registered certificate as pinned.
  *
  * When config.enable_cert_pinning is set, eai_fw_netsec_open_session() refuses any
@@ -158,9 +196,14 @@ eai_status_t eai_fw_netsec_pin_cert(eai_fw_network_security_t *ns, const char *c
 
 /* Mark a registered certificate as revoked.
  *
- * Revocation is permanent for the lifetime of the context: there is no un-revoke
- * and no replacement operation (see the repository issue tracker for the
- * certificate-replacement discussion). Existing sessions are not torn down; the
+ * Revocation binds to the normalized fingerprint token (ASCII case-folded with
+ * `:`, `-`, and whitespace ignored) under the ASCII case-insensitive subject CN
+ * (RFC 4343): a revoked CN cannot be re-registered under another casing
+ * (eai_fw_netsec_add_cert() returns EAI_ERR_INVALID), check/open reject every
+ * casing with EAI_ERR_PERMISSION, and eai_fw_netsec_replace_cert() may rotate it
+ * only with a different fingerprint (which clears `pinned`, so the caller must
+ * re-pin explicitly); attempting to replace it with an equivalent fingerprint is
+ * refused with EAI_ERR_PERMISSION. Existing sessions are not torn down; the
  * revocation takes effect on the next check or open.
  *
  * @param ns  Initialized context. Must not be NULL.
@@ -202,15 +245,18 @@ eai_status_t eai_fw_netsec_check_cert(eai_fw_network_security_t *ns, const char 
  * locally recorded certificate status and pinning state for `endpoint`. All
  * certificate trust/validity failures are mapped onto EAI_ERR_PERMISSION here;
  * direct callers of eai_fw_netsec_check_cert() still receive the finer-grained code.
- * An already-active session for the same endpoint is refreshed in place rather than
- * consuming a second slot, and closed slots are reused before new ones are taken.
+ * An already-active session for the same endpoint (matched on the same ASCII
+ * case-insensitive RFC 4343 canonical form as certificate CNs) is refreshed in
+ * place rather than consuming a second slot, and closed slots are reused before
+ * new ones are taken.
  * NOTE: no peer certificate is presented to this API; enable_cert_pinning gates on
  * local registration and pinned == true only, and fingerprint is not compared
  * against peer material. Status per section 28: Experimental.
  *
  * @param ns        Initialized context. Must not be NULL.
  * @param endpoint  Endpoint name, non-empty, < EAI_NETSEC_CERT_CN_MAX chars. Matched
- *                  against certificate CNs exactly and case-sensitively.
+ *                  ASCII case-insensitively (RFC 4343) against both certificate
+ *                  CNs and active session endpoints.
  * @param version   Negotiated TLS/DTLS version for this session.
  * @param mtls      True if mutual TLS was performed.
  * @return EAI_OK on success;
@@ -233,6 +279,10 @@ eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
                                          bool mtls);
 
 /* Close the active session for an endpoint, freeing its slot for reuse.
+ *
+ * Endpoints are matched ASCII case-insensitively (RFC 4343) using the same
+ * canonical form as certificate CNs and open_session(), so a session opened
+ * under one casing can be torn down under any casing.
  *
  * @param ns        Initialized context. Must not be NULL.
  * @param endpoint  Endpoint name. Must not be NULL.
