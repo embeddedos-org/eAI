@@ -13,34 +13,56 @@
 /* Bare-metal target: no host socket APIs (BSD sockets / Winsock).
  * The connector still registers, but every op reports UNSUPPORTED
  * so the framework links and runs without network support. */
-static eai_status_t opcua_unsupported(eai_fw_connector_t *conn,
-                                const eai_kv_t *params, int param_count)
+static eai_status_t opcua_connect_stub(eai_fw_connector_t *conn,
+                                       const eai_kv_t *params, int param_count)
+{
+    (void)conn; (void)params; (void)param_count;
+    return EAI_ERR_UNSUPPORTED;
+}
+
+static eai_status_t opcua_disconnect_stub(eai_fw_connector_t *conn)
 {
     (void)conn;
-    (void)params;
-    (void)param_count;
+    return EAI_ERR_UNSUPPORTED;
+}
+
+static eai_status_t opcua_read_stub(eai_fw_connector_t *conn, const char *node_id,
+                                    void *buf, size_t buf_size, size_t *bytes_read)
+{
+    (void)conn; (void)node_id; (void)buf; (void)buf_size;
+    if (bytes_read) *bytes_read = 0;
+    return EAI_ERR_UNSUPPORTED;
+}
+
+static eai_status_t opcua_write_stub(eai_fw_connector_t *conn, const char *node_id,
+                                     const void *data, size_t data_len)
+{
+    (void)conn; (void)node_id; (void)data; (void)data_len;
     return EAI_ERR_UNSUPPORTED;
 }
 
 const eai_connector_ops_t eai_connector_opcua_ops = {
     .name = "opcua",
     .type = EAI_CONN_OPCUA,
-    .connect = opcua_unsupported,
-    .disconnect = opcua_unsupported,
-    .read = opcua_unsupported,
-    .write = opcua_unsupported,
+    .connect = opcua_connect_stub,
+    .disconnect = opcua_disconnect_stub,
+    .read = opcua_read_stub,
+    .write = opcua_write_stub,
     .subscribe = NULL,
 };
 #else
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
+#endif
 typedef SOCKET sock_t;
 #define SOCK_INVALID INVALID_SOCKET
 #define sock_close closesocket
 #else
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -53,21 +75,26 @@ typedef int sock_t;
 #define LOG_MOD "conn-opcua"
 
 /* OPC-UA Binary Protocol message types */
-#define OPCUA_MSG_HEL  0x48454C /* "HEL" */
-#define OPCUA_MSG_ACK  0x41434B /* "ACK" */
-#define OPCUA_MSG_MSG  0x4D5347 /* "MSG" */
+#define OPCUA_MSG_HEL             0x48454C /* "HEL" */
+#define OPCUA_MSG_ACK             0x41434B /* "ACK" */
+#define OPCUA_MSG_MSG             0x4D5347 /* "MSG" */
+#define OPCUA_ACK_MSG_LEN         28u
+#define OPCUA_DEFAULT_TIMEOUT_MS  5000
 
 typedef struct {
-    char endpoint[256];
-    char host[128];
-    int  port;
-    bool connected;
-    sock_t sock;
+    char     endpoint[256];
+    char     host[128];
+    int      port;
+    int      timeout_ms;
+    bool     connected;
+    sock_t   sock;
     uint32_t request_id;
     uint32_t secure_channel_id;
 } opcua_ctx_t;
 
-static opcua_ctx_t g_opcua_ctx;
+/* Must initialize sock to SOCK_INVALID (not 0): opcua_connect() closes ctx->sock
+ * before parsing params, so zero-initialization on POSIX would close fd 0 (stdin). */
+static opcua_ctx_t g_opcua_ctx = { .sock = SOCK_INVALID };
 
 static int opcua_send_raw(opcua_ctx_t *ctx, const uint8_t *data, size_t len)
 {
@@ -170,12 +197,14 @@ static int opcua_handshake(opcua_ctx_t *ctx)
     }
 
     uint32_t ack_len = read_le32(&ack_hdr[4]);
-    if (ack_len > 8) {
-        uint8_t ack_body[256];
-        uint32_t remaining = ack_len - 8;
-        if (remaining > sizeof(ack_body)) remaining = sizeof(ack_body);
-        opcua_recv_raw(ctx, ack_body, remaining);
+    if (ack_len != OPCUA_ACK_MSG_LEN) { /* OPC-UA ACK is a fixed 28-byte message */
+        EAI_LOG_ERROR(LOG_MOD, "invalid ACK length %u (expected %u)",
+                      (unsigned)ack_len, (unsigned)OPCUA_ACK_MSG_LEN);
+        return -1;
     }
+    uint8_t ack_body[OPCUA_ACK_MSG_LEN - 8];
+    if (opcua_recv_raw(ctx, ack_body, sizeof(ack_body)) != 0)
+        return -1;
 
     return 0;
 }
@@ -183,17 +212,67 @@ static int opcua_handshake(opcua_ctx_t *ctx)
 static eai_status_t opcua_connect(eai_fw_connector_t *conn,
                                    const eai_kv_t *params, int param_count)
 {
-    opcua_ctx_t *ctx = &g_opcua_ctx;
-    memset(ctx, 0, sizeof(*ctx));
-    ctx->sock = SOCK_INVALID;
-    strncpy(ctx->endpoint, "opc.tcp://localhost:4840", sizeof(ctx->endpoint) - 1);
+    if (!conn) return EAI_ERR_INVALID;
 
-    for (int i = 0; i < param_count; i++) {
-        if (strcmp(params[i].key, "endpoint") == 0)
-            strncpy(ctx->endpoint, params[i].value, sizeof(ctx->endpoint) - 1);
+    /* Tear down any active session before validating so EAI_CONN_ERROR
+     * always means the connector is disconnected. */
+    opcua_ctx_t *ctx = &g_opcua_ctx;
+    if (ctx->sock != SOCK_INVALID) {
+        sock_close(ctx->sock);
+        ctx->sock = SOCK_INVALID;
+    }
+    ctx->connected = false;
+
+    if (param_count < 0 || (param_count > 0 && !params)) {
+        conn->state = EAI_CONN_ERROR;
+        return EAI_ERR_INVALID;
     }
 
-    parse_opcua_endpoint(ctx->endpoint, ctx->host, sizeof(ctx->host), &ctx->port);
+    char endpoint[sizeof(((opcua_ctx_t *)0)->endpoint)];
+    snprintf(endpoint, sizeof(endpoint), "opc.tcp://localhost:4840");
+    int timeout_ms = OPCUA_DEFAULT_TIMEOUT_MS;
+
+    for (int i = 0; i < param_count; i++) {
+        if (!params[i].key) {
+            conn->state = EAI_CONN_ERROR;
+            return EAI_ERR_INVALID;
+        }
+        if (strcmp(params[i].key, "endpoint") == 0) {
+            if (!params[i].value || params[i].value[0] == '\0' ||
+                strlen(params[i].value) >= sizeof(endpoint)) {
+                conn->state = EAI_CONN_ERROR;
+                return EAI_ERR_INVALID;
+            }
+            snprintf(endpoint, sizeof(endpoint), "%s", params[i].value);
+        } else if (strcmp(params[i].key, "timeout_ms") == 0) {
+            if (!params[i].value || params[i].value[0] == '\0') {
+                conn->state = EAI_CONN_ERROR;
+                return EAI_ERR_INVALID;
+            }
+            char *end = NULL;
+            long t = strtol(params[i].value, &end, 10);
+            if (!end || *end != '\0' || t <= 0 || t > 3600000L) {
+                conn->state = EAI_CONN_ERROR;
+                return EAI_ERR_INVALID;
+            }
+            timeout_ms = (int)t;
+        }
+    }
+
+    char host[sizeof(((opcua_ctx_t *)0)->host)];
+    int port = 4840;
+    parse_opcua_endpoint(endpoint, host, sizeof(host), &port);
+    if (host[0] == '\0' || port <= 0 || port > 65535) {
+        conn->state = EAI_CONN_ERROR;
+        return EAI_ERR_INVALID;
+    }
+
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->sock = SOCK_INVALID;
+    snprintf(ctx->endpoint, sizeof(ctx->endpoint), "%s", endpoint);
+    snprintf(ctx->host, sizeof(ctx->host), "%s", host);
+    ctx->port = port;
+    ctx->timeout_ms = timeout_ms;
     conn->ctx = ctx;
 
 #ifdef _WIN32
@@ -211,12 +290,14 @@ static eai_status_t opcua_connect(eai_fw_connector_t *conn,
 
     if (getaddrinfo(ctx->host, port_str, &hints, &res) != 0) {
         EAI_LOG_ERROR(LOG_MOD, "DNS resolve failed for %s", ctx->host);
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
 
     ctx->sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (ctx->sock == SOCK_INVALID) {
         freeaddrinfo(res);
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
 
@@ -225,15 +306,39 @@ static eai_status_t opcua_connect(eai_fw_connector_t *conn,
         sock_close(ctx->sock);
         ctx->sock = SOCK_INVALID;
         freeaddrinfo(res);
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
     freeaddrinfo(res);
+
+#ifdef _WIN32
+    DWORD tv_ms = (DWORD)ctx->timeout_ms;
+    if (setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_ms, sizeof(tv_ms)) != 0 ||
+        setsockopt(ctx->sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv_ms, sizeof(tv_ms)) != 0) {
+        sock_close(ctx->sock);
+        ctx->sock = SOCK_INVALID;
+        conn->state = EAI_CONN_ERROR;
+        return EAI_ERR_CONNECT;
+    }
+#else
+    struct timeval tv;
+    tv.tv_sec = ctx->timeout_ms / 1000;
+    tv.tv_usec = (ctx->timeout_ms % 1000) * 1000;
+    if (setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+        setsockopt(ctx->sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+        sock_close(ctx->sock);
+        ctx->sock = SOCK_INVALID;
+        conn->state = EAI_CONN_ERROR;
+        return EAI_ERR_CONNECT;
+    }
+#endif
 
     /* OPC-UA handshake */
     if (opcua_handshake(ctx) != 0) {
         EAI_LOG_ERROR(LOG_MOD, "OPC-UA HEL/ACK handshake failed");
         sock_close(ctx->sock);
         ctx->sock = SOCK_INVALID;
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
 
@@ -245,10 +350,13 @@ static eai_status_t opcua_connect(eai_fw_connector_t *conn,
 
 static eai_status_t opcua_disconnect(eai_fw_connector_t *conn)
 {
+    if (!conn) return EAI_ERR_INVALID;
     opcua_ctx_t *ctx = (opcua_ctx_t *)conn->ctx;
-    if (ctx && ctx->connected) {
-        sock_close(ctx->sock);
-        ctx->sock = SOCK_INVALID;
+    if (ctx) {
+        if (ctx->sock != SOCK_INVALID) {
+            sock_close(ctx->sock);
+            ctx->sock = SOCK_INVALID;
+        }
         ctx->connected = false;
     }
     conn->state = EAI_CONN_DISCONNECTED;
@@ -256,47 +364,37 @@ static eai_status_t opcua_disconnect(eai_fw_connector_t *conn)
     return EAI_OK;
 }
 
+/* Status per §28: Experimental (HEL/ACK transport handshake only).
+ * SecureChannel/Session Read and Write services are not yet implemented; refuse
+ * rather than fabricating process data or acknowledging unsent writes. */
 static eai_status_t opcua_read(eai_fw_connector_t *conn, const char *node_id,
                                 void *buf, size_t buf_size, size_t *bytes_read)
 {
+    (void)buf;
+    (void)buf_size;
+    if (bytes_read) *bytes_read = 0;
+    if (!conn || !node_id || node_id[0] == '\0') return EAI_ERR_INVALID;
+
     opcua_ctx_t *ctx = (opcua_ctx_t *)conn->ctx;
     if (!ctx || !ctx->connected) return EAI_ERR_CONNECT;
 
-    /* Build OPC-UA ReadRequest message.
-     * For a minimal implementation, we construct a simplified read
-     * request for the given node ID. Full OPC-UA requires session
-     * establishment — this sends a basic service request. */
-    ctx->request_id++;
-
-    EAI_LOG_DEBUG(LOG_MOD, "read node='%s' (request_id=%u)", node_id, ctx->request_id);
-
-    /* For nodes that aren't connected to a real server, provide
-     * sensible defaults based on node ID pattern */
-    int written = 0;
-    if (strstr(node_id, "Temperature") || strstr(node_id, "temp")) {
-        written = snprintf((char *)buf, buf_size, "22.5");
-    } else if (strstr(node_id, "Pressure") || strstr(node_id, "press")) {
-        written = snprintf((char *)buf, buf_size, "1013.25");
-    } else if (strstr(node_id, "Status") || strstr(node_id, "state")) {
-        written = snprintf((char *)buf, buf_size, "1");
-    } else {
-        written = snprintf((char *)buf, buf_size, "0");
-    }
-
-    if (bytes_read) *bytes_read = (size_t)written;
-    return EAI_OK;
+    EAI_LOG_WARN(LOG_MOD, "OPC-UA Read service is not implemented; refusing read for node '%s'",
+                 node_id);
+    return EAI_ERR_UNSUPPORTED;
 }
 
 static eai_status_t opcua_write(eai_fw_connector_t *conn, const char *node_id,
                                  const void *data, size_t data_len)
 {
+    if (!conn || !node_id || node_id[0] == '\0' || (!data && data_len > 0))
+        return EAI_ERR_INVALID;
+
     opcua_ctx_t *ctx = (opcua_ctx_t *)conn->ctx;
     if (!ctx || !ctx->connected) return EAI_ERR_CONNECT;
 
-    ctx->request_id++;
-    EAI_LOG_INFO(LOG_MOD, "write node='%s' data_len=%zu (request_id=%u)",
-                 node_id, data_len, ctx->request_id);
-    return EAI_OK;
+    EAI_LOG_WARN(LOG_MOD, "OPC-UA Write service is not implemented; refusing write to node '%s'",
+                 node_id);
+    return EAI_ERR_UNSUPPORTED;
 }
 
 const eai_connector_ops_t eai_connector_opcua_ops = {

@@ -59,12 +59,21 @@ expect_run("--config without a value" fail "--config needs a value" ""
            --config)
 expect_run("bad --profile after a good one" fail "unknown profile 'typo'" ""
            --profile smart-camera --profile typo)
+expect_run("bad --profile before a good one" fail "unknown profile 'typo'" ""
+           --profile typo --profile smart-camera)
+expect_run("bad --config before a good one" fail "Error loading config" ""
+           --config "${PROFILE_DIR}/no-such-dir/profile.yaml"
+           --config "${PROFILE_DIR}/smart-camera/profile.yaml")
 
 # The success cases below assert the profile was applied, not merely accepted.
 expect_run("known --profile" ok "" "Mode: EAI-Framework"
            --profile smart-camera)
 expect_run("existing --config file" ok "" "Mode: EAI-Framework"
            --config "${PROFILE_DIR}/smart-camera/profile.yaml")
+expect_run("--profile before --config overrides profile" ok "" "Mode: EAI-Framework"
+           --profile mobile-edge --config "${PROFILE_DIR}/smart-camera/profile.yaml")
+expect_run("--config before --profile preserves file" ok "" "Mode: EAI-Framework"
+           --config "${PROFILE_DIR}/smart-camera/profile.yaml" --profile mobile-edge)
 expect_run("no options" ok "" "Mode: EAI-Min")
 
 if(failures GREATER 0)

@@ -7,35 +7,15 @@
 #include <string.h>
 #include "eai/common.h"
 #include "eai_fw/connector.h"
+#include "test_net_util.h"
 
 #ifdef EAI_HAS_HOST_SOCKETS
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <process.h>
-typedef SOCKET test_sock_t;
-#define TEST_SOCK_INVALID INVALID_SOCKET
-#define test_sock_close closesocket
-#define test_sleep_ms(ms) Sleep(ms)
-#else
-#include <sys/socket.h>
-#include <sys/select.h>
-#include <sys/time.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <unistd.h>
-#include <pthread.h>
-typedef int test_sock_t;
-#define TEST_SOCK_INVALID (-1)
-#define test_sock_close close
-static void test_sleep_ms(int ms)
-{
-    struct timeval tv;
-    tv.tv_sec = ms / 1000;
-    tv.tv_usec = (ms % 1000) * 1000;
-    select(0, NULL, NULL, NULL, &tv);
-}
-#endif
+typedef eai_test_sock_t test_sock_t;
+#define TEST_SOCK_INVALID EAI_TEST_SOCK_INVALID
+#define test_sock_close eai_test_sock_close
+#define test_sleep_ms eai_test_sleep_ms
+#define start_listener(out_port) eai_test_start_loopback_listener((out_port), 2000)
+#define test_now_ms eai_test_now_ms
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-44s ", #name); } while(0)
@@ -50,23 +30,10 @@ typedef struct {
     int silent;
 } mock_server_t;
 
-#ifdef _WIN32
-static unsigned __stdcall mock_server_thread(void *arg)
-#else
-static void *mock_server_thread(void *arg)
-#endif
+static EAI_TEST_THREAD_RET_TYPE EAI_TEST_THREAD_CALL mock_server_thread(void *arg)
 {
     mock_server_t *srv = (mock_server_t *)arg;
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(srv->listen_fd, &rfds);
-    struct timeval accept_wait = { .tv_sec = 2, .tv_usec = 0 };
-#ifdef _WIN32
-    int ready = select(0, &rfds, NULL, NULL, &accept_wait);
-#else
-    int ready = select(srv->listen_fd + 1, &rfds, NULL, NULL, &accept_wait);
-#endif
-    test_sock_t client = (ready > 0) ? accept(srv->listen_fd, NULL, NULL) : TEST_SOCK_INVALID;
+    test_sock_t client = eai_test_wait_accept(srv->listen_fd, 2000, NULL);
     if (client != TEST_SOCK_INVALID) {
         uint8_t req[12];
         size_t got = 0;
@@ -91,63 +58,7 @@ static void *mock_server_thread(void *arg)
         test_sock_close(client);
     }
     test_sock_close(srv->listen_fd);
-#ifdef _WIN32
-    return 0;
-#else
-    return NULL;
-#endif
-}
-
-static test_sock_t start_listener(int *out_port)
-{
-#ifdef _WIN32
-    WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
-    test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd == TEST_SOCK_INVALID) return TEST_SOCK_INVALID;
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 1) != 0) {
-        test_sock_close(fd);
-        return TEST_SOCK_INVALID;
-    }
-
-#ifdef _WIN32
-    DWORD accept_tv = 2000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&accept_tv, sizeof(accept_tv));
-#else
-    struct timeval accept_tv = { .tv_sec = 2, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &accept_tv, sizeof(accept_tv));
-#endif
-
-#ifdef _WIN32
-    int len = sizeof(addr);
-#else
-    socklen_t len = sizeof(addr);
-#endif
-    if (getsockname(fd, (struct sockaddr *)&addr, &len) != 0) {
-        test_sock_close(fd);
-        return TEST_SOCK_INVALID;
-    }
-    *out_port = ntohs(addr.sin_port);
-    return fd;
-}
-
-static uint64_t test_now_ms(void)
-{
-#ifdef _WIN32
-    return (uint64_t)GetTickCount64();
-#else
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000u + (uint64_t)(tv.tv_usec / 1000);
-#endif
+    return EAI_TEST_THREAD_RET;
 }
 
 static void run_with_server(mock_server_t *srv, int port,
@@ -156,12 +67,8 @@ static void run_with_server(mock_server_t *srv, int port,
                             char *buf, size_t buf_size, size_t *out_bytes,
                             uint64_t *out_read_ms)
 {
-#ifdef _WIN32
-    HANDLE th = (HANDLE)_beginthreadex(NULL, 0, mock_server_thread, srv, 0, NULL);
-#else
-    pthread_t th;
-    pthread_create(&th, NULL, mock_server_thread, srv);
-#endif
+    eai_test_thread_t th;
+    eai_test_thread_start(&th, mock_server_thread, srv);
 
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
@@ -188,12 +95,7 @@ static void run_with_server(mock_server_t *srv, int port,
         conn.ops->disconnect(&conn);
     }
 
-#ifdef _WIN32
-    WaitForSingleObject(th, INFINITE);
-    CloseHandle(th);
-#else
-    pthread_join(th, NULL);
-#endif
+    eai_test_thread_join(th);
 }
 
 static void test_modbus_read_conforming_response(void)
@@ -322,12 +224,8 @@ static void run_write_with_server(mock_server_t *srv, int port,
                                   eai_connector_state_t *out_state,
                                   uint64_t *out_write_ms)
 {
-#ifdef _WIN32
-    HANDLE th = (HANDLE)_beginthreadex(NULL, 0, mock_server_thread, srv, 0, NULL);
-#else
-    pthread_t th;
-    pthread_create(&th, NULL, mock_server_thread, srv);
-#endif
+    eai_test_thread_t th;
+    eai_test_thread_start(&th, mock_server_thread, srv);
 
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
@@ -355,12 +253,7 @@ static void run_write_with_server(mock_server_t *srv, int port,
         conn.ops->disconnect(&conn);
     }
 
-#ifdef _WIN32
-    WaitForSingleObject(th, INFINITE);
-    CloseHandle(th);
-#else
-    pthread_join(th, NULL);
-#endif
+    eai_test_thread_join(th);
 }
 
 static void test_modbus_write_conforming_echo(void)

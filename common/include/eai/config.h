@@ -45,10 +45,30 @@ typedef struct {
     eai_adaptive_config_t adaptive;
 } eai_config_t;
 
+/* Initialize a config context with default values (EAI_VARIANT_MIN,
+ * EAI_MODE_LOCAL, cloud_fallback = false, adaptive defaults). Must be called
+ * before passing cfg to any other eai_config_* function. */
 eai_status_t eai_config_init(eai_config_t *cfg);
+
+/* Layer settings parsed from a YAML config file onto an already-initialized
+ * cfg; fields and lists not specified in path are preserved, while a
+ * `provider:` entry replaces any single provider previously set. On failure
+ * (e.g. EAI_ERR_NOMEM), cfg may remain partially populated, so the caller
+ * retains ownership and must still call eai_config_free(cfg). */
 eai_status_t eai_config_load_file(eai_config_t *cfg, const char *path);
+
+/* Populate cfg with a built-in profile preset. Requires an initialized cfg.
+ * Once profile_name is recognized, resets cfg via eai_config_free() and
+ * eai_config_init() before populating the preset (if profile_name is invalid
+ * or unknown, cfg is left untouched). On allocation failure (EAI_ERR_NOMEM),
+ * frees all partial allocations and leaves cfg empty-but-valid. */
 eai_status_t eai_config_load_profile(eai_config_t *cfg, const char *profile_name);
+
+/* Print the fields and lists of an initialized cfg to stdout. */
 void         eai_config_dump(const eai_config_t *cfg);
+
+/* Release all heap-allocated strings owned by cfg and reset list counts.
+ * Safe to call on partially populated or already-freed contexts. */
 void         eai_config_free(eai_config_t *cfg);
 
 #endif /* EAI_CONFIG_H */

@@ -35,5 +35,6 @@ ai:
 
   description: >
     Industrial gateway profile for factory automation, predictive
-    maintenance, and process monitoring. Supports MQTT, OPC-UA,
-    and Modbus protocols with multi-runtime inference.
+    maintenance, and process monitoring. Supports MQTT and Modbus
+    protocols with multi-runtime inference; OPC-UA is Experimental
+    (TCP HEL/ACK handshake only; Read/Write return EAI_ERR_UNSUPPORTED).

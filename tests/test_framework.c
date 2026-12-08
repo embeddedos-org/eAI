@@ -6,6 +6,7 @@
 #include <string.h>
 #include "eai/common.h"
 #include "eai_fw/eai_framework.h"
+#include "test_net_util.h"
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
@@ -926,6 +927,309 @@ static void test_updmgr_rollback_and_reentrancy(void)
     PASS();
 }
 
+#ifdef EAI_HAS_HOST_SOCKETS
+typedef struct {
+    eai_test_sock_t listen_sock;
+    eai_test_stop_t stop;
+    uint32_t        ack_len_override;
+    int             stall_after_hdr_ms;
+    int             hel_received;
+    size_t          extra_bytes_after_hel;
+} opcua_test_srv_t;
+
+static EAI_TEST_THREAD_RET_TYPE EAI_TEST_THREAD_CALL opcua_test_server_thread(void *arg)
+{
+    opcua_test_srv_t *srv = (opcua_test_srv_t *)arg;
+    eai_test_sock_t client = eai_test_wait_accept(srv->listen_sock, 5000, &srv->stop);
+    if (client != EAI_TEST_SOCK_INVALID) {
+        uint8_t hdr[8];
+        if (eai_test_recv_exact(client, hdr, sizeof(hdr)) == 0 &&
+            hdr[0] == 'H' && hdr[1] == 'E' && hdr[2] == 'L') {
+            uint32_t hel_len = eai_test_read_le32(&hdr[4]);
+            if (hel_len >= 8 && hel_len <= 512) {
+                uint8_t body[512];
+                if (eai_test_recv_exact(client, body, (size_t)(hel_len - 8)) == 0) {
+                    srv->hel_received = 1;
+                }
+            }
+        }
+        if (srv->hel_received) {
+            uint32_t adv_len = srv->ack_len_override ? srv->ack_len_override : 28u;
+            uint8_t ack[28];
+            ack[0] = 'A'; ack[1] = 'C'; ack[2] = 'K'; ack[3] = 'F';
+            eai_test_write_le32(&ack[4], adv_len);
+            eai_test_write_le32(&ack[8], 0);
+            eai_test_write_le32(&ack[12], 65536);
+            eai_test_write_le32(&ack[16], 65536);
+            eai_test_write_le32(&ack[20], 0);
+            eai_test_write_le32(&ack[24], 0);
+            if (srv->stall_after_hdr_ms > 0) {
+                send(client, (const char *)ack, 8, 0);
+                for (int w = 0; w < srv->stall_after_hdr_ms && !eai_test_stop_load(&srv->stop); w += 20) {
+                    eai_test_sleep_ms(20);
+                }
+            } else {
+                send(client, (const char *)ack, sizeof(ack), 0);
+                uint8_t drain[128];
+                int n;
+                while ((n = recv(client, (char *)drain, sizeof(drain), 0)) > 0) {
+                    srv->extra_bytes_after_hel += (size_t)n;
+                }
+            }
+        }
+        eai_test_sock_close(client);
+    }
+    eai_test_sock_close(srv->listen_sock);
+    return EAI_TEST_THREAD_RET;
+}
+
+static void test_opcua_refuses_unimplemented_read_and_write(void)
+{
+    TEST(opcua_refuses_unimplemented_read_and_write);
+
+    opcua_test_srv_t srv;
+    memset(&srv, 0, sizeof(srv));
+    int port = 0;
+    srv.listen_sock = eai_test_start_loopback_listener(&port, 0);
+    if (srv.listen_sock == EAI_TEST_SOCK_INVALID) { FAIL("start listener"); return; }
+
+    eai_test_thread_t th;
+    if (eai_test_thread_start(&th, opcua_test_server_thread, &srv) != 0) {
+        eai_test_sock_close(srv.listen_sock);
+        FAIL("thread start");
+        return;
+    }
+
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+    int ok = 0;
+    uint8_t buf[64];
+    memset(buf, 0x5A, sizeof(buf));
+    size_t nread = 999;
+
+    /* Before connect: must fail with EAI_ERR_CONNECT and leave canary buffer intact. */
+    if (eai_connector_opcua_ops.read(&conn, "ns=2;s=Line1.Temperature", buf, sizeof(buf), &nread) != EAI_ERR_CONNECT ||
+        nread != 0 ||
+        eai_connector_opcua_ops.write(&conn, "ns=2;s=Line1.Setpoint", "99", 2) != EAI_ERR_CONNECT) {
+        eai_connector_opcua_ops.disconnect(&conn);
+        FAIL("disconnected read/write did not return EAI_ERR_CONNECT");
+        goto join_srv;
+    }
+
+    char ep_url[64];
+    snprintf(ep_url, sizeof(ep_url), "opc.tcp://127.0.0.1:%d", port);
+    eai_kv_t bad_param = { .key = "endpoint", .value = NULL };
+    eai_kv_t bad_timeout = { .key = "timeout_ms", .value = "0" };
+#ifndef _WIN32
+    /* Verify first failed connect() does not close fd 0 (guards .sock = SOCK_INVALID). */
+    int pre_fd0 = dup(0);
+    bool had_fd0 = (pre_fd0 >= 0);
+    if (had_fd0) close(pre_fd0);
+#endif
+    if (eai_connector_opcua_ops.connect(&conn, &bad_param, 1) != EAI_ERR_INVALID ||
+        conn.state != EAI_CONN_ERROR ||
+        eai_connector_opcua_ops.connect(&conn, NULL, 1) != EAI_ERR_INVALID ||
+        conn.state != EAI_CONN_ERROR ||
+        eai_connector_opcua_ops.connect(&conn, &bad_timeout, 1) != EAI_ERR_INVALID ||
+        conn.state != EAI_CONN_ERROR) {
+        FAIL("connect accepted malformed parameters or failed to set EAI_CONN_ERROR");
+        goto join_srv;
+    }
+#ifndef _WIN32
+    if (had_fd0) {
+        int post_fd0 = dup(0);
+        if (post_fd0 < 0) {
+            FAIL("first invalid opcua connect() closed fd 0");
+            goto join_srv;
+        }
+        close(post_fd0);
+    }
+#endif
+
+    eai_kv_t param = { .key = "endpoint", .value = ep_url };
+    if (eai_connector_opcua_ops.connect(&conn, &param, 1) != EAI_OK ||
+        conn.state != EAI_CONN_CONNECTED) {
+        FAIL("OPC-UA loopback connect failed");
+        goto join_srv;
+    }
+
+    /* While connected: invalid args must return EAI_ERR_INVALID, and all valid
+     * Read/Write calls must return EAI_ERR_UNSUPPORTED without writing `buf` or wire bytes. */
+    if (eai_connector_opcua_ops.read(&conn, "", buf, sizeof(buf), &nread) != EAI_ERR_INVALID ||
+        eai_connector_opcua_ops.write(&conn, "ns=2;s=Line1.Setpoint", NULL, 4) != EAI_ERR_INVALID) {
+        eai_connector_opcua_ops.disconnect(&conn);
+        FAIL("expected INVALID for empty node_id or NULL write payload");
+        goto join_srv;
+    }
+
+    const char *nodes[] = {
+        "ns=2;s=Line1.Temperature",
+        "ns=2;s=Pressure",
+        "ns=2;s=Status",
+        "ns=2;s=UnknownNode",
+    };
+    for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+        nread = 123;
+        if (eai_connector_opcua_ops.read(&conn, nodes[i], buf, sizeof(buf), &nread) != EAI_ERR_UNSUPPORTED ||
+            nread != 0) {
+            eai_connector_opcua_ops.disconnect(&conn);
+            FAIL("connected opcua_read must return EAI_ERR_UNSUPPORTED");
+            goto join_srv;
+        }
+        for (size_t b = 0; b < sizeof(buf); b++) {
+            if (buf[b] != 0x5A) {
+                eai_connector_opcua_ops.disconnect(&conn);
+                FAIL("opcua_read wrote fabricated bytes into caller buffer");
+                goto join_srv;
+            }
+        }
+    }
+
+    if (eai_connector_opcua_ops.write(&conn, "ns=2;s=Line1.Setpoint", "99", 2) != EAI_ERR_UNSUPPORTED) {
+        eai_connector_opcua_ops.disconnect(&conn);
+        FAIL("connected opcua_write must return EAI_ERR_UNSUPPORTED");
+        goto join_srv;
+    }
+
+    /* Invalid reconnect while connected must tear down session and leave EAI_CONN_ERROR. */
+    if (eai_connector_opcua_ops.connect(&conn, &bad_param, 1) != EAI_ERR_INVALID ||
+        conn.state != EAI_CONN_ERROR ||
+        eai_connector_opcua_ops.read(&conn, "ns=2;s=Line1.Temperature", buf, sizeof(buf), &nread) != EAI_ERR_CONNECT) {
+        eai_connector_opcua_ops.disconnect(&conn);
+        FAIL("invalid reconnect did not tear down session cleanly");
+        goto join_srv;
+    }
+    if (eai_connector_opcua_ops.disconnect(&conn) != EAI_OK ||
+        conn.state != EAI_CONN_DISCONNECTED) {
+        FAIL("disconnect failed");
+        goto join_srv;
+    }
+    ok = 1;
+
+join_srv:
+    eai_test_stop_set(&srv.stop);
+    eai_test_thread_join(th);
+    if (ok) {
+        if (srv.hel_received == 1 && srv.extra_bytes_after_hel == 0) {
+            PASS();
+        } else {
+            FAIL("listener did not observe clean HEL-only wire exchange");
+        }
+    }
+}
+
+static void test_opcua_rejects_bad_ack_length(void)
+{
+    TEST(opcua_rejects_bad_ack_length);
+
+    opcua_test_srv_t srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.ack_len_override = 65536u;
+    int port = 0;
+    srv.listen_sock = eai_test_start_loopback_listener(&port, 0);
+    if (srv.listen_sock == EAI_TEST_SOCK_INVALID) { FAIL("start listener"); return; }
+
+    eai_test_thread_t th;
+    if (eai_test_thread_start(&th, opcua_test_server_thread, &srv) != 0) {
+        eai_test_sock_close(srv.listen_sock);
+        FAIL("thread start");
+        return;
+    }
+
+    char ep_url[64];
+    snprintf(ep_url, sizeof(ep_url), "opc.tcp://127.0.0.1:%d", port);
+    eai_kv_t params[2] = {
+        { .key = "endpoint", .value = ep_url },
+        { .key = "timeout_ms", .value = "500" },
+    };
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+
+    uint64_t t0 = eai_test_now_ms();
+    eai_status_t st = eai_connector_opcua_ops.connect(&conn, params, 2);
+    uint64_t elapsed = eai_test_now_ms() - t0;
+
+    eai_test_stop_set(&srv.stop);
+    eai_test_thread_join(th);
+
+    if (st != EAI_ERR_CONNECT || conn.state != EAI_CONN_ERROR) {
+        FAIL("expected EAI_ERR_CONNECT and EAI_CONN_ERROR for ack_len != 28");
+        return;
+    }
+    if (elapsed > 2000u) {
+        FAIL("bad ack_len took too long to reject");
+        return;
+    }
+    PASS();
+}
+
+static void test_opcua_times_out_on_stalling_peer(void)
+{
+    TEST(opcua_times_out_on_stalling_peer);
+
+    opcua_test_srv_t srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.stall_after_hdr_ms = 2000;
+    int port = 0;
+    srv.listen_sock = eai_test_start_loopback_listener(&port, 0);
+    if (srv.listen_sock == EAI_TEST_SOCK_INVALID) { FAIL("start listener"); return; }
+
+    eai_test_thread_t th;
+    if (eai_test_thread_start(&th, opcua_test_server_thread, &srv) != 0) {
+        eai_test_sock_close(srv.listen_sock);
+        FAIL("thread start");
+        return;
+    }
+
+    char ep_url[64];
+    snprintf(ep_url, sizeof(ep_url), "opc.tcp://127.0.0.1:%d", port);
+    eai_kv_t params[2] = {
+        { .key = "endpoint", .value = ep_url },
+        { .key = "timeout_ms", .value = "150" },
+    };
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+
+    uint64_t t0 = eai_test_now_ms();
+    eai_status_t st = eai_connector_opcua_ops.connect(&conn, params, 2);
+    uint64_t elapsed = eai_test_now_ms() - t0;
+
+    eai_test_stop_set(&srv.stop);
+    eai_test_thread_join(th);
+
+    if (st != EAI_ERR_CONNECT || conn.state != EAI_CONN_ERROR) {
+        FAIL("expected EAI_ERR_CONNECT and EAI_CONN_ERROR on stalling ACK");
+        return;
+    }
+    if (elapsed > 1500u) {
+        FAIL("stalling ACK exceeded socket timeout");
+        return;
+    }
+    PASS();
+}
+#else
+static void test_opcua_refuses_unimplemented_read_and_write(void)
+{
+    TEST(opcua_refuses_unimplemented_read_and_write);
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+    uint8_t buf[16];
+    memset(buf, 0x5A, sizeof(buf));
+    size_t nread = 99;
+    if (eai_connector_opcua_ops.read(&conn, "ns=2;s=Line1.Temperature", buf, sizeof(buf), &nread) != EAI_ERR_UNSUPPORTED ||
+        nread != 0 ||
+        eai_connector_opcua_ops.write(&conn, "ns=2;s=Line1.Setpoint", "99", 2) != EAI_ERR_UNSUPPORTED) {
+        FAIL("expected UNSUPPORTED on bare-metal opcua stub"); return;
+    }
+    for (size_t i = 0; i < sizeof(buf); i++) {
+        if (buf[i] != 0x5A) { FAIL("bare-metal stub mutated buffer"); return; }
+    }
+    PASS();
+}
+static void test_opcua_rejects_bad_ack_length(void) {}
+static void test_opcua_times_out_on_stalling_peer(void) {}
+#endif
+
 #include <time.h>
 
 static void test_netsec_dtls_does_not_bypass_tls13_min(void)
@@ -1116,7 +1420,6 @@ static void test_netsec_session_slots_reused_after_close(void)
     }
     PASS();
 }
-
 static void test_netsec_expiring_certs_accuracy(void)
 {
     TEST(netsec_expiring_certs_accuracy);
@@ -1220,6 +1523,7 @@ static void test_netsec_rejects_out_of_range_counts(void)
     int saved_certs = ns.cert_count;
     ns.cert_count = EAI_NETSEC_MAX_CERTS + 7;
     if (eai_fw_netsec_add_cert(&ns, "other.local", "CC:DD", 0, UINT64_MAX, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_replace_cert(&ns, "counts.local", "EE:FF", 0, UINT64_MAX, false) != EAI_ERR_INVALID ||
         eai_fw_netsec_pin_cert(&ns, "counts.local") != EAI_ERR_INVALID ||
         eai_fw_netsec_revoke_cert(&ns, "counts.local") != EAI_ERR_INVALID ||
         eai_fw_netsec_check_cert(&ns, "counts.local") != EAI_ERR_INVALID ||
@@ -1465,6 +1769,144 @@ static void test_sc_validation_bounds_and_license(void)
     PASS();
 }
 
+static void test_netsec_replace_cert_lifecycle(void)
+{
+    TEST(netsec_replace_cert_lifecycle);
+    uint64_t now = (uint64_t)time(NULL);
+    eai_fw_network_security_t ns;
+    if (eai_fw_netsec_init(&ns, NULL) != EAI_OK) {
+        FAIL("netsec init failed");
+        return;
+    }
+
+    /* Missing CN -> EAI_ERR_NOT_FOUND; invalid/inverted args -> EAI_ERR_INVALID. */
+    if (eai_fw_netsec_replace_cert(&ns, "missing.local", "sha256:00",
+                                   now - 60, now + 3600, false) != EAI_ERR_NOT_FOUND ||
+        eai_fw_netsec_replace_cert(NULL, "a.local", "sha256:00",
+                                   now, now + 100, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_replace_cert(&ns, NULL, "sha256:00",
+                                   now, now + 100, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_replace_cert(&ns, "", "sha256:00",
+                                   now, now + 100, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_replace_cert(&ns, "a.local", "",
+                                   now, now + 100, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_replace_cert(&ns, "a.local", "sha256:00",
+                                   now + 200, now + 100, false) != EAI_ERR_INVALID) {
+        FAIL("replace_cert validation checks did not return expected error codes");
+        return;
+    }
+
+    /* Register, pin, open an active session, then revoke. */
+    if (eai_fw_netsec_add_cert(&ns, "api.local", "AB:CD",
+                               now - 60, now + 3600, false) != EAI_OK ||
+        eai_fw_netsec_pin_cert(&ns, "api.local") != EAI_OK ||
+        eai_fw_netsec_open_session(&ns, "api.local", EAI_TLS_1_3, false) != EAI_OK ||
+        eai_fw_netsec_revoke_cert(&ns, "api.local") != EAI_OK ||
+        eai_fw_netsec_check_cert(&ns, "api.local") != EAI_ERR_PERMISSION) {
+        FAIL("setup for revoked cert replacement failed");
+        return;
+    }
+
+    /* Invalid replace leaves existing certificate untouched. */
+    if (eai_fw_netsec_replace_cert(&ns, "api.local", "EF:01",
+                                   now + 200, now + 100, true) != EAI_ERR_INVALID ||
+        strcmp(ns.certs[0].fingerprint, "AB:CD") != 0 ||
+        ns.certs[0].status != EAI_CERT_REVOKED ||
+        !ns.certs[0].pinned) {
+        FAIL("failed replace_cert modified existing slot");
+        return;
+    }
+
+    /* Revocation binds to the normalized fingerprint token: identical, case-folded,
+     * and separator-stripped renderings must all be refused with EAI_ERR_PERMISSION. */
+    const char *equivalent_fps[] = { "AB:CD", "ab:cd", "ABCD", "ab-cd" };
+    for (size_t i = 0; i < sizeof(equivalent_fps) / sizeof(equivalent_fps[0]); i++) {
+        if (eai_fw_netsec_replace_cert(&ns, "api.local", equivalent_fps[i],
+                                       now - 30, now + 7200, false) != EAI_ERR_PERMISSION ||
+            ns.certs[0].status != EAI_CERT_REVOKED ||
+            eai_fw_netsec_check_cert(&ns, "api.local") != EAI_ERR_PERMISSION) {
+            FAIL("replace_cert reinstated revoked cert with equivalent fingerprint");
+            return;
+        }
+    }
+    if (eai_fw_netsec_replace_cert(&ns, "api.local", ":::",
+                                   now - 30, now + 7200, false) != EAI_ERR_INVALID) {
+        FAIL("replace_cert accepted separator-only fingerprint");
+        return;
+    }
+
+    /* Case-variant CN re-registration with revoked key material must be refused
+     * (RFC 4343 ASCII case-insensitive CN binding), and both casings must still fail. */
+    if (eai_fw_netsec_add_cert(&ns, "API.local", "AB:CD",
+                               now - 30, now + 7200, false) != EAI_ERR_INVALID ||
+        eai_fw_netsec_replace_cert(&ns, "API.local", "ab:cd",
+                                   now - 30, now + 7200, false) != EAI_ERR_PERMISSION ||
+        eai_fw_netsec_check_cert(&ns, "api.local") != EAI_ERR_PERMISSION ||
+        eai_fw_netsec_check_cert(&ns, "API.local") != EAI_ERR_PERMISSION ||
+        eai_fw_netsec_open_session(&ns, "API.local", EAI_TLS_1_3, false) != EAI_ERR_PERMISSION ||
+        ns.cert_count != 1) {
+        FAIL("case-variant CN bypassed revocation binding");
+        return;
+    }
+
+    /* Replace in place (passing aliased CN pointer) clears revocation and pinned. */
+    if (eai_fw_netsec_replace_cert(&ns, ns.certs[0].common_name, "EF:01",
+                                   now - 30, now + 7200, true) != EAI_OK ||
+        ns.cert_count != 1 ||
+        strcmp(ns.certs[0].common_name, "api.local") != 0 ||
+        strcmp(ns.certs[0].fingerprint, "EF:01") != 0 ||
+        ns.certs[0].status != EAI_CERT_VALID ||
+        !ns.certs[0].is_ca ||
+        ns.certs[0].pinned) {
+        FAIL("replace_cert did not update slot cleanly or inherited pinned flag");
+        return;
+    }
+
+    /* Existing open session is undisturbed, while new sessions require re-pinning. */
+    if (ns.session_count != 1 || !ns.sessions[0].active) {
+        FAIL("replace_cert closed an existing session");
+        return;
+    }
+    if (eai_fw_netsec_open_session(&ns, "api.local", EAI_TLS_1_3, false) != EAI_ERR_PERMISSION ||
+        eai_fw_netsec_pin_cert(&ns, "api.local") != EAI_OK ||
+        eai_fw_netsec_open_session(&ns, "api.local", EAI_TLS_1_3, false) != EAI_OK ||
+        eai_fw_netsec_open_session(&ns, "API.local", EAI_TLS_1_3, false) != EAI_OK ||
+        ns.session_count != 1 ||
+        eai_fw_netsec_close_session(&ns, "Api.Local") != EAI_OK ||
+        ns.sessions[0].active ||
+        eai_fw_netsec_close_session(&ns, "api.local") != EAI_ERR_NOT_FOUND) {
+        FAIL("re-pinning or case-insensitive session lifecycle after replace_cert failed");
+        return;
+    }
+
+    /* Fill remaining cert slots to capacity and replace an expired entry at full capacity. */
+    if (eai_fw_netsec_add_cert(&ns, "expired.local", "11:11",
+                               now - 7200, now - 60, false) != EAI_OK ||
+        eai_fw_netsec_check_cert(&ns, "expired.local") != EAI_ERR_TIMEOUT) {
+        FAIL("failed adding expired test certificate");
+        return;
+    }
+    for (int i = ns.cert_count; i < EAI_NETSEC_MAX_CERTS; i++) {
+        char cn[32];
+        snprintf(cn, sizeof(cn), "filler-%d.local", i);
+        if (eai_fw_netsec_add_cert(&ns, cn, "FF:00",
+                                   now - 60, now + 3600, false) != EAI_OK) {
+            FAIL("failed filling cert table to EAI_NETSEC_MAX_CERTS");
+            return;
+        }
+    }
+    if (eai_fw_netsec_replace_cert(&ns, "expired.local", "22:22",
+                                   now - 60, now + 86400, false) != EAI_OK ||
+        ns.cert_count != EAI_NETSEC_MAX_CERTS ||
+        strcmp(ns.certs[1].fingerprint, "22:22") != 0 ||
+        eai_fw_netsec_check_cert(&ns, "expired.local") != EAI_OK) {
+        FAIL("replace_cert failed on an expired slot when table is full");
+        return;
+    }
+
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -1489,6 +1931,9 @@ int main(void)
     test_updmgr_history_overflow_tracks_drops();
     test_updmgr_retains_rejection_and_requires_staging();
     test_updmgr_rollback_and_reentrancy();
+    test_opcua_refuses_unimplemented_read_and_write();
+    test_opcua_rejects_bad_ack_length();
+    test_opcua_times_out_on_stalling_peer();
     test_netsec_dtls_does_not_bypass_tls13_min();
     test_netsec_enforces_pinning_revocation_and_expiry();
     test_netsec_add_cert_validation_and_duplicates();
@@ -1496,6 +1941,7 @@ int main(void)
     test_netsec_expiring_certs_accuracy();
     test_netsec_duplicate_and_aliased_sessions();
     test_netsec_rejects_out_of_range_counts();
+    test_netsec_replace_cert_lifecycle();
     test_sc_duplicate_name_blocked_vendor_not_shadowed();
     test_sc_trust_downgrade_and_add_invalidate_verification();
     test_sc_validation_bounds_and_license();
