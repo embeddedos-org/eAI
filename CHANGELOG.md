@@ -3,9 +3,11 @@
 ## [Unreleased]
 
 ### Fixed
+- `common/config`: Free prior heap allocations and clear stale fields on `eai_config_load_profile()` reload and repeated `provider:` overrides in `eai_config_load_file()`, warn before dropping over-capacity config lists, and document lifecycle/ownership contracts in `common/include/eai/config.h`. (#174)
 - `framework/connector_modbus`: Read `resp_len - 1` PDU bytes after the 7-byte MBAP header in `modbus_read` and `modbus_write`, add null-argument and bounded write-input guards to both operations, and configure socket receive/send I/O timeouts (`timeout_ms`, default 5000 ms; TCP connection establishment continues to use the OS default). (#137)
 
 ### Changed
+- `cli/run`: When both `--profile` and `--config` are supplied to `eai run`, every `--profile` is now validated and applied in `argv` order first (with `eai_config_load_profile()` resetting prior state on each profile) and `--config` files then layer on top in `argv` order, so `--config` always overrides `--profile` regardless of flag order (previously `argv`-order evaluation applied `--profile` after `--config`, letting `--profile` overwrite `--config` when given last). Callers that previously relied on a later `--profile` overriding an earlier `--config` should omit the overridden `--config` file. (#175)
 - `framework/connector_modbus`: Malformed MBAP headers (`resp_len` outside `[2, 254]`, mismatched transaction/protocol/unit IDs) and malformed PDUs (structurally short read PDUs, mismatched `modbus_write` echo register/value, or exception PDUs whose base function code does not match the request) now return `EAI_ERR_PROTOCOL` (previously `EAI_ERR_INVALID` on `resp_len > 253` or mismatched exception FCs, and `EAI_OK` on short frames or mismatched write echoes). Peer closure or receive timeout before all declared frame bytes arrive drops the connection and returns `EAI_ERR_CONNECT`, while valid Modbus device exception responses (`expected_fc | 0x80`) continue to return `EAI_ERR_INVALID`; callers handling Modbus errors should match `EAI_ERR_PROTOCOL` alongside `EAI_ERR_CONNECT` and `EAI_ERR_INVALID`.
 
 ## [3.0.1] - 2026-05-16

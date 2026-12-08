@@ -264,32 +264,57 @@ int main(int argc, char *argv[])
         eai_config_t cfg;
         eai_config_init(&cfg);
 
-        /* --profile NAME and --config FILE. A name or file that does not
-         * load stops here, as it does for `eai profile` and `eai config`,
-         * instead of running the agent on the default configuration. */
+        const char **config_paths = (const char **)calloc((size_t)argc, sizeof(const char *));
+        if (!config_paths) {
+            fprintf(stderr, "Error: out of memory\n");
+            eai_config_free(&cfg);
+            return 1;
+        }
+        int config_count = 0;
+
+        /* Validate and apply --profile occurrences in argv order so every bad
+         * profile stops immediately, while collecting --config paths to layer
+         * after the profile regardless of --config vs --profile flag order. */
         for (int i = 2; i < argc; i++) {
             int is_profile = strcmp(argv[i], "--profile") == 0;
             if (!is_profile && strcmp(argv[i], "--config") != 0)
                 continue;
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: %s needs a value\n", argv[i]);
+                free(config_paths);
                 eai_config_free(&cfg);
                 return 1;
             }
-            eai_status_t s = is_profile
-                ? eai_config_load_profile(&cfg, argv[i + 1])
-                : eai_config_load_file(&cfg, argv[i + 1]);
-            if (s != EAI_OK) {
-                if (is_profile)
-                    fprintf(stderr, "Error: unknown profile '%s'\n", argv[i + 1]);
-                else
-                    fprintf(stderr, "Error loading config '%s': %s\n",
-                            argv[i + 1], eai_status_str(s));
-                eai_config_free(&cfg);
-                return 1;
+            const char *val = argv[++i];
+            if (is_profile) {
+                eai_status_t st = eai_config_load_profile(&cfg, val);
+                if (st != EAI_OK) {
+                    if (st == EAI_ERR_NOT_FOUND) {
+                        fprintf(stderr, "Error: unknown profile '%s'\n", val);
+                    } else {
+                        fprintf(stderr, "Error loading profile '%s': %s\n",
+                                val, eai_status_str(st));
+                    }
+                    free(config_paths);
+                    eai_config_free(&cfg);
+                    return 1;
+                }
+            } else {
+                config_paths[config_count++] = val;
             }
-            i++;
         }
+
+        for (int i = 0; i < config_count; i++) {
+            eai_status_t st = eai_config_load_file(&cfg, config_paths[i]);
+            if (st != EAI_OK) {
+                fprintf(stderr, "Error loading config '%s': %s\n",
+                        config_paths[i], eai_status_str(st));
+                free(config_paths);
+                eai_config_free(&cfg);
+                return 1;
+            }
+        }
+        free(config_paths);
 
         int rc = cmd_run(&cfg);
         eai_config_free(&cfg);
@@ -368,6 +393,7 @@ int main(int argc, char *argv[])
         eai_status_t s = eai_config_load_file(&cfg, argv[2]);
         if (s != EAI_OK) {
             fprintf(stderr, "Error loading config: %s\n", eai_status_str(s));
+            eai_config_free(&cfg);
             return 1;
         }
         print_banner();
