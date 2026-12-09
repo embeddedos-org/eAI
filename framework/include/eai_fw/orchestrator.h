@@ -12,6 +12,7 @@
 #include "eai_fw/policy.h"
 
 #define EAI_FW_MAX_WORKFLOW_STEPS 32
+#define EAI_FW_MAX_STEP_PARAMS    8
 
 typedef enum {
     EAI_STEP_INFER,
@@ -29,7 +30,7 @@ typedef struct {
     eai_step_type_t type;
     const char     *name;
     const char     *target;
-    eai_kv_t        params[8];
+    eai_kv_t        params[EAI_FW_MAX_STEP_PARAMS];
     int             param_count;
     int             next_on_success;
     int             next_on_failure;
@@ -63,6 +64,7 @@ typedef struct {
 
 /**
  * @brief Initialize an orchestrator context in @c EAI_ORCH_IDLE state.
+ * @param policy Required policy context (non-NULL); passing NULL fails with @c EAI_ERR_INVALID.
  */
 eai_status_t eai_fw_orch_init(eai_fw_orchestrator_t *orch,
                                eai_fw_runtime_manager_t *rt_mgr,
@@ -81,10 +83,11 @@ eai_status_t eai_fw_orch_load_workflow(eai_fw_orchestrator_t *orch, eai_workflow
  * @brief Execute the loaded workflow from step 0 until completion, pause, reset, or error.
  *
  * Returns EAI_OK while preserving @c EAI_ORCH_PAUSED when a step callback invokes
- * eai_fw_orch_pause(), and returns cleanly without dereferencing @c active_workflow
- * when a step callback invokes eai_fw_orch_reset(). Enforces @c policy rules as well as
+ * eai_fw_orch_pause(), and returns the last step status cleanly without dereferencing
+ * @c active_workflow when a step callback invokes eai_fw_orch_reset(). Fails closed
+ * (@c EAI_ERR_PERMISSION) if @c orch->policy is NULL; enforces policy rules as well as
  * @c policy->allow_external_tools for EAI_STEP_TOOL_CALL and @c policy->allow_on_device_learning
- * for EAI_STEP_LEARN.
+ * for EAI_STEP_LEARN, EAI_STEP_FEEDBACK, and EAI_STEP_PREFERENCE.
  */
 eai_status_t eai_fw_orch_run(eai_fw_orchestrator_t *orch);
 

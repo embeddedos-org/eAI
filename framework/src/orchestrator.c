@@ -17,7 +17,7 @@ eai_status_t eai_fw_orch_init(eai_fw_orchestrator_t *orch,
                                eai_fw_connector_mgr_t *connectors,
                                eai_fw_policy_t *policy)
 {
-    if (!orch) return EAI_ERR_INVALID;
+    if (!orch || !policy) return EAI_ERR_INVALID;
     memset(orch, 0, sizeof(*orch));
     orch->rt_mgr     = rt_mgr;
     orch->tools      = tools;
@@ -28,8 +28,6 @@ eai_status_t eai_fw_orch_init(eai_fw_orchestrator_t *orch,
     orch->current_step = 0;
     return EAI_OK;
 }
-
-#define EAI_FW_MAX_STEP_PARAMS 8
 
 static bool wf_step_count_valid(const eai_workflow_t *wf)
 {
@@ -56,16 +54,27 @@ static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_st
     const char *step_name = step->name ? step->name : "(unnamed)";
     EAI_LOG_DEBUG(LOG_MOD, "executing step: %s (type=%d)", step_name, step->type);
 
-    /* policy check */
-    if (orch->policy) {
-        const char *subject = "orchestrator";
-        const char *op = "exec";
-        eai_policy_action_t act = eai_fw_policy_check(orch->policy, subject, step->target, op);
-        if (act == EAI_POLICY_DENY) {
-            EAI_LOG_WARN(LOG_MOD, "policy denied step: %s -> %s",
-                         step_name, step->target ? step->target : "(null)");
-            return EAI_ERR_PERMISSION;
-        }
+    /* Fail closed if no policy is attached. */
+    if (!orch->policy) {
+        EAI_LOG_WARN(LOG_MOD, "no policy configured, denying step: %s", step_name);
+        return EAI_ERR_PERMISSION;
+    }
+
+    const char *subject = "orchestrator";
+    const char *op = "exec";
+    eai_policy_action_t act = eai_fw_policy_check(orch->policy, subject, step->target, op);
+    if (act == EAI_POLICY_DENY) {
+        EAI_LOG_WARN(LOG_MOD, "policy denied step: %s -> %s",
+                     step_name, step->target ? step->target : "(null)");
+        return EAI_ERR_PERMISSION;
+    }
+
+    if ((step->type == EAI_STEP_LEARN ||
+         step->type == EAI_STEP_FEEDBACK ||
+         step->type == EAI_STEP_PREFERENCE) &&
+        !orch->policy->allow_on_device_learning) {
+        EAI_LOG_WARN(LOG_MOD, "policy blocked adaptive step: %s", step_name);
+        return EAI_ERR_PERMISSION;
     }
 
     switch (step->type) {
@@ -85,7 +94,7 @@ static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_st
 
     case EAI_STEP_TOOL_CALL: {
         if (!orch->tools || !step->target) return EAI_ERR_INVALID;
-        if (orch->policy && !orch->policy->allow_external_tools) {
+        if (!orch->policy->allow_external_tools) {
             EAI_LOG_WARN(LOG_MOD, "policy blocked external tool call: %s", step->target);
             return EAI_ERR_PERMISSION;
         }
@@ -133,10 +142,6 @@ static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_st
         return EAI_OK;
 
     case EAI_STEP_LEARN: {
-        if (orch->policy && !orch->policy->allow_on_device_learning) {
-            EAI_LOG_WARN(LOG_MOD, "policy blocked on-device learning step: %s", step_name);
-            return EAI_ERR_PERMISSION;
-        }
         if (!orch->adaptive) {
             EAI_LOG_WARN(LOG_MOD, "learn step skipped — no adaptive engine");
             return EAI_OK;
@@ -221,7 +226,7 @@ static eai_status_t run_workflow_loop(eai_fw_orchestrator_t *orch)
            orch->current_step >= 0 &&
            orch->current_step < orch->active_workflow->step_count) {
         eai_status_t s = eai_fw_orch_step(orch);
-        if (s != EAI_OK && orch->state == EAI_ORCH_ERROR) {
+        if (s != EAI_OK) {
             EAI_LOG_ERROR(LOG_MOD, "workflow failed at step %d", orch->current_step);
             return s;
         }

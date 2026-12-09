@@ -80,6 +80,10 @@ bool eai_fw_adaptive_should_train(const eai_fw_adaptive_t *adaptive,
 eai_status_t eai_fw_adaptive_run_training_cycle(eai_fw_adaptive_t *adaptive)
 {
     if (!adaptive) return EAI_ERR_INVALID;
+    if (adaptive->policy && !adaptive->policy->allow_on_device_learning) {
+        EAI_LOG_WARN(LOG_MOD, "policy blocked training cycle (allow_on_device_learning=false)");
+        return EAI_ERR_PERMISSION;
+    }
     if (!adaptive->runtime) return EAI_ERR_INVALID;
     if (!adaptive->training || adaptive->training->count == 0) {
         EAI_LOG_DEBUG(LOG_MOD, "no training samples, skipping cycle");
@@ -96,9 +100,13 @@ eai_status_t eai_fw_adaptive_run_training_cycle(eai_fw_adaptive_t *adaptive)
     if (adaptive->policy)
         max_steps = adaptive->policy->max_training_steps_per_cycle;
 
-    int batch_size = (int)max_steps;
-    if (batch_size > adaptive->training->count)
-        batch_size = adaptive->training->count;
+    if (max_steps == 0) {
+        EAI_LOG_DEBUG(LOG_MOD, "max_training_steps_per_cycle is 0, skipping cycle");
+        return EAI_OK;
+    }
+
+    int batch_size = adaptive->training->count;
+    if (max_steps < (uint32_t)batch_size) batch_size = (int)max_steps;
     if (batch_size > 32) batch_size = 32;
 
     eai_training_sample_t *samples = calloc((size_t)batch_size, sizeof(eai_training_sample_t));
@@ -145,6 +153,10 @@ eai_status_t eai_fw_adaptive_record_feedback(eai_fw_adaptive_t *adaptive,
                                               const char *input, const char *output)
 {
     if (!adaptive) return EAI_ERR_INVALID;
+    if (adaptive->policy && !adaptive->policy->allow_on_device_learning) {
+        EAI_LOG_WARN(LOG_MOD, "policy blocked feedback recording (allow_on_device_learning=false)");
+        return EAI_ERR_PERMISSION;
+    }
 
     /* record in feedback buffer */
     if (adaptive->feedback) {

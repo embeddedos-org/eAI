@@ -29,8 +29,20 @@ void         eai_fw_adaptive_shutdown(eai_fw_adaptive_t *adaptive);
 bool         eai_fw_adaptive_should_train(const eai_fw_adaptive_t *adaptive,
                                            uint32_t available_ram_mb,
                                            float cpu_temp_c);
+/**
+ * @brief Run one bounded training batch up to @c max_training_steps_per_cycle steps.
+ * @return EAI_OK on success (or no samples / 0 max steps), EAI_ERR_PERMISSION if
+ *         @c adaptive->policy sets @c allow_on_device_learning = false,
+ *         EAI_ERR_UNSUPPORTED if @c runtime lacks @c train_step, or EAI_ERR_INVALID.
+ */
 eai_status_t eai_fw_adaptive_run_training_cycle(eai_fw_adaptive_t *adaptive);
 eai_status_t eai_fw_adaptive_update_preferences(eai_fw_adaptive_t *adaptive, float elapsed_days);
+
+/**
+ * @brief Record a feedback event (and positive training sample when score > 0.5).
+ * @return EAI_OK on success, EAI_ERR_PERMISSION if @c adaptive->policy sets
+ *         @c allow_on_device_learning = false, or EAI_ERR_INVALID / buffer error.
+ */
 eai_status_t eai_fw_adaptive_record_feedback(eai_fw_adaptive_t *adaptive,
                                               float score, const char *context,
                                               const char *input, const char *output);

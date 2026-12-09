@@ -1963,6 +1963,15 @@ static eai_status_t orch_test_reset_tool(const eai_kv_t *args, int count, eai_to
     return EAI_OK;
 }
 
+static eai_status_t orch_test_reset_fail_tool(const eai_kv_t *args, int count, eai_tool_result_t *res)
+{
+    (void)args; (void)count;
+    g_orch_tool_calls++;
+    if (res) memset(res, 0, sizeof(*res));
+    if (g_orch_cb_target) eai_fw_orch_reset(g_orch_cb_target);
+    return EAI_ERR_IO;
+}
+
 static void test_policy_wildcard_null_and_bounds(void)
 {
     TEST(policy_wildcard_null_and_bounds);
@@ -2004,6 +2013,10 @@ static void test_policy_wildcard_null_and_bounds(void)
         FAIL("overflowed rule_count did not fail closed");
         return;
     }
+    if (eai_fw_policy_check(NULL, "a", "b", "c") != EAI_POLICY_DENY) {
+        FAIL("NULL policy did not fail closed");
+        return;
+    }
     PASS();
 }
 
@@ -2043,7 +2056,8 @@ static void test_orch_policy_enforcement_and_bounds(void)
         return;
     }
 
-    /* allow_on_device_learning == false blocks EAI_STEP_LEARN. */
+    /* Setting pol.allow_on_device_learning = false blocks LEARN, FEEDBACK, PREFERENCE,
+     * and direct adaptive calls. */
     pol.allow_on_device_learning = false;
     eai_workflow_t learn_wf = {
         .name = "learn-wf",
@@ -2058,6 +2072,39 @@ static void test_orch_policy_enforcement_and_bounds(void)
         FAIL("allow_on_device_learning == false did not block EAI_STEP_LEARN");
         return;
     }
+    learn_wf.steps[0].type = EAI_STEP_FEEDBACK;
+    if (eai_fw_orch_run(&orch) != EAI_ERR_PERMISSION) {
+        FAIL("allow_on_device_learning == false did not block EAI_STEP_FEEDBACK");
+        return;
+    }
+    learn_wf.steps[0].type = EAI_STEP_PREFERENCE;
+    if (eai_fw_orch_run(&orch) != EAI_ERR_PERMISSION) {
+        FAIL("allow_on_device_learning == false did not block EAI_STEP_PREFERENCE");
+        return;
+    }
+
+    eai_fw_adaptive_t adaptive;
+    eai_fw_adaptive_init(&adaptive, NULL, &pol);
+    if (eai_fw_adaptive_record_feedback(&adaptive, 0.9f, "ctx", "in", "out") != EAI_ERR_PERMISSION ||
+        eai_fw_adaptive_run_training_cycle(&adaptive) != EAI_ERR_PERMISSION) {
+        eai_fw_adaptive_shutdown(&adaptive);
+        FAIL("adaptive callee did not enforce allow_on_device_learning == false");
+        return;
+    }
+    eai_fw_adaptive_shutdown(&adaptive);
+
+    /* NULL policy is rejected by init() and fails closed in exec_step(). */
+    eai_fw_orchestrator_t no_pol_orch;
+    if (eai_fw_orch_init(&no_pol_orch, NULL, &reg, NULL, NULL) != EAI_ERR_INVALID) {
+        FAIL("orch_init accepted NULL policy");
+        return;
+    }
+    orch.policy = NULL;
+    if (eai_fw_orch_step(&orch) != EAI_ERR_PERMISSION) {
+        FAIL("exec_step allowed execution with NULL policy");
+        return;
+    }
+    orch.policy = &pol;
 
     /* Wildcard DENY rule blocks steps with NULL target (e.g. DELAY). */
     eai_policy_rule_t deny_all = { .subject = "*", .resource = "*", .operation = "*", .action = EAI_POLICY_DENY };
@@ -2115,9 +2162,11 @@ static void test_orch_pause_resume_and_reset_lifecycle(void)
     eai_tool_t t_pause = { .name = "pause_tool", .description = "pause", .exec = orch_test_pause_tool };
     eai_tool_t t_count = { .name = "count_tool", .description = "count", .exec = orch_test_count_tool };
     eai_tool_t t_reset = { .name = "reset_tool", .description = "reset", .exec = orch_test_reset_tool };
+    eai_tool_t t_reset_fail = { .name = "reset_fail_tool", .description = "reset fail", .exec = orch_test_reset_fail_tool };
     eai_tool_register(&reg, &t_pause);
     eai_tool_register(&reg, &t_count);
     eai_tool_register(&reg, &t_reset);
+    eai_tool_register(&reg, &t_reset_fail);
 
     eai_fw_policy_t pol;
     eai_fw_policy_init(&pol);
@@ -2176,6 +2225,19 @@ static void test_orch_pause_resume_and_reset_lifecycle(void)
         g_orch_tool_calls != 1) {
         g_orch_cb_target = NULL;
         FAIL("reset during run left invalid state or ran subsequent steps");
+        return;
+    }
+
+    /* Reset coupled with a failing status must still propagate the step error. */
+    reset_wf.steps[0].target = "reset_fail_tool";
+    g_orch_tool_calls = 0;
+    if (eai_fw_orch_load_workflow(&orch, &reset_wf) != EAI_OK ||
+        eai_fw_orch_run(&orch) != EAI_ERR_IO ||
+        orch.active_workflow != NULL ||
+        orch.state != EAI_ORCH_IDLE ||
+        g_orch_tool_calls != 1) {
+        g_orch_cb_target = NULL;
+        FAIL("reset + error dropped failure status");
         return;
     }
 

@@ -25,16 +25,16 @@ typedef struct {
 typedef struct {
     eai_policy_rule_t rules[EAI_POLICY_MAX_RULES];
     int               rule_count;
-    bool              cloud_fallback;
-    bool              allow_external_tools;
-    uint32_t          max_inference_ms;
-    uint32_t          max_memory_mb;
+    bool              cloud_fallback;               /* Section 28 status: Planned — stored only, not yet enforced */
+    bool              allow_external_tools;         /* Enforced by orchestrator EAI_STEP_TOOL_CALL */
+    uint32_t          max_inference_ms;             /* Section 28 status: Planned — stored only, not yet enforced */
+    uint32_t          max_memory_mb;                /* Section 28 status: Planned — stored only, not yet enforced */
 
     /* Adaptive policy knobs */
-    bool              allow_on_device_learning;
-    uint32_t          max_training_steps_per_cycle;
-    uint32_t          user_data_retention_days;
-    bool              allow_adapter_updates;
+    bool              allow_on_device_learning;     /* Enforced by adaptive / orchestrator LEARN, FEEDBACK, PREFERENCE */
+    uint32_t          max_training_steps_per_cycle; /* Enforced by eai_fw_adaptive_run_training_cycle() */
+    uint32_t          user_data_retention_days;     /* Section 28 status: Planned — stored only, not yet enforced */
+    bool              allow_adapter_updates;        /* Section 28 status: Planned — stored only, not yet enforced */
 } eai_fw_policy_t;
 
 /**
@@ -55,9 +55,9 @@ eai_status_t      eai_fw_policy_add_rule(eai_fw_policy_t *policy, const eai_poli
  * @brief Evaluate policy rules against (@p subject, @p resource, @p operation).
  *
  * Pattern @c "*" matches any value, including @c NULL attributes. Fails closed
- * (returns @c EAI_POLICY_DENY) if @c policy->rule_count is out of range
- * [0, EAI_POLICY_MAX_RULES]. Returns @c EAI_POLICY_ALLOW if @p policy is NULL or
- * no rule matches.
+ * (returns @c EAI_POLICY_DENY) if @p policy is NULL or @c policy->rule_count
+ * is outside [0, EAI_POLICY_MAX_RULES]. Returns @c EAI_POLICY_ALLOW if no rule
+ * matches on a valid policy context.
  */
 eai_policy_action_t eai_fw_policy_check(const eai_fw_policy_t *policy,
                                          const char *subject,
