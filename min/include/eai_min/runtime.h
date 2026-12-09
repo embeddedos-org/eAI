@@ -15,12 +15,43 @@ typedef struct {
     bool                 initialized;
 } eai_min_runtime_t;
 
+/**
+ * @brief Initialize an EAI-Min runtime instance with a backend selected by @p type.
+ * @return EAI_OK on success, or EAI_ERR_INVALID if @p rt is NULL.
+ */
 eai_status_t eai_min_runtime_create(eai_min_runtime_t *rt, eai_runtime_type_t type);
+
+/**
+ * @brief Load (or reload) a model into an initialized runtime.
+ *
+ * Unloads any previously loaded model before loading the new model. Does not
+ * modify @c rt->model_path on error. Note that @p model_path is borrowed (not
+ * copied) for the lifetime of the loaded runtime; @p manifest is copied by value.
+ *
+ * @return EAI_OK on success, EAI_ERR_INVALID if arguments are NULL/uninitialized,
+ *         or a backend error code.
+ */
 eai_status_t eai_min_runtime_load(eai_min_runtime_t *rt, const char *model_path,
                                    const eai_model_manifest_t *manifest);
+
+/**
+ * @brief Run text inference and write a NUL-terminated response into @p output.
+ *
+ * Copies at most @c output_size - 1 bytes (and at most @c sizeof(out.text) - 1)
+ * followed by @c '\\0'. When a backend error occurs after argument checks pass,
+ * sets @c output[0] = '\\0'.
+ *
+ * @return EAI_OK on success, EAI_ERR_INVALID if @p rt, @p prompt, or @p output
+ *         is NULL or @p output_size is 0, EAI_ERR_RUNTIME if the runtime is
+ *         not initialized/loaded, or the backend status on inference failure.
+ */
 eai_status_t eai_min_runtime_infer(eai_min_runtime_t *rt,
                                     const char *prompt,
                                     char *output, size_t output_size);
+
+/**
+ * @brief Unload any active model and shut down @p rt (safe on NULL).
+ */
 void         eai_min_runtime_destroy(eai_min_runtime_t *rt);
 
 /* Built-in runtime backends */

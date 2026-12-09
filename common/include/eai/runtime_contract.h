@@ -73,10 +73,39 @@ struct eai_runtime_s {
     eai_model_manifest_t     manifest;
 };
 
+/**
+ * @brief Initialize a generic runtime contract with the backend vtable @p ops.
+ * @return EAI_OK on success, EAI_ERR_INVALID if @p rt or @p ops is NULL, or ops->init() status.
+ */
 eai_status_t eai_runtime_init(eai_runtime_t *rt, const eai_runtime_ops_t *ops);
+
+/**
+ * @brief Load (or reload) a model into @p rt using manifest @p m and @p path.
+ *
+ * If @p rt already has a model loaded, calls eai_runtime_unload() before invoking
+ * @c ops->load_model so prior backend allocations are released and stale
+ * loaded state cannot persist if the replacement load fails.
+ *
+ * @return EAI_OK on success, EAI_ERR_INVALID on NULL arguments, EAI_ERR_UNSUPPORTED
+ *         if @c ops->load_model is NULL, or the backend error status.
+ */
 eai_status_t eai_runtime_load(eai_runtime_t *rt, const eai_model_manifest_t *m, const char *path);
+
+/**
+ * @brief Execute inference on a loaded runtime.
+ * @return EAI_OK on success, EAI_ERR_INVALID on NULL arguments, EAI_ERR_RUNTIME if not loaded,
+ *         or EAI_ERR_UNSUPPORTED if @c ops->infer is NULL.
+ */
 eai_status_t eai_runtime_infer(eai_runtime_t *rt, const eai_inference_input_t *in, eai_inference_output_t *out);
+
+/**
+ * @brief Unload any active model from @p rt and clear @c rt->loaded / @c rt->manifest.
+ */
 eai_status_t eai_runtime_unload(eai_runtime_t *rt);
+
+/**
+ * @brief Shut down @p rt via @c ops->shutdown (safe on NULL).
+ */
 void         eai_runtime_shutdown(eai_runtime_t *rt);
 
 /* Adaptive runtime operations */

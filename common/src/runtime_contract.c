@@ -59,6 +59,11 @@ eai_status_t eai_runtime_load(eai_runtime_t *rt, const eai_model_manifest_t *m, 
     if (!rt || !rt->ops || !m || !path) return EAI_ERR_INVALID;
     if (!rt->ops->load_model) return EAI_ERR_UNSUPPORTED;
 
+    if (rt->loaded) {
+        eai_status_t unload_status = eai_runtime_unload(rt);
+        if (unload_status != EAI_OK) return unload_status;
+    }
+
     eai_status_t s = rt->ops->load_model(rt, m, path);
     if (s == EAI_OK) {
         rt->loaded = true;
@@ -88,6 +93,7 @@ eai_status_t eai_runtime_unload(eai_runtime_t *rt)
         s = rt->ops->unload_model(rt);
     }
     rt->loaded = false;
+    memset(&rt->manifest, 0, sizeof(rt->manifest));
     return s;
 }
 

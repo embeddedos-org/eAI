@@ -668,6 +668,205 @@ static void test_sec_verify_boot_status_unreadable_fails_closed(void)
 }
 #endif
 
+static int g_spy_unload_calls = 0;
+static eai_status_t g_spy_load_status = EAI_OK;
+
+static eai_status_t spy_load_model(eai_runtime_t *rt, const eai_model_manifest_t *m, const char *p)
+{
+    (void)m; (void)p;
+    if (g_spy_load_status == EAI_OK) {
+        rt->ctx = (void *)(uintptr_t)0x1;
+    }
+    return g_spy_load_status;
+}
+
+static eai_status_t spy_unload_model(eai_runtime_t *rt)
+{
+    g_spy_unload_calls++;
+    rt->ctx = NULL;
+    return EAI_OK;
+}
+
+static const eai_runtime_ops_t spy_ops = {
+    .name         = "spy",
+    .load_model   = spy_load_model,
+    .unload_model = spy_unload_model,
+};
+
+static void write_valid_eaim_file(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    uint32_t hdr[8] = {0x4D494145u, 1u, 1u, 2u, 2u, 6u, 0u, 0u};
+    uint32_t desc[4] = {2u, 2u, 2u, 0u};
+    float weights[6] = {0.5f, 0.5f, 0.1f, 0.1f, 0.2f, 0.0f};
+    fwrite(hdr, sizeof(uint32_t), 8, f);
+    fwrite(desc, sizeof(uint32_t), 4, f);
+    fwrite(weights, sizeof(float), 6, f);
+    fclose(f);
+}
+
+static void test_min_runtime_infer_bounds_and_null_guards(void)
+{
+    TEST(min_runtime_infer_bounds_and_null_guards);
+    char buf[64];
+    eai_min_runtime_t rt;
+    memset(&rt, 0, sizeof(rt));
+
+    if (eai_min_runtime_infer(NULL, "hi", buf, sizeof(buf)) != EAI_ERR_INVALID ||
+        eai_min_runtime_infer(&rt, "hi", buf, sizeof(buf)) != EAI_ERR_RUNTIME) {
+        FAIL("did not reject NULL or uninitialized runtime");
+        return;
+    }
+
+    if (eai_min_runtime_create(&rt, EAI_RUNTIME_CUSTOM) != EAI_OK) {
+        FAIL("runtime create failed");
+        return;
+    }
+    if (eai_min_runtime_infer(&rt, "hi", buf, sizeof(buf)) != EAI_ERR_RUNTIME) {
+        eai_min_runtime_destroy(&rt);
+        FAIL("unloaded runtime did not return EAI_ERR_RUNTIME");
+        return;
+    }
+
+    eai_model_manifest_t manifest;
+    memset(&manifest, 0, sizeof(manifest));
+    strncpy(manifest.name, "bounds-test", sizeof(manifest.name) - 1);
+    if (eai_min_runtime_load(&rt, "bounds_missing.eaim", &manifest) != EAI_OK) {
+        eai_min_runtime_destroy(&rt);
+        FAIL("fallback load failed");
+        return;
+    }
+
+    uint8_t canary[64];
+    memset(canary, 0xAA, sizeof(canary));
+    if (eai_min_runtime_infer(&rt, NULL, buf, sizeof(buf)) != EAI_ERR_INVALID ||
+        eai_min_runtime_infer(&rt, "hi", NULL, sizeof(buf)) != EAI_ERR_INVALID ||
+        eai_min_runtime_infer(&rt, "hi", (char *)canary, 0) != EAI_ERR_INVALID) {
+        eai_min_runtime_destroy(&rt);
+        FAIL("NULL prompt/output or output_size==0 was not rejected");
+        return;
+    }
+    for (size_t i = 0; i < sizeof(canary); i++) {
+        if (canary[i] != 0xAA) {
+            eai_min_runtime_destroy(&rt);
+            FAIL("output_size==0 wrote past zero-capacity buffer");
+            return;
+        }
+    }
+
+    /* output_size == 1 writes only the NUL terminator without overflowing canary[1..63]. */
+    if (eai_min_runtime_infer(&rt, "hi", (char *)canary, 1) != EAI_OK || canary[0] != '\0') {
+        eai_min_runtime_destroy(&rt);
+        FAIL("output_size==1 did not terminate cleanly");
+        return;
+    }
+    for (size_t i = 1; i < sizeof(canary); i++) {
+        if (canary[i] != 0xAA) {
+            eai_min_runtime_destroy(&rt);
+            FAIL("output_size==1 overwrote past index 0");
+            return;
+        }
+    }
+
+    char tiny[8];
+    if (eai_min_runtime_infer(&rt, "hi", tiny, sizeof(tiny)) != EAI_OK || strlen(tiny) != 7) {
+        eai_min_runtime_destroy(&rt);
+        FAIL("small buffer truncation failed");
+        return;
+    }
+
+    eai_min_runtime_destroy(&rt);
+    PASS();
+}
+
+static void test_min_runtime_reload_and_stub_ops_guards(void)
+{
+    TEST(min_runtime_reload_and_stub_ops_guards);
+    const char *path1 = "test_min_reload_1.eaim";
+    const char *path2 = "test_min_reload_2.eaim";
+    const char *missing = "test_min_reload_missing.eaim";
+    write_valid_eaim_file(path1);
+    write_valid_eaim_file(path2);
+
+    eai_min_runtime_t rt;
+    eai_model_manifest_t manifest;
+    memset(&manifest, 0, sizeof(manifest));
+    strncpy(manifest.name, "reload-test", sizeof(manifest.name) - 1);
+
+    if (eai_min_runtime_create(&rt, EAI_RUNTIME_CUSTOM) != EAI_OK ||
+        eai_min_runtime_load(&rt, path1, &manifest) != EAI_OK ||
+        rt.base.ctx == NULL ||
+        rt.model_path != path1) {
+        remove(path1); remove(path2);
+        eai_min_runtime_destroy(&rt);
+        FAIL("initial binary model load failed");
+        return;
+    }
+
+    char out[64];
+    if (eai_min_runtime_infer(&rt, "hi", out, sizeof(out)) != EAI_OK ||
+        strncmp(out, "class=", 6) != 0) {
+        remove(path1); remove(path2);
+        eai_min_runtime_destroy(&rt);
+        FAIL("binary model inference failed");
+        return;
+    }
+
+    /* Reload with another binary model, then with stub fallback: no leaked ctx across reloads. */
+    if (eai_min_runtime_load(&rt, path2, &manifest) != EAI_OK || rt.base.ctx == NULL ||
+        eai_min_runtime_load(&rt, missing, &manifest) != EAI_OK || rt.base.ctx != NULL ||
+        rt.model_path != missing) {
+        remove(path1); remove(path2);
+        eai_min_runtime_destroy(&rt);
+        FAIL("reload or stub fallback failed");
+        return;
+    }
+
+    /* Failed load preserves rt.model_path rather than overwriting it before validation. */
+    if (eai_min_runtime_load(&rt, "bad.eaim", NULL) != EAI_ERR_INVALID ||
+        rt.model_path != missing) {
+        remove(path1); remove(path2);
+        eai_min_runtime_destroy(&rt);
+        FAIL("invalid load mutated model_path");
+        return;
+    }
+    eai_min_runtime_destroy(&rt);
+    remove(path1);
+    remove(path2);
+
+    /* Direct eai_runtime_load contract: reloads call unload_model and clear loaded on error. */
+    g_spy_unload_calls = 0;
+    g_spy_load_status = EAI_OK;
+    eai_runtime_t crt;
+    if (eai_runtime_init(&crt, &spy_ops) != EAI_OK ||
+        eai_runtime_load(&crt, &manifest, "m1") != EAI_OK ||
+        g_spy_unload_calls != 0 ||
+        eai_runtime_load(&crt, &manifest, "m2") != EAI_OK ||
+        g_spy_unload_calls != 1) {
+        FAIL("eai_runtime_load did not unload prior model on reload");
+        return;
+    }
+    g_spy_load_status = EAI_ERR_IO;
+    if (eai_runtime_load(&crt, &manifest, "m3") != EAI_ERR_IO ||
+        g_spy_unload_calls != 2 || crt.loaded || crt.ctx != NULL) {
+        FAIL("failed reload left stale loaded state");
+        return;
+    }
+
+    /* Direct stub_ops NULL guards. */
+    eai_inference_input_t in = {0};
+    eai_inference_output_t iout;
+    if (eai_runtime_stub_ops.init(NULL) != EAI_ERR_INVALID ||
+        eai_runtime_stub_ops.load_model(NULL, &manifest, "x") != EAI_ERR_INVALID ||
+        eai_runtime_stub_ops.infer(NULL, &in, &iout) != EAI_ERR_INVALID ||
+        eai_runtime_stub_ops.unload_model(NULL) != EAI_ERR_INVALID) {
+        FAIL("stub ops did not reject NULL arguments");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Min Tests ===\n");
@@ -692,6 +891,8 @@ int main(void)
     test_sec_verify_boot_traced_fails_closed();
     test_sec_verify_boot_status_unreadable_fails_closed();
 #endif
+    test_min_runtime_infer_bounds_and_null_guards();
+    test_min_runtime_reload_and_stub_ops_guards();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
