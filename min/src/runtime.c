@@ -149,9 +149,10 @@ static void eaim_model_free(eaim_model_t *m) {
  * Returns EAI_OK on success.
  */
 static eai_status_t eaim_model_load(eaim_model_t *m, const uint8_t *buf, size_t buf_len) {
+    if (!m) return EAI_ERR_INVALID;
     memset(m, 0, sizeof(*m));
 
-    if (buf_len < 32) {
+    if (!buf || buf_len < 32) {
         EAI_LOG_ERROR(LOG_MOD, "model buffer too small for header (%zu bytes)", buf_len);
         return EAI_ERR_INVALID;
     }
@@ -304,8 +305,11 @@ static eai_status_t eaim_model_infer(eaim_model_t *m,
 
 /* ---- Stub runtime (for development/testing without real backends) ---- */
 
+static eai_status_t stub_unload_model(eai_runtime_t *rt);
+
 static eai_status_t stub_init(eai_runtime_t *rt)
 {
+    if (!rt) return EAI_ERR_INVALID;
     EAI_LOG_INFO(LOG_MOD, "stub runtime initialized");
     return EAI_OK;
 }
@@ -314,6 +318,14 @@ static eai_status_t stub_load_model(eai_runtime_t *rt,
                                      const eai_model_manifest_t *manifest,
                                      const char *model_path)
 {
+    if (!rt || !manifest || !model_path) return EAI_ERR_INVALID;
+
+    /* Free any previously loaded model when called directly via eai_runtime_stub_ops. */
+    if (rt->ctx || rt->loaded) {
+        eai_status_t u = stub_unload_model(rt);
+        if (u != EAI_OK) return u;
+    }
+
     EAI_LOG_INFO(LOG_MOD, "stub: loading model '%s' from %s", manifest->name, model_path);
 
     /* Try to load binary model file */
@@ -371,6 +383,7 @@ static eai_status_t stub_infer(eai_runtime_t *rt,
                                 const eai_inference_input_t *in,
                                 eai_inference_output_t *out)
 {
+    if (!rt || !in || !out) return EAI_ERR_INVALID;
     if (!rt->loaded) return EAI_ERR_RUNTIME;
 
     memset(out, 0, sizeof(*out));
@@ -412,7 +425,12 @@ static eai_status_t stub_infer(eai_runtime_t *rt,
 
         int n = snprintf(out->text, sizeof(out->text),
                          "class=%d confidence=%.4f", best_idx, best_val);
-        out->text_len = (size_t)(n > 0 ? n : 0);
+        size_t max_text = sizeof(out->text) - 1;
+        if (n < 0) {
+            out->text_len = 0;
+        } else {
+            out->text_len = (size_t)n < max_text ? (size_t)n : max_text;
+        }
         out->confidence = best_val;
         out->tokens_used = (uint32_t)in->text_len;
         out->latency_ms = 1;
@@ -436,6 +454,7 @@ static eai_status_t stub_infer(eai_runtime_t *rt,
 
 static eai_status_t stub_unload_model(eai_runtime_t *rt)
 {
+    if (!rt) return EAI_ERR_INVALID;
     if (rt->ctx) {
         eaim_model_t *model = (eaim_model_t *)rt->ctx;
         eaim_model_free(model);
@@ -449,6 +468,7 @@ static eai_status_t stub_unload_model(eai_runtime_t *rt)
 
 static void stub_shutdown(eai_runtime_t *rt)
 {
+    if (!rt) return;
     if (rt->loaded) {
         stub_unload_model(rt);
     }
@@ -511,15 +531,21 @@ eai_status_t eai_min_runtime_load(eai_min_runtime_t *rt, const char *model_path,
                                    const eai_model_manifest_t *manifest)
 {
     if (!rt || !rt->initialized) return EAI_ERR_INVALID;
-    rt->model_path = model_path;
-    return eai_runtime_load(&rt->base, manifest, model_path);
+    eai_status_t s = eai_runtime_load(&rt->base, manifest, model_path);
+    if (s == EAI_OK) {
+        rt->model_path = model_path;
+    } else if (!rt->base.loaded) {
+        rt->model_path = NULL;
+    }
+    return s;
 }
 
 eai_status_t eai_min_runtime_infer(eai_min_runtime_t *rt,
                                     const char *prompt,
                                     char *output, size_t output_size)
 {
-    if (!rt || !rt->initialized || !rt->base.loaded) return EAI_ERR_RUNTIME;
+    if (!rt || !prompt || !output || output_size == 0) return EAI_ERR_INVALID;
+    if (!rt->initialized || !rt->base.loaded) return EAI_ERR_RUNTIME;
 
     eai_inference_input_t in = {
         .text     = prompt,
@@ -532,9 +558,14 @@ eai_status_t eai_min_runtime_infer(eai_min_runtime_t *rt,
     memset(&out, 0, sizeof(out));
 
     eai_status_t s = eai_runtime_infer(&rt->base, &in, &out);
-    if (s != EAI_OK) return s;
+    if (s != EAI_OK) {
+        output[0] = '\0';
+        return s;
+    }
 
-    size_t copy_len = out.text_len < output_size - 1 ? out.text_len : output_size - 1;
+    size_t max_src = sizeof(out.text) - 1;
+    size_t avail = out.text_len < max_src ? out.text_len : max_src;
+    size_t copy_len = avail < output_size - 1 ? avail : output_size - 1;
     memcpy(output, out.text, copy_len);
     output[copy_len] = '\0';
 
@@ -546,5 +577,6 @@ void eai_min_runtime_destroy(eai_min_runtime_t *rt)
     if (!rt) return;
     if (rt->base.loaded) eai_runtime_unload(&rt->base);
     eai_runtime_shutdown(&rt->base);
+    rt->model_path = NULL;
     rt->initialized = false;
 }

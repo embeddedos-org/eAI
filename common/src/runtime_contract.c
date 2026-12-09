@@ -59,6 +59,11 @@ eai_status_t eai_runtime_load(eai_runtime_t *rt, const eai_model_manifest_t *m, 
     if (!rt || !rt->ops || !m || !path) return EAI_ERR_INVALID;
     if (!rt->ops->load_model) return EAI_ERR_UNSUPPORTED;
 
+    if (rt->loaded) {
+        eai_status_t unload_status = eai_runtime_unload(rt);
+        if (unload_status != EAI_OK) return unload_status;
+    }
+
     eai_status_t s = rt->ops->load_model(rt, m, path);
     if (s == EAI_OK) {
         rt->loaded = true;
@@ -83,12 +88,16 @@ eai_status_t eai_runtime_unload(eai_runtime_t *rt)
     if (!rt || !rt->ops) return EAI_ERR_INVALID;
     if (!rt->loaded) return EAI_OK;
 
-    eai_status_t s = EAI_OK;
     if (rt->ops->unload_model) {
-        s = rt->ops->unload_model(rt);
+        eai_status_t s = rt->ops->unload_model(rt);
+        if (s != EAI_OK) {
+            /* Keep loaded and manifest intact so caller/reload can retry. */
+            return s;
+        }
     }
     rt->loaded = false;
-    return s;
+    memset(&rt->manifest, 0, sizeof(rt->manifest));
+    return EAI_OK;
 }
 
 void eai_runtime_shutdown(eai_runtime_t *rt)
