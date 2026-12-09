@@ -7,6 +7,7 @@
 #include "eai/common.h"
 #include "eai_fw/eai_framework.h"
 #include "test_net_util.h"
+#include "eai_fw/connector.h"
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
@@ -1907,6 +1908,30 @@ static void test_netsec_replace_cert_lifecycle(void)
     PASS();
 }
 
+static void test_fw_modbus_ops_linkage(void)
+{
+    TEST(fw_modbus_ops_linkage);
+    if (!eai_connector_modbus_ops.name ||
+        strcmp(eai_connector_modbus_ops.name, "modbus") != 0 ||
+        eai_connector_modbus_ops.type != EAI_CONN_MODBUS ||
+        !eai_connector_modbus_ops.connect ||
+        !eai_connector_modbus_ops.read) {
+        FAIL("eai_connector_modbus_ops descriptor incomplete");
+        return;
+    }
+#ifdef EAI_HAS_HOST_SOCKETS
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+    uint8_t buf[8] = {0};
+    size_t nread = 0;
+    if (eai_connector_modbus_ops.read(&conn, "0", buf, sizeof(buf), &nread) != EAI_ERR_CONNECT) {
+        FAIL("disconnected modbus read did not return EAI_ERR_CONNECT");
+        return;
+    }
+#endif
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -1945,6 +1970,7 @@ int main(void)
     test_sc_duplicate_name_blocked_vendor_not_shadowed();
     test_sc_trust_downgrade_and_add_invalidate_verification();
     test_sc_validation_bounds_and_license();
+    test_fw_modbus_ops_linkage();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);

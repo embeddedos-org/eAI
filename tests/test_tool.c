@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "eai/common.h"
+#include "eai/tools_builtin.h"
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while (0)
@@ -182,6 +183,25 @@ static void test_tool_param_types_and_constants(void)
     PASS();
 }
 
+static void test_builtin_tools_register_linkage(void)
+{
+    TEST(builtin_tools_register_linkage);
+    static eai_tool_registry_t reg;
+    eai_tool_registry_init(&reg);
+
+    if (eai_tools_register_builtins(&reg) != EAI_OK) {
+        FAIL("eai_tools_register_builtins failed");
+        return;
+    }
+    if (!eai_tool_find(&reg, "mqtt.publish") ||
+        !eai_tool_find(&reg, "device.read_sensor") ||
+        !eai_tool_find(&reg, "http.get")) {
+        FAIL("expected builtin tools missing after registration");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Tool Registry Tests ===\n");
@@ -191,6 +211,7 @@ int main(void)
     test_find_tool();
     test_exec_tool_and_errors();
     test_tool_param_types_and_constants();
+    test_builtin_tools_register_linkage();
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
