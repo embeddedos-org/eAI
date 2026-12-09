@@ -194,11 +194,23 @@ static void test_builtin_tools_register_linkage(void)
         return;
     }
     if (!eai_tool_find(&reg, "mqtt.publish") ||
-        !eai_tool_find(&reg, "device.read_sensor") ||
-        !eai_tool_find(&reg, "http.get")) {
+        !eai_tool_find(&reg, "device.read_sensor")) {
         FAIL("expected builtin tools missing after registration");
         return;
     }
+    /* http.get is only registered when host sockets exist; on a
+       Generic/bare-metal target eai_tools_register_builtins() omits it. */
+#ifdef EAI_HAS_HOST_SOCKETS
+    if (!eai_tool_find(&reg, "http.get")) {
+        FAIL("http.get missing despite EAI_HAS_HOST_SOCKETS");
+        return;
+    }
+#else
+    if (eai_tool_find(&reg, "http.get")) {
+        FAIL("http.get registered without EAI_HAS_HOST_SOCKETS");
+        return;
+    }
+#endif
     PASS();
 }
 
