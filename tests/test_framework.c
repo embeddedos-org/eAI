@@ -4,6 +4,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "eai/common.h"
 #include "eai_fw/eai_framework.h"
 #include "test_net_util.h"

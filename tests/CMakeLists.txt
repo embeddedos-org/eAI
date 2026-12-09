@@ -97,9 +97,12 @@ add_test(NAME eai_min_tests COMMAND eai_test_min)
 if(EAI_BUILD_FRAMEWORK)
     add_executable(eai_test_framework test_framework.c)
     target_link_libraries(eai_test_framework PRIVATE eai_common eai_framework)
-    if(WIN32)
-        target_link_libraries(eai_test_framework PRIVATE ws2_32)
-    elseif(UNIX AND NOT ANDROID)
+    # Deliberately NOT linking ws2_32 here. eai_framework declares it PUBLIC
+    # under WIN32 and eai_common now links it too, so this target must pick
+    # Winsock up transitively. Re-adding a manual ws2_32 would let the suite
+    # keep linking even if that propagation regressed, which is exactly the
+    # breakage #172 is about.
+    if(UNIX AND NOT ANDROID)
         target_link_libraries(eai_test_framework PRIVATE pthread)
     endif()
     add_test(NAME eai_framework_tests COMMAND eai_test_framework)
