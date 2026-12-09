@@ -322,7 +322,8 @@ static eai_status_t stub_load_model(eai_runtime_t *rt,
 
     /* Free any previously loaded model when called directly via eai_runtime_stub_ops. */
     if (rt->ctx || rt->loaded) {
-        stub_unload_model(rt);
+        eai_status_t u = stub_unload_model(rt);
+        if (u != EAI_OK) return u;
     }
 
     EAI_LOG_INFO(LOG_MOD, "stub: loading model '%s' from %s", manifest->name, model_path);
@@ -467,6 +468,7 @@ static eai_status_t stub_unload_model(eai_runtime_t *rt)
 
 static void stub_shutdown(eai_runtime_t *rt)
 {
+    if (!rt) return;
     if (rt->loaded) {
         stub_unload_model(rt);
     }
@@ -532,6 +534,8 @@ eai_status_t eai_min_runtime_load(eai_min_runtime_t *rt, const char *model_path,
     eai_status_t s = eai_runtime_load(&rt->base, manifest, model_path);
     if (s == EAI_OK) {
         rt->model_path = model_path;
+    } else if (!rt->base.loaded) {
+        rt->model_path = NULL;
     }
     return s;
 }

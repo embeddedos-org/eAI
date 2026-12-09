@@ -88,13 +88,16 @@ eai_status_t eai_runtime_unload(eai_runtime_t *rt)
     if (!rt || !rt->ops) return EAI_ERR_INVALID;
     if (!rt->loaded) return EAI_OK;
 
-    eai_status_t s = EAI_OK;
     if (rt->ops->unload_model) {
-        s = rt->ops->unload_model(rt);
+        eai_status_t s = rt->ops->unload_model(rt);
+        if (s != EAI_OK) {
+            /* Keep loaded and manifest intact so caller/reload can retry. */
+            return s;
+        }
     }
     rt->loaded = false;
     memset(&rt->manifest, 0, sizeof(rt->manifest));
-    return s;
+    return EAI_OK;
 }
 
 void eai_runtime_shutdown(eai_runtime_t *rt)

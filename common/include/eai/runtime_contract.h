@@ -100,6 +100,12 @@ eai_status_t eai_runtime_infer(eai_runtime_t *rt, const eai_inference_input_t *i
 
 /**
  * @brief Unload any active model from @p rt and clear @c rt->loaded / @c rt->manifest.
+ *
+ * If @c ops->unload_model returns a non-EAI_OK status, @c rt->loaded and
+ * @c rt->manifest remain intact so the caller or a subsequent reload can retry.
+ *
+ * @return EAI_OK on success (or if already unloaded), EAI_ERR_INVALID on NULL arguments,
+ *         or the backend @c ops->unload_model error status.
  */
 eai_status_t eai_runtime_unload(eai_runtime_t *rt);
 
