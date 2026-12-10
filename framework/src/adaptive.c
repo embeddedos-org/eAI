@@ -13,7 +13,7 @@ eai_status_t eai_fw_adaptive_init(eai_fw_adaptive_t *adaptive,
                                    eai_runtime_t *runtime,
                                    eai_fw_policy_t *policy)
 {
-    if (!adaptive) return EAI_ERR_INVALID;
+    if (!adaptive || !policy) return EAI_ERR_INVALID;
     memset(adaptive, 0, sizeof(*adaptive));
     adaptive->runtime = runtime;
     adaptive->policy = policy;
@@ -55,8 +55,8 @@ bool eai_fw_adaptive_should_train(const eai_fw_adaptive_t *adaptive,
     if (!adaptive) return false;
     if (!adaptive->config.enable_learning) return false;
 
-    /* check policy */
-    if (adaptive->policy && !adaptive->policy->allow_on_device_learning)
+    /* Fail closed when policy is absent or learning is disabled. */
+    if (!adaptive->policy || !adaptive->policy->allow_on_device_learning)
         return false;
 
     /* resource gating */
@@ -80,12 +80,12 @@ bool eai_fw_adaptive_should_train(const eai_fw_adaptive_t *adaptive,
 eai_status_t eai_fw_adaptive_run_training_cycle(eai_fw_adaptive_t *adaptive)
 {
     if (!adaptive) return EAI_ERR_INVALID;
-    if (adaptive->policy && !adaptive->policy->allow_on_device_learning) {
-        EAI_LOG_WARN(LOG_MOD, "policy blocked training cycle (allow_on_device_learning=false)");
+    if (!adaptive->policy || !adaptive->policy->allow_on_device_learning) {
+        EAI_LOG_WARN(LOG_MOD, "policy missing or blocked training cycle");
         return EAI_ERR_PERMISSION;
     }
     if (!adaptive->runtime) return EAI_ERR_INVALID;
-    if (!adaptive->training || adaptive->training->count == 0) {
+    if (!adaptive->training || adaptive->training->count <= 0) {
         EAI_LOG_DEBUG(LOG_MOD, "no training samples, skipping cycle");
         return EAI_OK;
     }
@@ -96,9 +96,7 @@ eai_status_t eai_fw_adaptive_run_training_cycle(eai_fw_adaptive_t *adaptive)
         return EAI_ERR_UNSUPPORTED;
     }
 
-    uint32_t max_steps = adaptive->config.max_training_steps_per_cycle;
-    if (adaptive->policy)
-        max_steps = adaptive->policy->max_training_steps_per_cycle;
+    uint32_t max_steps = adaptive->policy->max_training_steps_per_cycle;
 
     if (max_steps == 0) {
         EAI_LOG_DEBUG(LOG_MOD, "max_training_steps_per_cycle is 0, skipping cycle");
@@ -145,6 +143,10 @@ eai_status_t eai_fw_adaptive_run_training_cycle(eai_fw_adaptive_t *adaptive)
 eai_status_t eai_fw_adaptive_update_preferences(eai_fw_adaptive_t *adaptive, float elapsed_days)
 {
     if (!adaptive || !adaptive->prefs) return EAI_ERR_INVALID;
+    if (!adaptive->policy || !adaptive->policy->allow_on_device_learning) {
+        EAI_LOG_WARN(LOG_MOD, "policy missing or blocked preference update");
+        return EAI_ERR_PERMISSION;
+    }
     return eai_pref_decay(adaptive->prefs, elapsed_days);
 }
 
@@ -153,8 +155,8 @@ eai_status_t eai_fw_adaptive_record_feedback(eai_fw_adaptive_t *adaptive,
                                               const char *input, const char *output)
 {
     if (!adaptive) return EAI_ERR_INVALID;
-    if (adaptive->policy && !adaptive->policy->allow_on_device_learning) {
-        EAI_LOG_WARN(LOG_MOD, "policy blocked feedback recording (allow_on_device_learning=false)");
+    if (!adaptive->policy || !adaptive->policy->allow_on_device_learning) {
+        EAI_LOG_WARN(LOG_MOD, "policy missing or blocked feedback recording");
         return EAI_ERR_PERMISSION;
     }
 

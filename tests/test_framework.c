@@ -2084,13 +2084,30 @@ static void test_orch_policy_enforcement_and_bounds(void)
     }
 
     eai_fw_adaptive_t adaptive;
+    if (eai_fw_adaptive_init(&adaptive, NULL, NULL) != EAI_ERR_INVALID) {
+        FAIL("adaptive_init accepted NULL policy");
+        return;
+    }
     eai_fw_adaptive_init(&adaptive, NULL, &pol);
-    if (eai_fw_adaptive_record_feedback(&adaptive, 0.9f, "ctx", "in", "out") != EAI_ERR_PERMISSION ||
+    if (eai_fw_adaptive_should_train(&adaptive, 1024, 30.0f) ||
+        eai_fw_adaptive_update_preferences(&adaptive, 1.0f) != EAI_ERR_PERMISSION ||
+        eai_fw_adaptive_record_feedback(&adaptive, 0.9f, "ctx", "in", "out") != EAI_ERR_PERMISSION ||
         eai_fw_adaptive_run_training_cycle(&adaptive) != EAI_ERR_PERMISSION) {
         eai_fw_adaptive_shutdown(&adaptive);
         FAIL("adaptive callee did not enforce allow_on_device_learning == false");
         return;
     }
+    pol.allow_on_device_learning = true;
+    adaptive.policy = NULL;
+    if (eai_fw_adaptive_should_train(&adaptive, 1024, 30.0f) ||
+        eai_fw_adaptive_update_preferences(&adaptive, 1.0f) != EAI_ERR_PERMISSION ||
+        eai_fw_adaptive_record_feedback(&adaptive, 0.9f, "ctx", "in", "out") != EAI_ERR_PERMISSION ||
+        eai_fw_adaptive_run_training_cycle(&adaptive) != EAI_ERR_PERMISSION) {
+        eai_fw_adaptive_shutdown(&adaptive);
+        FAIL("adaptive callee failed open with NULL policy");
+        return;
+    }
+    pol.allow_on_device_learning = false;
     eai_fw_adaptive_shutdown(&adaptive);
 
     /* NULL policy is rejected by init() and fails closed in exec_step(). */
