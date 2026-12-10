@@ -66,8 +66,21 @@ typedef struct {
     char              adapter_hash[72];
 } eai_model_manifest_t;
 
+/**
+ * @brief Load key-value model manifest fields from @p path into @p m.
+ */
 eai_status_t eai_manifest_load(eai_model_manifest_t *m, const char *path);
+
+/**
+ * @brief Validate required fields (@c name, @c version), enum values (@c kind, @c runtime),
+ *        and array counts (@c input_count, @c output_count, @c compat_arch_count).
+ * @return EAI_OK when valid, or EAI_ERR_INVALID if @p m is NULL or any field is invalid.
+ */
 eai_status_t eai_manifest_validate(const eai_model_manifest_t *m);
+
+/**
+ * @brief Print formatted manifest summary to stdout (safe on out-of-range enum fields).
+ */
 void         eai_manifest_print(const eai_model_manifest_t *m);
 
 #ifdef __cplusplus
