@@ -1934,6 +1934,334 @@ static void test_fw_modbus_ops_linkage(void)
     PASS();
 }
 
+static eai_fw_orchestrator_t *g_orch_cb_target = NULL;
+static int g_orch_tool_calls = 0;
+
+static eai_status_t orch_test_count_tool(const eai_kv_t *args, int count, eai_tool_result_t *res)
+{
+    (void)args; (void)count;
+    g_orch_tool_calls++;
+    if (res) memset(res, 0, sizeof(*res));
+    return EAI_OK;
+}
+
+static eai_status_t orch_test_pause_tool(const eai_kv_t *args, int count, eai_tool_result_t *res)
+{
+    (void)args; (void)count;
+    g_orch_tool_calls++;
+    if (res) memset(res, 0, sizeof(*res));
+    if (g_orch_cb_target) return eai_fw_orch_pause(g_orch_cb_target);
+    return EAI_ERR_INVALID;
+}
+
+static eai_status_t orch_test_reset_tool(const eai_kv_t *args, int count, eai_tool_result_t *res)
+{
+    (void)args; (void)count;
+    g_orch_tool_calls++;
+    if (res) memset(res, 0, sizeof(*res));
+    if (g_orch_cb_target) eai_fw_orch_reset(g_orch_cb_target);
+    return EAI_OK;
+}
+
+static eai_status_t orch_test_reset_fail_tool(const eai_kv_t *args, int count, eai_tool_result_t *res)
+{
+    (void)args; (void)count;
+    g_orch_tool_calls++;
+    if (res) memset(res, 0, sizeof(*res));
+    if (g_orch_cb_target) eai_fw_orch_reset(g_orch_cb_target);
+    return EAI_ERR_IO;
+}
+
+static void test_policy_wildcard_null_and_bounds(void)
+{
+    TEST(policy_wildcard_null_and_bounds);
+    eai_fw_policy_t pol;
+    eai_fw_policy_init(&pol);
+
+    eai_policy_rule_t bad_null = { .subject = "*", .resource = NULL, .operation = "exec", .action = EAI_POLICY_DENY };
+    eai_policy_rule_t bad_act = { .subject = "*", .resource = "*", .operation = "*", .action = (eai_policy_action_t)99 };
+    if (eai_fw_policy_add_rule(&pol, &bad_null) != EAI_ERR_INVALID ||
+        eai_fw_policy_add_rule(&pol, &bad_act) != EAI_ERR_INVALID ||
+        pol.rule_count != 0) {
+        FAIL("add_rule accepted NULL field or invalid action");
+        return;
+    }
+
+    eai_policy_rule_t audit_all = { .subject = "*", .resource = "*", .operation = "*", .action = EAI_POLICY_AUDIT };
+    eai_policy_rule_t deny_all = { .subject = "*", .resource = "*", .operation = "*", .action = EAI_POLICY_DENY };
+    if (eai_fw_policy_add_rule(&pol, &audit_all) != EAI_OK ||
+        eai_fw_policy_check(&pol, NULL, NULL, NULL) != EAI_POLICY_AUDIT) {
+        FAIL("wildcard audit rule failed with NULL attributes");
+        return;
+    }
+
+    eai_fw_policy_init(&pol);
+    if (eai_fw_policy_add_rule(&pol, &deny_all) != EAI_OK ||
+        eai_fw_policy_check(&pol, "orchestrator", NULL, "exec") != EAI_POLICY_DENY ||
+        eai_fw_policy_check(&pol, NULL, "res", NULL) != EAI_POLICY_DENY) {
+        FAIL("wildcard deny rule bypassed when attributes were NULL");
+        return;
+    }
+
+    pol.rule_count = -1;
+    if (eai_fw_policy_check(&pol, "a", "b", "c") != EAI_POLICY_DENY) {
+        FAIL("negative rule_count did not fail closed");
+        return;
+    }
+    pol.rule_count = EAI_POLICY_MAX_RULES + 1;
+    if (eai_fw_policy_check(&pol, "a", "b", "c") != EAI_POLICY_DENY) {
+        FAIL("overflowed rule_count did not fail closed");
+        return;
+    }
+    if (eai_fw_policy_check(NULL, "a", "b", "c") != EAI_POLICY_DENY) {
+        FAIL("NULL policy did not fail closed");
+        return;
+    }
+    PASS();
+}
+
+static void test_orch_policy_enforcement_and_bounds(void)
+{
+    TEST(orch_policy_enforcement_and_bounds);
+    eai_tool_registry_t reg;
+    eai_tool_registry_init(&reg);
+    eai_tool_t t = { .name = "count_tool", .description = "count", .exec = orch_test_count_tool };
+    eai_tool_register(&reg, &t);
+
+    eai_fw_policy_t pol;
+    eai_fw_policy_init(&pol); /* allow_external_tools == false */
+
+    eai_fw_orchestrator_t orch;
+    eai_fw_orch_init(&orch, NULL, &reg, NULL, &pol);
+
+    eai_workflow_t tool_wf = {
+        .name = "tool-wf",
+        .step_count = 1,
+        .steps = {{
+            .type = EAI_STEP_TOOL_CALL, .name = "s0", .target = "count_tool",
+            .next_on_success = -1, .next_on_failure = -1
+        }},
+    };
+    g_orch_tool_calls = 0;
+    if (eai_fw_orch_load_workflow(&orch, &tool_wf) != EAI_OK ||
+        eai_fw_orch_run(&orch) != EAI_ERR_PERMISSION ||
+        g_orch_tool_calls != 0) {
+        FAIL("allow_external_tools == false did not block tool call");
+        return;
+    }
+
+    pol.allow_external_tools = true;
+    if (eai_fw_orch_run(&orch) != EAI_OK || g_orch_tool_calls != 1) {
+        FAIL("tool call failed when allow_external_tools == true");
+        return;
+    }
+
+    /* Setting pol.allow_on_device_learning = false blocks LEARN, FEEDBACK, PREFERENCE,
+     * and direct adaptive calls. */
+    pol.allow_on_device_learning = false;
+    eai_workflow_t learn_wf = {
+        .name = "learn-wf",
+        .step_count = 1,
+        .steps = {{
+            .type = EAI_STEP_LEARN, .name = "learn0", .target = NULL,
+            .next_on_success = -1, .next_on_failure = -1
+        }},
+    };
+    if (eai_fw_orch_load_workflow(&orch, &learn_wf) != EAI_OK ||
+        eai_fw_orch_run(&orch) != EAI_ERR_PERMISSION) {
+        FAIL("allow_on_device_learning == false did not block EAI_STEP_LEARN");
+        return;
+    }
+    learn_wf.steps[0].type = EAI_STEP_FEEDBACK;
+    if (eai_fw_orch_run(&orch) != EAI_ERR_PERMISSION) {
+        FAIL("allow_on_device_learning == false did not block EAI_STEP_FEEDBACK");
+        return;
+    }
+    learn_wf.steps[0].type = EAI_STEP_PREFERENCE;
+    if (eai_fw_orch_run(&orch) != EAI_ERR_PERMISSION) {
+        FAIL("allow_on_device_learning == false did not block EAI_STEP_PREFERENCE");
+        return;
+    }
+
+    eai_fw_adaptive_t adaptive;
+    if (eai_fw_adaptive_init(&adaptive, NULL, NULL) != EAI_ERR_INVALID) {
+        FAIL("adaptive_init accepted NULL policy");
+        return;
+    }
+    eai_fw_adaptive_init(&adaptive, NULL, &pol);
+    if (eai_fw_adaptive_should_train(&adaptive, 1024, 30.0f) ||
+        eai_fw_adaptive_update_preferences(&adaptive, 1.0f) != EAI_ERR_PERMISSION ||
+        eai_fw_adaptive_record_feedback(&adaptive, 0.9f, "ctx", "in", "out") != EAI_ERR_PERMISSION ||
+        eai_fw_adaptive_run_training_cycle(&adaptive) != EAI_ERR_PERMISSION) {
+        eai_fw_adaptive_shutdown(&adaptive);
+        FAIL("adaptive callee did not enforce allow_on_device_learning == false");
+        return;
+    }
+    pol.allow_on_device_learning = true;
+    adaptive.policy = NULL;
+    if (eai_fw_adaptive_should_train(&adaptive, 1024, 30.0f) ||
+        eai_fw_adaptive_update_preferences(&adaptive, 1.0f) != EAI_ERR_PERMISSION ||
+        eai_fw_adaptive_record_feedback(&adaptive, 0.9f, "ctx", "in", "out") != EAI_ERR_PERMISSION ||
+        eai_fw_adaptive_run_training_cycle(&adaptive) != EAI_ERR_PERMISSION) {
+        eai_fw_adaptive_shutdown(&adaptive);
+        FAIL("adaptive callee failed open with NULL policy");
+        return;
+    }
+    pol.allow_on_device_learning = false;
+    eai_fw_adaptive_shutdown(&adaptive);
+
+    /* NULL policy is rejected by init() and fails closed in exec_step(). */
+    eai_fw_orchestrator_t no_pol_orch;
+    if (eai_fw_orch_init(&no_pol_orch, NULL, &reg, NULL, NULL) != EAI_ERR_INVALID) {
+        FAIL("orch_init accepted NULL policy");
+        return;
+    }
+    orch.policy = NULL;
+    if (eai_fw_orch_step(&orch) != EAI_ERR_PERMISSION) {
+        FAIL("exec_step allowed execution with NULL policy");
+        return;
+    }
+    orch.policy = &pol;
+
+    /* Wildcard DENY rule blocks steps with NULL target (e.g. DELAY). */
+    eai_policy_rule_t deny_all = { .subject = "*", .resource = "*", .operation = "*", .action = EAI_POLICY_DENY };
+    eai_fw_policy_add_rule(&pol, &deny_all);
+    eai_workflow_t delay_wf = {
+        .name = "delay-wf",
+        .step_count = 1,
+        .steps = {{
+            .type = EAI_STEP_DELAY, .name = "d0", .target = NULL,
+            .next_on_success = -1, .next_on_failure = -1
+        }},
+    };
+    if (eai_fw_orch_load_workflow(&orch, &delay_wf) != EAI_OK ||
+        eai_fw_orch_run(&orch) != EAI_ERR_PERMISSION) {
+        FAIL("wildcard deny bypassed on NULL step->target");
+        return;
+    }
+
+    /* Invalid workflow step_count, current_step, param_count, and NULL params are rejected safely. */
+    eai_workflow_t bad_wf = { .name = "bad", .step_count = EAI_FW_MAX_WORKFLOW_STEPS + 1 };
+    if (eai_fw_orch_load_workflow(&orch, &bad_wf) != EAI_ERR_INVALID) {
+        FAIL("load_workflow accepted step_count > MAX");
+        return;
+    }
+
+    eai_fw_policy_init(&pol);
+    delay_wf.steps[0].param_count = 9;
+    eai_fw_orch_load_workflow(&orch, &delay_wf);
+    if (eai_fw_orch_step(&orch) != EAI_ERR_INVALID) {
+        FAIL("step accepted param_count > 8");
+        return;
+    }
+    delay_wf.steps[0].param_count = 1;
+    delay_wf.steps[0].type = EAI_STEP_FEEDBACK;
+    delay_wf.steps[0].params[0].key = NULL;
+    delay_wf.steps[0].params[0].value = "0.5";
+    orch.current_step = -1;
+    if (eai_fw_orch_step(&orch) != EAI_ERR_INVALID) {
+        FAIL("step accepted negative current_step");
+        return;
+    }
+    orch.current_step = 0;
+    if (eai_fw_orch_step(&orch) != EAI_OK) {
+        FAIL("NULL param key caused failure on EAI_STEP_FEEDBACK");
+        return;
+    }
+    PASS();
+}
+
+static void test_orch_pause_resume_and_reset_lifecycle(void)
+{
+    TEST(orch_pause_resume_and_reset_lifecycle);
+    eai_tool_registry_t reg;
+    eai_tool_registry_init(&reg);
+    eai_tool_t t_pause = { .name = "pause_tool", .description = "pause", .exec = orch_test_pause_tool };
+    eai_tool_t t_count = { .name = "count_tool", .description = "count", .exec = orch_test_count_tool };
+    eai_tool_t t_reset = { .name = "reset_tool", .description = "reset", .exec = orch_test_reset_tool };
+    eai_tool_t t_reset_fail = { .name = "reset_fail_tool", .description = "reset fail", .exec = orch_test_reset_fail_tool };
+    eai_tool_register(&reg, &t_pause);
+    eai_tool_register(&reg, &t_count);
+    eai_tool_register(&reg, &t_reset);
+    eai_tool_register(&reg, &t_reset_fail);
+
+    eai_fw_policy_t pol;
+    eai_fw_policy_init(&pol);
+    pol.allow_external_tools = true;
+
+    eai_fw_orchestrator_t orch;
+    g_orch_cb_target = &orch;
+    eai_fw_orch_init(&orch, NULL, &reg, NULL, &pol);
+
+    eai_workflow_t pause_wf = {
+        .name = "pause-resume-wf",
+        .step_count = 2,
+        .steps = {
+            { .type = EAI_STEP_TOOL_CALL, .name = "s0", .target = "pause_tool",
+              .next_on_success = -1, .next_on_failure = -1 },
+            { .type = EAI_STEP_TOOL_CALL, .name = "s1", .target = "count_tool",
+              .next_on_success = -1, .next_on_failure = -1 },
+        },
+    };
+    g_orch_tool_calls = 0;
+    if (eai_fw_orch_load_workflow(&orch, &pause_wf) != EAI_OK ||
+        eai_fw_orch_run(&orch) != EAI_OK ||
+        orch.state != EAI_ORCH_PAUSED ||
+        orch.current_step != 1 ||
+        g_orch_tool_calls != 1) {
+        g_orch_cb_target = NULL;
+        FAIL("pause during run did not preserve EAI_ORCH_PAUSED state");
+        return;
+    }
+
+    if (eai_fw_orch_resume(&orch) != EAI_OK ||
+        orch.state != EAI_ORCH_IDLE ||
+        g_orch_tool_calls != 2) {
+        g_orch_cb_target = NULL;
+        FAIL("resume did not complete remaining step cleanly");
+        return;
+    }
+
+    /* Reset called from within a step callback must not dereference NULL active_workflow. */
+    eai_workflow_t reset_wf = {
+        .name = "reset-wf",
+        .step_count = 2,
+        .steps = {
+            { .type = EAI_STEP_TOOL_CALL, .name = "s0", .target = "reset_tool",
+              .next_on_success = -1, .next_on_failure = -1 },
+            { .type = EAI_STEP_TOOL_CALL, .name = "s1", .target = "count_tool",
+              .next_on_success = -1, .next_on_failure = -1 },
+        },
+    };
+    g_orch_tool_calls = 0;
+    if (eai_fw_orch_load_workflow(&orch, &reset_wf) != EAI_OK ||
+        eai_fw_orch_run(&orch) != EAI_OK ||
+        orch.active_workflow != NULL ||
+        orch.state != EAI_ORCH_IDLE ||
+        orch.current_step != 0 ||
+        g_orch_tool_calls != 1) {
+        g_orch_cb_target = NULL;
+        FAIL("reset during run left invalid state or ran subsequent steps");
+        return;
+    }
+
+    /* Reset coupled with a failing status must still propagate the step error. */
+    reset_wf.steps[0].target = "reset_fail_tool";
+    g_orch_tool_calls = 0;
+    if (eai_fw_orch_load_workflow(&orch, &reset_wf) != EAI_OK ||
+        eai_fw_orch_run(&orch) != EAI_ERR_IO ||
+        orch.active_workflow != NULL ||
+        orch.state != EAI_ORCH_IDLE ||
+        g_orch_tool_calls != 1) {
+        g_orch_cb_target = NULL;
+        FAIL("reset + error dropped failure status");
+        return;
+    }
+
+    g_orch_cb_target = NULL;
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -1973,6 +2301,9 @@ int main(void)
     test_sc_trust_downgrade_and_add_invalidate_verification();
     test_sc_validation_bounds_and_license();
     test_fw_modbus_ops_linkage();
+    test_policy_wildcard_null_and_bounds();
+    test_orch_policy_enforcement_and_bounds();
+    test_orch_pause_resume_and_reset_lifecycle();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
