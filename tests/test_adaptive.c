@@ -253,6 +253,53 @@ TEST(test_pref_long_key)
     return 0;
 }
 
+TEST(test_pref_validation_and_nan_guards)
+{
+    eai_preference_store_t store;
+    eai_pref_init(&store, NULL);
+    assert(eai_pref_set(&store, "seed", "ok", EAI_PREF_STRING, 0.9f) == EAI_OK);
+
+    /* Newlines/CRs in key or value would break pipe-delimited record lines. */
+    assert(eai_pref_set(&store, "bad\rkey", "val", EAI_PREF_STRING, 0.5f) == EAI_ERR_INVALID);
+    assert(eai_pref_set(&store, "k", "line1\nforged|x|0|1.0|0.98", EAI_PREF_STRING, 0.5f) == EAI_ERR_INVALID);
+    assert(eai_pref_set(&store, "k", "line1\rline2", EAI_PREF_STRING, 0.5f) == EAI_ERR_INVALID);
+
+    /* Oversized value, invalid enum type, and NaN/out-of-range weights fail closed. */
+    char long_val[EAI_PREF_VALUE_MAX + 8];
+    memset(long_val, 'v', sizeof(long_val) - 1);
+    long_val[sizeof(long_val) - 1] = '\0';
+    assert(eai_pref_set(&store, "k", long_val, EAI_PREF_STRING, 0.5f) == EAI_ERR_INVALID);
+    assert(eai_pref_set(&store, "k", "v", (eai_preference_type_t)99, 0.5f) == EAI_ERR_INVALID);
+    assert(eai_pref_set(&store, "k", "v", (eai_preference_type_t)-1, 0.5f) == EAI_ERR_INVALID);
+    assert(eai_pref_set(&store, "k", "v", EAI_PREF_STRING, NAN) == EAI_ERR_INVALID);
+    assert(eai_pref_set(&store, "k", "v", EAI_PREF_STRING, -0.1f) == EAI_ERR_INVALID);
+    assert(eai_pref_set(&store, "k", "v", EAI_PREF_STRING, 1.1f) == EAI_ERR_INVALID);
+
+    /* Non-finite decay must fail without wiping existing preferences. */
+    assert(eai_pref_decay(&store, NAN) == EAI_ERR_INVALID);
+    assert(eai_pref_decay(&store, INFINITY) == EAI_ERR_INVALID);
+    assert(store.count == 1);
+    assert(strcmp(eai_pref_get(&store, "seed"), "ok") == 0);
+
+    /* Load must skip corrupted type/NaN weight/decay rows and drain over-long lines. */
+    const char *path = "test_prefs_corrupt.dat";
+    FILE *fp = fopen(path, "w");
+    assert(fp != NULL);
+    fprintf(fp, "bad_type|v|99|0.500000|0.980000\n");
+    fprintf(fp, "bad_weight|v|0|nan|0.980000\n");
+    fprintf(fp, "bad_decay|v|0|0.500000|1.500000\n");
+    fprintf(fp, "valid_key|a|b|0|0.750000|0.900000\r\n");
+    fclose(fp);
+
+    eai_preference_store_t loaded;
+    eai_pref_init(&loaded, path);
+    assert(eai_pref_load(&loaded) == EAI_OK);
+    remove(path);
+    assert(loaded.count == 1);
+    assert(strcmp(eai_pref_get(&loaded, "valid_key"), "a|b") == 0);
+    return 0;
+}
+
 /* ========== Feedback Buffer Tests ========== */
 
 TEST(test_feedback_init)
@@ -289,6 +336,8 @@ TEST(test_feedback_invalid_score)
 
     assert(eai_feedback_record(&buf, 1.5f, "too high", 0, 0) == EAI_ERR_INVALID);
     assert(eai_feedback_record(&buf, -1.5f, "too low", 0, 0) == EAI_ERR_INVALID);
+    assert(eai_feedback_record(&buf, NAN, "nan", 0, 0) == EAI_ERR_INVALID);
+    assert(eai_feedback_record(&buf, INFINITY, "inf", 0, 0) == EAI_ERR_INVALID);
     assert(buf.count == 0);
     return 0;
 }
@@ -339,6 +388,8 @@ TEST(test_training_buf_add)
     eai_training_buf_init(&buf);
 
     assert(eai_training_buf_add(&buf, "input text", "target text", 0.9f) == EAI_OK);
+    assert(eai_training_buf_add(&buf, "input text", "target text", NAN) == EAI_ERR_INVALID);
+    assert(eai_training_buf_add(&buf, "input text", "target text", INFINITY) == EAI_ERR_INVALID);
     assert(buf.count == 1);
 
     eai_training_sample_t out[1];
@@ -426,6 +477,7 @@ int main(void)
     RUN(test_pref_clear);
     RUN(test_pref_eviction);
     RUN(test_pref_long_key);
+    RUN(test_pref_validation_and_nan_guards);
 
     printf("\n[Feedback Buffer]\n");
     RUN(test_feedback_init);

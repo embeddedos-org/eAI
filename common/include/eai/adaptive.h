@@ -41,15 +41,20 @@ typedef struct {
 } eai_preference_store_t;
 
 eai_status_t eai_pref_init(eai_preference_store_t *store, const char *storage_path);
-/* Keys must be shorter than EAI_PREF_KEY_MAX and must not contain '|' or '\n';
- * invalid keys return EAI_ERR_INVALID. */
+/* Keys must be shorter than EAI_PREF_KEY_MAX, values shorter than
+ * EAI_PREF_VALUE_MAX, type a valid eai_preference_type_t, weight finite in
+ * [0.0f, 1.0f], and neither key ('|', '\n', '\r') nor value ('\n', '\r') may
+ * contain record delimiters; invalid arguments return EAI_ERR_INVALID. */
 eai_status_t eai_pref_set(eai_preference_store_t *store, const char *key, const char *value,
                            eai_preference_type_t type, float weight);
 const char  *eai_pref_get(const eai_preference_store_t *store, const char *key);
 float        eai_pref_get_weight(const eai_preference_store_t *store, const char *key);
 eai_status_t eai_pref_delete(eai_preference_store_t *store, const char *key);
+/* Rejects non-finite elapsed_days with EAI_ERR_INVALID; <= 0.0f is a no-op. */
 eai_status_t eai_pref_decay(eai_preference_store_t *store, float elapsed_days);
+/* Persists the store to disk, returning EAI_ERR_IO on open/write/close error. */
 eai_status_t eai_pref_save(const eai_preference_store_t *store);
+/* Reloads pipe-delimited records, skipping malformed entries or invalid values. */
 eai_status_t eai_pref_load(eai_preference_store_t *store);
 void         eai_pref_clear(eai_preference_store_t *store);
 int          eai_pref_count(const eai_preference_store_t *store);
@@ -71,6 +76,7 @@ typedef struct {
 } eai_feedback_buffer_t;
 
 eai_status_t eai_feedback_init(eai_feedback_buffer_t *buf);
+/* Score must be finite in [-1.0f, 1.0f]; returns EAI_ERR_INVALID otherwise. */
 eai_status_t eai_feedback_record(eai_feedback_buffer_t *buf, float score, const char *context,
                                   uint32_t input_hash, uint32_t output_hash);
 int          eai_feedback_get_recent(const eai_feedback_buffer_t *buf, eai_feedback_t *out, int max_count);
@@ -94,6 +100,7 @@ typedef struct {
 } eai_training_buffer_t;
 
 eai_status_t eai_training_buf_init(eai_training_buffer_t *buf);
+/* Score must be finite; returns EAI_ERR_INVALID on NaN/Inf. */
 eai_status_t eai_training_buf_add(eai_training_buffer_t *buf, const char *input,
                                    const char *target, float score);
 int          eai_training_buf_get_batch(const eai_training_buffer_t *buf,

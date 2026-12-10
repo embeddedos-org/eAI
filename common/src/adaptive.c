@@ -10,6 +10,33 @@
 
 /* ========== Preference Store ========== */
 
+static bool pref_type_valid(eai_preference_type_t type)
+{
+    return type >= EAI_PREF_STRING && type <= EAI_PREF_JSON;
+}
+
+static bool pref_unit_float_valid(float v)
+{
+    return isfinite(v) && v >= 0.0f && v <= 1.0f;
+}
+
+static bool pref_store_valid(const eai_preference_store_t *store)
+{
+    return store && store->count >= 0 && store->count <= EAI_PREF_MAX_ENTRIES;
+}
+
+static bool feedback_buf_valid(const eai_feedback_buffer_t *buf)
+{
+    return buf && buf->count >= 0 && buf->count <= EAI_FEEDBACK_MAX &&
+           buf->head >= 0 && buf->head < EAI_FEEDBACK_MAX;
+}
+
+static bool training_buf_valid(const eai_training_buffer_t *buf)
+{
+    return buf && buf->count >= 0 && buf->count <= EAI_TRAINING_BUF_MAX &&
+           buf->head >= 0 && buf->head < EAI_TRAINING_BUF_MAX;
+}
+
 eai_status_t eai_pref_init(eai_preference_store_t *store, const char *storage_path)
 {
     if (!store) return EAI_ERR_INVALID;
@@ -22,6 +49,7 @@ eai_status_t eai_pref_init(eai_preference_store_t *store, const char *storage_pa
 
 static int pref_find_index(const eai_preference_store_t *store, const char *key)
 {
+    if (!pref_store_valid(store) || !key) return -1;
     for (int i = 0; i < store->count; i++) {
         if (strcmp(store->entries[i].key, key) == 0)
             return i;
@@ -32,13 +60,18 @@ static int pref_find_index(const eai_preference_store_t *store, const char *key)
 eai_status_t eai_pref_set(eai_preference_store_t *store, const char *key, const char *value,
                            eai_preference_type_t type, float weight)
 {
-    if (!store || !key || !value) return EAI_ERR_INVALID;
+    if (!pref_store_valid(store) || !key || !value) return EAI_ERR_INVALID;
+    if (!pref_type_valid(type) || !pref_unit_float_valid(weight)) return EAI_ERR_INVALID;
 
-    /* Key is stored cut to EAI_PREF_KEY_MAX - 1 characters, while
-     * pref_find_index() compares the whole key; '|' and '\n' corrupt the
-     * pipe-delimited record format on disk. */
-    if (strlen(key) >= EAI_PREF_KEY_MAX) return EAI_ERR_INVALID;
-    if (strchr(key, '|') || strchr(key, '\n')) return EAI_ERR_INVALID;
+    /* Key and value lengths must fit without truncation, and record delimiters
+     * ('|' in keys, '\n'/'\r' in keys or values) must not split pipe-delimited
+     * lines on save/load. */
+    if (strlen(key) >= EAI_PREF_KEY_MAX || strlen(value) >= EAI_PREF_VALUE_MAX)
+        return EAI_ERR_INVALID;
+    if (strchr(key, '|') || strchr(key, '\n') || strchr(key, '\r'))
+        return EAI_ERR_INVALID;
+    if (strchr(value, '\n') || strchr(value, '\r'))
+        return EAI_ERR_INVALID;
 
     int idx = pref_find_index(store, key);
     if (idx >= 0) {
@@ -80,7 +113,7 @@ eai_status_t eai_pref_set(eai_preference_store_t *store, const char *key, const 
 
 const char *eai_pref_get(const eai_preference_store_t *store, const char *key)
 {
-    if (!store || !key) return NULL;
+    if (!pref_store_valid(store) || !key) return NULL;
     int idx = pref_find_index(store, key);
     if (idx < 0) return NULL;
     return store->entries[idx].value;
@@ -88,7 +121,7 @@ const char *eai_pref_get(const eai_preference_store_t *store, const char *key)
 
 float eai_pref_get_weight(const eai_preference_store_t *store, const char *key)
 {
-    if (!store || !key) return 0.0f;
+    if (!pref_store_valid(store) || !key) return 0.0f;
     int idx = pref_find_index(store, key);
     if (idx < 0) return 0.0f;
     return store->entries[idx].weight;
@@ -96,7 +129,7 @@ float eai_pref_get_weight(const eai_preference_store_t *store, const char *key)
 
 eai_status_t eai_pref_delete(eai_preference_store_t *store, const char *key)
 {
-    if (!store || !key) return EAI_ERR_INVALID;
+    if (!pref_store_valid(store) || !key) return EAI_ERR_INVALID;
     int idx = pref_find_index(store, key);
     if (idx < 0) return EAI_ERR_NOT_FOUND;
 
@@ -110,7 +143,7 @@ eai_status_t eai_pref_delete(eai_preference_store_t *store, const char *key)
 
 eai_status_t eai_pref_decay(eai_preference_store_t *store, float elapsed_days)
 {
-    if (!store) return EAI_ERR_INVALID;
+    if (!pref_store_valid(store) || !isfinite(elapsed_days)) return EAI_ERR_INVALID;
     if (elapsed_days <= 0.0f) return EAI_OK;
 
     for (int i = 0; i < store->count; i++) {
@@ -134,18 +167,22 @@ eai_status_t eai_pref_decay(eai_preference_store_t *store, float elapsed_days)
 
 eai_status_t eai_pref_save(const eai_preference_store_t *store)
 {
-    if (!store || store->storage_path[0] == '\0') return EAI_ERR_INVALID;
+    if (!pref_store_valid(store) || store->storage_path[0] == '\0')
+        return EAI_ERR_INVALID;
 
     FILE *fp = fopen(store->storage_path, "w");
     if (!fp) return EAI_ERR_IO;
 
     for (int i = 0; i < store->count; i++) {
         const eai_preference_t *p = &store->entries[i];
-        fprintf(fp, "%s|%s|%d|%.6f|%.6f\n",
-                p->key, p->value, (int)p->type, p->weight, p->decay_rate);
+        if (fprintf(fp, "%s|%s|%d|%.6f|%.6f\n",
+                    p->key, p->value, (int)p->type, p->weight, p->decay_rate) < 0) {
+            fclose(fp);
+            return EAI_ERR_IO;
+        }
     }
 
-    fclose(fp);
+    if (fclose(fp) != 0) return EAI_ERR_IO;
     return EAI_OK;
 }
 
@@ -159,9 +196,16 @@ eai_status_t eai_pref_load(eai_preference_store_t *store)
     store->count = 0;
     char line[1024];
     while (fgets(line, sizeof(line), fp) && store->count < EAI_PREF_MAX_ENTRIES) {
-        /* strip newline */
         size_t len = strlen(line);
-        if (len > 0 && line[len - 1] == '\n') line[len - 1] = '\0';
+        /* Drain over-long lines without splitting their tail into another record. */
+        if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+            int ch;
+            while ((ch = fgetc(fp)) != '\n' && ch != EOF) {}
+            continue;
+        }
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
 
         eai_preference_t *p = &store->entries[store->count];
         int type_int;
@@ -173,7 +217,7 @@ eai_status_t eai_pref_load(eai_preference_store_t *store)
         char *key_end = strchr(line, '|');
         char *num = NULL;
         if (key_end) {
-            char *q = line + strlen(line);
+            char *q = line + len;
             int bars = 0;
             while (q > key_end && bars < 3) {
                 q--;
@@ -183,10 +227,14 @@ eai_status_t eai_pref_load(eai_preference_store_t *store)
         }
 
         if (num && sscanf(num + 1, "%d|%f|%f", &type_int, &weight, &decay) == 3) {
+            if (!pref_type_valid((eai_preference_type_t)type_int) ||
+                !pref_unit_float_valid(weight) || !pref_unit_float_valid(decay)) {
+                continue;
+            }
             size_t key_len = (size_t)(key_end - line);
             size_t val_len = (size_t)(num - (key_end + 1));
-            if (key_len > EAI_PREF_KEY_MAX - 1) continue; /* do not store an unreachable key */
-            if (val_len > EAI_PREF_VALUE_MAX - 1) val_len = EAI_PREF_VALUE_MAX - 1;
+            if (key_len > EAI_PREF_KEY_MAX - 1 || val_len > EAI_PREF_VALUE_MAX - 1)
+                continue;
             memcpy(p->key, line, key_len);
             p->key[key_len] = '\0';
             memcpy(p->value, key_end + 1, val_len);
@@ -199,7 +247,11 @@ eai_status_t eai_pref_load(eai_preference_store_t *store)
         }
     }
 
-    fclose(fp);
+    if (ferror(fp)) {
+        fclose(fp);
+        return EAI_ERR_IO;
+    }
+    if (fclose(fp) != 0) return EAI_ERR_IO;
     return EAI_OK;
 }
 
@@ -211,7 +263,7 @@ void eai_pref_clear(eai_preference_store_t *store)
 
 int eai_pref_count(const eai_preference_store_t *store)
 {
-    if (!store) return 0;
+    if (!pref_store_valid(store)) return 0;
     return store->count;
 }
 
@@ -227,8 +279,8 @@ eai_status_t eai_feedback_init(eai_feedback_buffer_t *buf)
 eai_status_t eai_feedback_record(eai_feedback_buffer_t *buf, float score, const char *context,
                                   uint32_t input_hash, uint32_t output_hash)
 {
-    if (!buf) return EAI_ERR_INVALID;
-    if (score < -1.0f || score > 1.0f) return EAI_ERR_INVALID;
+    if (!feedback_buf_valid(buf)) return EAI_ERR_INVALID;
+    if (!isfinite(score) || score < -1.0f || score > 1.0f) return EAI_ERR_INVALID;
 
     eai_feedback_t *entry = &buf->entries[buf->head];
     entry->input_hash = input_hash;
@@ -251,7 +303,7 @@ eai_status_t eai_feedback_record(eai_feedback_buffer_t *buf, float score, const 
 
 int eai_feedback_get_recent(const eai_feedback_buffer_t *buf, eai_feedback_t *out, int max_count)
 {
-    if (!buf || !out || max_count <= 0) return 0;
+    if (!feedback_buf_valid(buf) || !out || max_count <= 0) return 0;
 
     int n = buf->count < max_count ? buf->count : max_count;
     for (int i = 0; i < n; i++) {
@@ -263,7 +315,7 @@ int eai_feedback_get_recent(const eai_feedback_buffer_t *buf, eai_feedback_t *ou
 
 float eai_feedback_avg_score(const eai_feedback_buffer_t *buf, int recent_n)
 {
-    if (!buf || buf->count == 0 || recent_n <= 0) return 0.0f;
+    if (!feedback_buf_valid(buf) || buf->count == 0 || recent_n <= 0) return 0.0f;
 
     int n = buf->count < recent_n ? buf->count : recent_n;
     float sum = 0.0f;
@@ -293,7 +345,8 @@ eai_status_t eai_training_buf_init(eai_training_buffer_t *buf)
 eai_status_t eai_training_buf_add(eai_training_buffer_t *buf, const char *input,
                                    const char *target, float score)
 {
-    if (!buf || !input || !target) return EAI_ERR_INVALID;
+    if (!training_buf_valid(buf) || !input || !target || !isfinite(score))
+        return EAI_ERR_INVALID;
 
     eai_training_sample_t *sample = &buf->entries[buf->head];
     strncpy(sample->input_text, input, EAI_TRAINING_TEXT_MAX - 1);
@@ -313,7 +366,7 @@ eai_status_t eai_training_buf_add(eai_training_buffer_t *buf, const char *input,
 int eai_training_buf_get_batch(const eai_training_buffer_t *buf,
                                 eai_training_sample_t *out, int max_count)
 {
-    if (!buf || !out || max_count <= 0) return 0;
+    if (!training_buf_valid(buf) || !out || max_count <= 0) return 0;
 
     int n = buf->count < max_count ? buf->count : max_count;
     for (int i = 0; i < n; i++) {
@@ -332,7 +385,7 @@ void eai_training_buf_clear(eai_training_buffer_t *buf)
 
 int eai_training_buf_count(const eai_training_buffer_t *buf)
 {
-    if (!buf) return 0;
+    if (!training_buf_valid(buf)) return 0;
     return buf->count;
 }
 
