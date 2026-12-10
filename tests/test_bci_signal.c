@@ -197,6 +197,68 @@ static void test_signal_clear(void)
     PASS();
 }
 
+static void test_signal_and_preprocess_guards(void)
+{
+    TEST(signal_and_preprocess_guards);
+    eai_bci_signal_t sig;
+    eai_bci_signal_init(&sig, 2, 250);
+    eai_bci_sample_t sample = {0};
+    sample.channels[0] = 4.0f;
+    sample.channels[1] = 2.0f;
+    eai_bci_signal_push(&sig, &sample);
+
+    /* window_size <= 0 must return 0.0f without dividing by zero (NaN) */
+    float p_zero = eai_bci_band_power(&sig, 0, 0);
+    float p_neg  = eai_bci_band_power(&sig, 0, -5);
+    if (isnan(p_zero) || p_zero != 0.0f || isnan(p_neg) || p_neg != 0.0f) {
+        FAIL("band_power should return 0.0f for window_size <= 0");
+        return;
+    }
+
+    /* Corrupted ring metadata must fail closed instead of OOB indexing */
+    eai_bci_signal_t bad_sig = sig;
+    bad_sig.count = EAI_BCI_RING_SIZE + 5;
+    if (eai_bci_signal_push(&bad_sig, &sample) != EAI_ERR_INVALID ||
+        eai_bci_signal_get_window(&bad_sig, &sample, 1) != 0 ||
+        eai_bci_band_power(&bad_sig, 0, 1) != 0.0f) {
+        FAIL("corrupted signal metadata not rejected");
+        return;
+    }
+
+    /* Invalid filter/sample-rate parameters must fail without mutating pp or producing NaN */
+    eai_bci_preprocessor_t pp;
+    if (eai_bci_preprocess_init(&pp, 2, 250.0f, 1.0f, 50.0f, 50.0f) != EAI_OK) {
+        FAIL("baseline preprocess_init failed");
+        return;
+    }
+    if (eai_bci_preprocess_init(&pp, 2, 0.0f, 1.0f, 50.0f, 50.0f) != EAI_ERR_INVALID ||
+        eai_bci_preprocess_init(&pp, 2, 250.0f, 0.0f, 50.0f, 50.0f) != EAI_ERR_INVALID ||
+        eai_bci_preprocess_init(&pp, 2, 250.0f, 50.0f, 10.0f, 50.0f) != EAI_ERR_INVALID ||
+        eai_bci_preprocess_init(&pp, 2, 250.0f, 1.0f, 125.0f, 50.0f) != EAI_ERR_INVALID ||
+        eai_bci_preprocess_init(&pp, 2, 250.0f, 1.0f, 50.0f, 0.0f) != EAI_ERR_INVALID ||
+        eai_bci_preprocess_init(&pp, 2, 250.0f, 1.0f, 50.0f, 125.0f) != EAI_ERR_INVALID ||
+        eai_bci_preprocess_init(&pp, 2, NAN, 1.0f, 50.0f, 50.0f) != EAI_ERR_INVALID) {
+        FAIL("invalid preprocess parameters accepted");
+        return;
+    }
+
+    /* Failed re-init must not leave pp with NaN coefficients */
+    if (eai_bci_preprocess_sample(&pp, &sample) != EAI_OK ||
+        isnan(sample.channels[0]) || isinf(sample.channels[0])) {
+        FAIL("preprocess output corrupted after failed re-init");
+        return;
+    }
+
+    /* Uninitialized / out-of-range channel count preprocessor must be rejected */
+    eai_bci_preprocessor_t bad_pp = pp;
+    bad_pp.num_channels = EAI_BCI_MAX_CHANNELS + 1;
+    if (eai_bci_preprocess_sample(&bad_pp, &sample) != EAI_ERR_INVALID) {
+        FAIL("oversized preprocessor channel count not rejected");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI BCI Signal Tests ===\n");
@@ -210,6 +272,7 @@ int main(void)
     test_bandpass_edges();
     test_preprocess_sample();
     test_signal_clear();
+    test_signal_and_preprocess_guards();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
