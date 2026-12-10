@@ -28,7 +28,13 @@ eai_status_t eai_fw_policy_init(eai_fw_policy_t *policy)
 
 eai_status_t eai_fw_policy_add_rule(eai_fw_policy_t *policy, const eai_policy_rule_t *rule)
 {
-    if (!policy || !rule) return EAI_ERR_INVALID;
+    if (!policy || !rule || !rule->subject || !rule->resource || !rule->operation) {
+        return EAI_ERR_INVALID;
+    }
+    if ((int)rule->action < EAI_POLICY_ALLOW || (int)rule->action > EAI_POLICY_AUDIT) {
+        return EAI_ERR_INVALID;
+    }
+    if (policy->rule_count < 0) return EAI_ERR_INVALID;
     if (policy->rule_count >= EAI_POLICY_MAX_RULES) return EAI_ERR_NOMEM;
 
     memcpy(&policy->rules[policy->rule_count], rule, sizeof(eai_policy_rule_t));
@@ -38,8 +44,9 @@ eai_status_t eai_fw_policy_add_rule(eai_fw_policy_t *policy, const eai_policy_ru
 
 static bool matches(const char *pattern, const char *value)
 {
-    if (!pattern || !value) return false;
+    if (!pattern) return false;
     if (strcmp(pattern, "*") == 0) return true;
+    if (!value) return false;
     return strcmp(pattern, value) == 0;
 }
 
@@ -49,6 +56,9 @@ eai_policy_action_t eai_fw_policy_check(const eai_fw_policy_t *policy,
                                          const char *operation)
 {
     if (!policy) return EAI_POLICY_ALLOW;
+    if (policy->rule_count < 0 || policy->rule_count > EAI_POLICY_MAX_RULES) {
+        return EAI_POLICY_DENY;
+    }
 
     for (int i = 0; i < policy->rule_count; i++) {
         const eai_policy_rule_t *r = &policy->rules[i];
@@ -56,7 +66,10 @@ eai_policy_action_t eai_fw_policy_check(const eai_fw_policy_t *policy,
             matches(r->resource, resource) &&
             matches(r->operation, operation)) {
             if (r->action == EAI_POLICY_AUDIT) {
-                EAI_LOG_INFO(LOG_MOD, "AUDIT: %s -> %s [%s]", subject, resource, operation);
+                EAI_LOG_INFO(LOG_MOD, "AUDIT: %s -> %s [%s]",
+                             subject ? subject : "(null)",
+                             resource ? resource : "(null)",
+                             operation ? operation : "(null)");
             }
             return r->action;
         }
@@ -70,7 +83,11 @@ void eai_fw_policy_dump(const eai_fw_policy_t *policy)
     if (!policy) return;
     static const char *action_names[] = {"ALLOW", "DENY", "AUDIT"};
 
-    printf("Policy (%d rules):\n", policy->rule_count);
+    int count = policy->rule_count;
+    if (count < 0) count = 0;
+    if (count > EAI_POLICY_MAX_RULES) count = EAI_POLICY_MAX_RULES;
+
+    printf("Policy (%d rules):\n", count);
     printf("  cloud_fallback:     %s\n", policy->cloud_fallback ? "true" : "false");
     printf("  external_tools:     %s\n", policy->allow_external_tools ? "true" : "false");
     printf("  max_inference_ms:   %u\n", policy->max_inference_ms);
@@ -79,9 +96,14 @@ void eai_fw_policy_dump(const eai_fw_policy_t *policy)
     printf("  max_train_steps:    %u\n", policy->max_training_steps_per_cycle);
     printf("  data_retention:     %u days\n", policy->user_data_retention_days);
     printf("  adapter_updates:    %s\n", policy->allow_adapter_updates ? "true" : "false");
-    for (int i = 0; i < policy->rule_count; i++) {
+    for (int i = 0; i < count; i++) {
         const eai_policy_rule_t *r = &policy->rules[i];
+        const char *act_str = ((int)r->action >= 0 && (int)r->action < 3)
+            ? action_names[r->action] : "UNKNOWN";
         printf("  [%d] %s | %s | %s -> %s\n", i,
-               r->subject, r->resource, r->operation, action_names[r->action]);
+               r->subject ? r->subject : "(null)",
+               r->resource ? r->resource : "(null)",
+               r->operation ? r->operation : "(null)",
+               act_str);
     }
 }

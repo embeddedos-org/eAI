@@ -29,18 +29,32 @@ eai_status_t eai_fw_orch_init(eai_fw_orchestrator_t *orch,
     return EAI_OK;
 }
 
+#define EAI_FW_MAX_STEP_PARAMS 8
+
+static bool wf_step_count_valid(const eai_workflow_t *wf)
+{
+    return wf && wf->step_count >= 0 && wf->step_count <= EAI_FW_MAX_WORKFLOW_STEPS;
+}
+
 eai_status_t eai_fw_orch_load_workflow(eai_fw_orchestrator_t *orch, eai_workflow_t *wf)
 {
-    if (!orch || !wf) return EAI_ERR_INVALID;
+    if (!orch || !wf_step_count_valid(wf)) return EAI_ERR_INVALID;
     orch->active_workflow = wf;
     orch->current_step = 0;
-    EAI_LOG_INFO(LOG_MOD, "loaded workflow: %s (%d steps)", wf->name, wf->step_count);
+    orch->state = EAI_ORCH_IDLE;
+    EAI_LOG_INFO(LOG_MOD, "loaded workflow: %s (%d steps)",
+                 wf->name ? wf->name : "(unnamed)", wf->step_count);
     return EAI_OK;
 }
 
 static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_step_t *step)
 {
-    EAI_LOG_DEBUG(LOG_MOD, "executing step: %s (type=%d)", step->name, step->type);
+    if (!step || step->param_count < 0 || step->param_count > EAI_FW_MAX_STEP_PARAMS) {
+        return EAI_ERR_INVALID;
+    }
+
+    const char *step_name = step->name ? step->name : "(unnamed)";
+    EAI_LOG_DEBUG(LOG_MOD, "executing step: %s (type=%d)", step_name, step->type);
 
     /* policy check */
     if (orch->policy) {
@@ -48,7 +62,8 @@ static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_st
         const char *op = "exec";
         eai_policy_action_t act = eai_fw_policy_check(orch->policy, subject, step->target, op);
         if (act == EAI_POLICY_DENY) {
-            EAI_LOG_WARN(LOG_MOD, "policy denied step: %s -> %s", step->name, step->target);
+            EAI_LOG_WARN(LOG_MOD, "policy denied step: %s -> %s",
+                         step_name, step->target ? step->target : "(null)");
             return EAI_ERR_PERMISSION;
         }
     }
@@ -58,7 +73,8 @@ static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_st
         if (!orch->rt_mgr) return EAI_ERR_INVALID;
         eai_inference_input_t in = {0};
         for (int i = 0; i < step->param_count; i++) {
-            if (strcmp(step->params[i].key, "text") == 0) {
+            if (step->params[i].key && step->params[i].value &&
+                strcmp(step->params[i].key, "text") == 0) {
                 in.text = step->params[i].value;
                 in.text_len = strlen(step->params[i].value);
             }
@@ -68,7 +84,11 @@ static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_st
     }
 
     case EAI_STEP_TOOL_CALL: {
-        if (!orch->tools) return EAI_ERR_INVALID;
+        if (!orch->tools || !step->target) return EAI_ERR_INVALID;
+        if (orch->policy && !orch->policy->allow_external_tools) {
+            EAI_LOG_WARN(LOG_MOD, "policy blocked external tool call: %s", step->target);
+            return EAI_ERR_PERMISSION;
+        }
         eai_tool_t *tool = eai_tool_find(orch->tools, step->target);
         if (!tool) return EAI_ERR_NOT_FOUND;
         eai_tool_result_t result;
@@ -76,24 +96,28 @@ static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_st
     }
 
     case EAI_STEP_CONNECTOR_READ: {
-        if (!orch->connectors) return EAI_ERR_INVALID;
+        if (!orch->connectors || !step->target) return EAI_ERR_INVALID;
         eai_fw_connector_t *conn = eai_fw_conn_find(orch->connectors, step->target);
         if (!conn || !conn->ops->read) return EAI_ERR_NOT_FOUND;
         char buf[EAI_CONNECTOR_BUF_MAX];
         size_t bytes_read = 0;
         const char *addr = NULL;
         for (int i = 0; i < step->param_count; i++) {
-            if (strcmp(step->params[i].key, "address") == 0) addr = step->params[i].value;
+            if (step->params[i].key && step->params[i].value &&
+                strcmp(step->params[i].key, "address") == 0) {
+                addr = step->params[i].value;
+            }
         }
         return conn->ops->read(conn, addr, buf, sizeof(buf), &bytes_read);
     }
 
     case EAI_STEP_CONNECTOR_WRITE: {
-        if (!orch->connectors) return EAI_ERR_INVALID;
+        if (!orch->connectors || !step->target) return EAI_ERR_INVALID;
         eai_fw_connector_t *conn = eai_fw_conn_find(orch->connectors, step->target);
         if (!conn || !conn->ops->write) return EAI_ERR_NOT_FOUND;
         const char *addr = NULL, *data = NULL;
         for (int i = 0; i < step->param_count; i++) {
+            if (!step->params[i].key || !step->params[i].value) continue;
             if (strcmp(step->params[i].key, "address") == 0) addr = step->params[i].value;
             if (strcmp(step->params[i].key, "data") == 0)    data = step->params[i].value;
         }
@@ -109,6 +133,10 @@ static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_st
         return EAI_OK;
 
     case EAI_STEP_LEARN: {
+        if (orch->policy && !orch->policy->allow_on_device_learning) {
+            EAI_LOG_WARN(LOG_MOD, "policy blocked on-device learning step: %s", step_name);
+            return EAI_ERR_PERMISSION;
+        }
         if (!orch->adaptive) {
             EAI_LOG_WARN(LOG_MOD, "learn step skipped — no adaptive engine");
             return EAI_OK;
@@ -121,6 +149,7 @@ static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_st
         const char *score_str = NULL;
         const char *context = NULL;
         for (int i = 0; i < step->param_count; i++) {
+            if (!step->params[i].key || !step->params[i].value) continue;
             if (strcmp(step->params[i].key, "score") == 0) score_str = step->params[i].value;
             if (strcmp(step->params[i].key, "context") == 0) context = step->params[i].value;
         }
@@ -134,6 +163,7 @@ static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_st
         eai_fw_adaptive_t *a = (eai_fw_adaptive_t *)orch->adaptive;
         const char *key = NULL, *value = NULL;
         for (int i = 0; i < step->param_count; i++) {
+            if (!step->params[i].key || !step->params[i].value) continue;
             if (strcmp(step->params[i].key, "key") == 0)   key = step->params[i].value;
             if (strcmp(step->params[i].key, "value") == 0) value = step->params[i].value;
         }
@@ -150,7 +180,11 @@ static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_st
 
 eai_status_t eai_fw_orch_step(eai_fw_orchestrator_t *orch)
 {
-    if (!orch || !orch->active_workflow) return EAI_ERR_INVALID;
+    if (!orch || !wf_step_count_valid(orch->active_workflow)) return EAI_ERR_INVALID;
+    if (orch->current_step < 0) {
+        orch->state = EAI_ORCH_ERROR;
+        return EAI_ERR_INVALID;
+    }
     if (orch->current_step >= orch->active_workflow->step_count) {
         orch->state = EAI_ORCH_IDLE;
         return EAI_OK;
@@ -158,6 +192,11 @@ eai_status_t eai_fw_orch_step(eai_fw_orchestrator_t *orch)
 
     const eai_workflow_step_t *step = &orch->active_workflow->steps[orch->current_step];
     eai_status_t s = exec_step(orch, step);
+
+    /* A step callback may have reset the orchestrator, clearing active_workflow. */
+    if (!orch->active_workflow) {
+        return s;
+    }
 
     if (s == EAI_OK) {
         orch->current_step = step->next_on_success >= 0
@@ -175,16 +214,11 @@ eai_status_t eai_fw_orch_step(eai_fw_orchestrator_t *orch)
     return EAI_OK;
 }
 
-eai_status_t eai_fw_orch_run(eai_fw_orchestrator_t *orch)
+static eai_status_t run_workflow_loop(eai_fw_orchestrator_t *orch)
 {
-    if (!orch || !orch->active_workflow) return EAI_ERR_INVALID;
-
-    orch->state = EAI_ORCH_RUNNING;
-    orch->current_step = 0;
-
-    EAI_LOG_INFO(LOG_MOD, "running workflow: %s", orch->active_workflow->name);
-
     while (orch->state == EAI_ORCH_RUNNING &&
+           orch->active_workflow != NULL &&
+           orch->current_step >= 0 &&
            orch->current_step < orch->active_workflow->step_count) {
         eai_status_t s = eai_fw_orch_step(orch);
         if (s != EAI_OK && orch->state == EAI_ORCH_ERROR) {
@@ -193,9 +227,30 @@ eai_status_t eai_fw_orch_run(eai_fw_orchestrator_t *orch)
         }
     }
 
-    orch->state = EAI_ORCH_IDLE;
-    EAI_LOG_INFO(LOG_MOD, "workflow completed: %s", orch->active_workflow->name);
+    if (orch->state == EAI_ORCH_PAUSED) {
+        return EAI_OK;
+    }
+
+    if (orch->state == EAI_ORCH_RUNNING) {
+        const char *wf_name = (orch->active_workflow && orch->active_workflow->name)
+            ? orch->active_workflow->name : "(unnamed)";
+        orch->state = EAI_ORCH_IDLE;
+        EAI_LOG_INFO(LOG_MOD, "workflow completed: %s", wf_name);
+    }
     return EAI_OK;
+}
+
+eai_status_t eai_fw_orch_run(eai_fw_orchestrator_t *orch)
+{
+    if (!orch || !wf_step_count_valid(orch->active_workflow)) return EAI_ERR_INVALID;
+
+    orch->state = EAI_ORCH_RUNNING;
+    orch->current_step = 0;
+
+    EAI_LOG_INFO(LOG_MOD, "running workflow: %s",
+                 orch->active_workflow->name ? orch->active_workflow->name : "(unnamed)");
+
+    return run_workflow_loop(orch);
 }
 
 eai_status_t eai_fw_orch_pause(eai_fw_orchestrator_t *orch)
@@ -208,22 +263,14 @@ eai_status_t eai_fw_orch_pause(eai_fw_orchestrator_t *orch)
 
 eai_status_t eai_fw_orch_resume(eai_fw_orchestrator_t *orch)
 {
-    if (!orch || orch->state != EAI_ORCH_PAUSED) return EAI_ERR_INVALID;
+    if (!orch || orch->state != EAI_ORCH_PAUSED ||
+        !wf_step_count_valid(orch->active_workflow)) {
+        return EAI_ERR_INVALID;
+    }
     orch->state = EAI_ORCH_RUNNING;
     EAI_LOG_INFO(LOG_MOD, "workflow resumed at step %d", orch->current_step);
 
-    while (orch->state == EAI_ORCH_RUNNING &&
-           orch->current_step < orch->active_workflow->step_count) {
-        eai_status_t s = eai_fw_orch_step(orch);
-        if (s != EAI_OK && orch->state == EAI_ORCH_ERROR) {
-            EAI_LOG_ERROR(LOG_MOD, "workflow failed at step %d", orch->current_step);
-            return s;
-        }
-    }
-
-    orch->state = EAI_ORCH_IDLE;
-    EAI_LOG_INFO(LOG_MOD, "workflow completed: %s", orch->active_workflow->name);
-    return EAI_OK;
+    return run_workflow_loop(orch);
 }
 
 void eai_fw_orch_reset(eai_fw_orchestrator_t *orch)

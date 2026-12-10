@@ -37,12 +37,36 @@ typedef struct {
     bool              allow_adapter_updates;
 } eai_fw_policy_t;
 
+/**
+ * @brief Initialize @p policy with conservative defaults (@c allow_external_tools = false,
+ *        @c cloud_fallback = false, @c allow_on_device_learning = true).
+ * @return EAI_OK on success, or EAI_ERR_INVALID if @p policy is NULL.
+ */
 eai_status_t      eai_fw_policy_init(eai_fw_policy_t *policy);
+
+/**
+ * @brief Append a rule to @p policy (first-match-wins during evaluation).
+ * @return EAI_OK on success, EAI_ERR_INVALID if pointers/fields are NULL, action is
+ *         out of range, or @c rule_count < 0, or EAI_ERR_NOMEM when full.
+ */
 eai_status_t      eai_fw_policy_add_rule(eai_fw_policy_t *policy, const eai_policy_rule_t *rule);
+
+/**
+ * @brief Evaluate policy rules against (@p subject, @p resource, @p operation).
+ *
+ * Pattern @c "*" matches any value, including @c NULL attributes. Fails closed
+ * (returns @c EAI_POLICY_DENY) if @c policy->rule_count is out of range
+ * [0, EAI_POLICY_MAX_RULES]. Returns @c EAI_POLICY_ALLOW if @p policy is NULL or
+ * no rule matches.
+ */
 eai_policy_action_t eai_fw_policy_check(const eai_fw_policy_t *policy,
                                          const char *subject,
                                          const char *resource,
                                          const char *operation);
+
+/**
+ * @brief Print active policy settings and rules to stdout (safe on NULL).
+ */
 void              eai_fw_policy_dump(const eai_fw_policy_t *policy);
 
 #endif /* EAI_FW_POLICY_H */
