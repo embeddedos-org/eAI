@@ -22,7 +22,9 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
 endif()
 
 
-if(UNIX)
+if(WIN32)
+    target_link_libraries(eai_common PRIVATE ws2_32)
+elseif(UNIX)
     target_link_libraries(eai_common PUBLIC m)
 endif()
 
