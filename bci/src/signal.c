@@ -12,6 +12,21 @@
 
 /* ========== Ring Buffer Operations ========== */
 
+static bool signal_valid_state(const eai_bci_signal_t *sig)
+{
+    return sig && sig->num_channels > 0 && sig->num_channels <= EAI_BCI_MAX_CHANNELS &&
+           sig->head >= 0 && sig->head < EAI_BCI_RING_SIZE &&
+           sig->count >= 0 && sig->count <= EAI_BCI_RING_SIZE;
+}
+
+static bool preprocess_valid_state(const eai_bci_preprocessor_t *pp)
+{
+    return pp && pp->initialized &&
+           pp->num_channels > 0 && pp->num_channels <= EAI_BCI_MAX_CHANNELS &&
+           pp->bandpass.num_channels == pp->num_channels &&
+           pp->notch.num_channels == pp->num_channels;
+}
+
 eai_status_t eai_bci_signal_init(eai_bci_signal_t *sig, uint8_t num_channels,
                                   uint32_t sample_rate_hz)
 {
@@ -28,7 +43,7 @@ eai_status_t eai_bci_signal_init(eai_bci_signal_t *sig, uint8_t num_channels,
 
 eai_status_t eai_bci_signal_push(eai_bci_signal_t *sig, const eai_bci_sample_t *sample)
 {
-    if (!sig || !sample)
+    if (!signal_valid_state(sig) || !sample)
         return EAI_ERR_INVALID;
 
     sig->samples[sig->head] = *sample;
@@ -41,7 +56,7 @@ eai_status_t eai_bci_signal_push(eai_bci_signal_t *sig, const eai_bci_sample_t *
 int eai_bci_signal_get_window(const eai_bci_signal_t *sig, eai_bci_sample_t *out,
                                int window_size)
 {
-    if (!sig || !out || window_size <= 0)
+    if (!signal_valid_state(sig) || !out || window_size <= 0)
         return 0;
 
     int available = (window_size < sig->count) ? window_size : sig->count;
@@ -143,6 +158,17 @@ eai_status_t eai_bci_preprocess_init(eai_bci_preprocessor_t *pp, int num_channel
 {
     if (!pp || num_channels <= 0 || num_channels > EAI_BCI_MAX_CHANNELS)
         return EAI_ERR_INVALID;
+    if (!isfinite(sample_rate_hz) || !isfinite(low_hz) ||
+        !isfinite(high_hz) || !isfinite(notch_hz))
+        return EAI_ERR_INVALID;
+    if (sample_rate_hz <= 0.0f)
+        return EAI_ERR_INVALID;
+
+    float nyquist = sample_rate_hz * 0.5f;
+    if (low_hz <= 0.0f || high_hz <= low_hz || high_hz >= nyquist)
+        return EAI_ERR_INVALID;
+    if (notch_hz <= 0.0f || notch_hz >= nyquist)
+        return EAI_ERR_INVALID;
 
     memset(pp, 0, sizeof(*pp));
     pp->num_channels = num_channels;
@@ -160,7 +186,7 @@ eai_status_t eai_bci_preprocess_init(eai_bci_preprocessor_t *pp, int num_channel
 
 eai_status_t eai_bci_preprocess_sample(eai_bci_preprocessor_t *pp, eai_bci_sample_t *sample)
 {
-    if (!pp || !sample || !pp->initialized)
+    if (!preprocess_valid_state(pp) || !sample)
         return EAI_ERR_INVALID;
 
     for (int ch = 0; ch < pp->num_channels; ch++) {
@@ -185,7 +211,8 @@ eai_status_t eai_bci_preprocess_sample(eai_bci_preprocessor_t *pp, eai_bci_sampl
 
 float eai_bci_band_power(const eai_bci_signal_t *sig, int channel, int window_size)
 {
-    if (!sig || channel < 0 || channel >= sig->num_channels || sig->count == 0)
+    if (!signal_valid_state(sig) || channel < 0 || channel >= sig->num_channels ||
+        sig->count == 0 || window_size <= 0)
         return 0.0f;
 
     int n = (window_size < sig->count) ? window_size : sig->count;

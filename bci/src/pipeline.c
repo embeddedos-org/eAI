@@ -62,11 +62,18 @@ eai_status_t eai_bci_pipeline_step(eai_bci_pipeline_t *pipe)
     eai_status_t st = eai_bci_device_read(pipe->device, batch,
                                            EAI_BCI_PIPELINE_BATCH, &samples_read);
     if (st != EAI_OK) return st;
+    if (samples_read < 0 || samples_read > EAI_BCI_PIPELINE_BATCH) {
+        EAI_LOG_ERROR("bci", "device returned invalid batch count: %d (max %d)",
+                      samples_read, EAI_BCI_PIPELINE_BATCH);
+        return EAI_ERR_INVALID;
+    }
 
     /* 2. Preprocess and push into signal buffer */
     for (int i = 0; i < samples_read; i++) {
-        eai_bci_preprocess_sample(&pipe->preprocessor, &batch[i]);
-        eai_bci_signal_push(&pipe->signal_buf, &batch[i]);
+        st = eai_bci_preprocess_sample(&pipe->preprocessor, &batch[i]);
+        if (st != EAI_OK) return st;
+        st = eai_bci_signal_push(&pipe->signal_buf, &batch[i]);
+        if (st != EAI_OK) return st;
         pipe->samples_processed++;
     }
 
@@ -82,7 +89,8 @@ eai_status_t eai_bci_pipeline_step(eai_bci_pipeline_t *pipe)
 
     /* 4. Execute output */
     if (pipe->output) {
-        eai_bci_output_execute(pipe->output, &intent);
+        st = eai_bci_output_execute(pipe->output, &intent);
+        if (st != EAI_OK) return st;
     }
 
     /* 5. Notify observer */
@@ -100,7 +108,8 @@ eai_status_t eai_bci_pipeline_stop(eai_bci_pipeline_t *pipe)
     pipe->running = false;
 
     if (pipe->device) {
-        eai_bci_device_stop(pipe->device);
+        eai_status_t st = eai_bci_device_stop(pipe->device);
+        if (st != EAI_OK) return st;
     }
 
     EAI_LOG_INFO("bci", "BCI pipeline stopped: %llu samples, %llu intents",

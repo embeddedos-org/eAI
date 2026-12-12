@@ -35,6 +35,9 @@ eai_status_t eai_bci_pipeline_init(eai_bci_pipeline_t *pipe,
                                     float low_hz, float high_hz, float notch_hz);
 
 eai_status_t eai_bci_pipeline_start(eai_bci_pipeline_t *pipe);
+/* Reads at most EAI_BCI_PIPELINE_BATCH samples (rejecting out-of-range
+ * backend counts with EAI_ERR_INVALID) and propagates preprocess, push,
+ * decode, and output errors cleanly. */
 eai_status_t eai_bci_pipeline_step(eai_bci_pipeline_t *pipe);
 eai_status_t eai_bci_pipeline_stop(eai_bci_pipeline_t *pipe);
 void         eai_bci_pipeline_shutdown(eai_bci_pipeline_t *pipe);
