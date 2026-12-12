@@ -1,3 +1,14 @@
+# Every test target in this directory expresses its expectations with assert().
+# Release, RelWithDebInfo and MinSizeRel all define NDEBUG, which deletes each
+# assert() *and the call inside it*, so the suite reports success while the
+# behaviour it guards has regressed. Strip NDEBUG for this directory only;
+# production targets keep it. See PR #192 review thread.
+foreach(_eai_cfg RELEASE RELWITHDEBINFO MINSIZEREL)
+    string(REPLACE "-DNDEBUG" "" CMAKE_C_FLAGS_${_eai_cfg} "${CMAKE_C_FLAGS_${_eai_cfg}}")
+    string(REPLACE "/DNDEBUG" "" CMAKE_C_FLAGS_${_eai_cfg} "${CMAKE_C_FLAGS_${_eai_cfg}}")
+endforeach()
+unset(_eai_cfg)
+
 add_executable(eai_test_common test_common.c)
 target_link_libraries(eai_test_common PRIVATE eai_common)
 add_test(NAME eai_common_tests COMMAND eai_test_common)
