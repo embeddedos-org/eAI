@@ -1934,6 +1934,46 @@ static void test_fw_modbus_ops_linkage(void)
     PASS();
 }
 
+
+/* QUALITY.md: never fail silently. A rejected training sample must not be
+ * reported to the caller as a successful record_feedback(). */
+static void test_fw_record_feedback_reports_rejected_sample(void)
+{
+    TEST(fw_record_feedback_reports_rejected_sample);
+
+    eai_feedback_buffer_t feedback;
+    eai_training_buffer_t training;
+    eai_fw_adaptive_t adaptive;
+
+    if (eai_feedback_init(&feedback) != EAI_OK || eai_training_buf_init(&training) != EAI_OK) {
+        FAIL("buffer init");
+        return;
+    }
+    memset(&adaptive, 0, sizeof(adaptive));
+    adaptive.feedback = &feedback;
+    adaptive.training = &training;
+
+    /* Sanity: a well-formed positive feedback is accepted and stored. */
+    if (eai_fw_adaptive_record_feedback(&adaptive, 0.9f, "ctx", "in", "out") != EAI_OK ||
+        eai_training_buf_count(&training) != 1) {
+        FAIL("valid positive feedback should store a training sample");
+        return;
+    }
+
+    /* Corrupt the training buffer so eai_training_buf_add() rejects the sample. */
+    training.count = -1;
+    eai_status_t rc = eai_fw_adaptive_record_feedback(&adaptive, 0.9f, "ctx", "in", "out");
+    if (rc == EAI_OK) {
+        FAIL("returned EAI_OK although no training sample was stored");
+        return;
+    }
+    if (rc != EAI_ERR_INVALID) {
+        FAIL("expected the status from eai_training_buf_add()");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -1973,6 +2013,7 @@ int main(void)
     test_sc_trust_downgrade_and_add_invalidate_verification();
     test_sc_validation_bounds_and_license();
     test_fw_modbus_ops_linkage();
+    test_fw_record_feedback_reports_rejected_sample();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);

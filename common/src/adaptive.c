@@ -7,6 +7,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <errno.h>
+#include <limits.h>
+
+/* Process id, used only to make the save temporary file unique per process.
+ * Bare-metal targets have a single process, so 0 is a correct constant there. */
+#if defined(_WIN32)
+#  include <process.h>
+#  define EAI_PID() ((long)_getpid())
+#elif defined(__unix__) || defined(__linux__) || defined(__APPLE__) || defined(__ANDROID__)
+#  include <unistd.h>
+#  define EAI_PID() ((long)getpid())
+#else
+#  define EAI_PID() 0L
+#endif
 
 /* ========== Preference Store ========== */
 
@@ -165,12 +179,55 @@ eai_status_t eai_pref_decay(eai_preference_store_t *store, float elapsed_days)
     return EAI_OK;
 }
 
+/* Parse the trailing "type|weight|decay" fields of a persisted record.
+ *
+ * sscanf("%d|%f|%f") converts before range-checking -- an out-of-range integer
+ * conversion is undefined behaviour -- and stops at the first unconvertible
+ * character without reporting it, so a valid numeric prefix followed by
+ * trailing junk is accepted. Every field here must convert, stay
+ * representable, and end exactly at its delimiter or at the end of the
+ * record. Range checks on the values themselves stay with the caller. */
+static bool pref_parse_tail(const char *s, int *type_out, float *weight_out, float *decay_out)
+{
+    char *end = NULL;
+
+    errno = 0;
+    long type_long = strtol(s, &end, 10);
+    if (end == s || *end != '|' || errno == ERANGE) return false;
+#if LONG_MAX > INT_MAX
+    if (type_long < INT_MIN || type_long > INT_MAX) return false;
+#endif
+
+    const char *weight_start = end + 1;
+    float weight = strtof(weight_start, &end);
+    if (end == weight_start || *end != '|') return false;
+
+    const char *decay_start = end + 1;
+    float decay = strtof(decay_start, &end);
+    if (end == decay_start || *end != '\0') return false;
+
+    *type_out = (int)type_long;
+    *weight_out = weight;
+    *decay_out = decay;
+    return true;
+}
+
 eai_status_t eai_pref_save(const eai_preference_store_t *store)
 {
     if (!pref_store_valid(store) || store->storage_path[0] == '\0')
         return EAI_ERR_INVALID;
 
-    FILE *fp = fopen(store->storage_path, "w");
+    /* Write a per-process temporary file and rename it over the destination.
+     * Opening the destination directly with "w" truncates it before the first
+     * write is even attempted, so a failed save -- or two callers saving to the
+     * same path at once -- would destroy the previous preferences and leave a
+     * partial or interleaved replacement behind. */
+    char tmp_path[sizeof(store->storage_path) + 24];
+    int tmp_len = snprintf(tmp_path, sizeof(tmp_path), "%s.%ld.tmp",
+                           store->storage_path, EAI_PID());
+    if (tmp_len < 0 || (size_t)tmp_len >= sizeof(tmp_path)) return EAI_ERR_INVALID;
+
+    FILE *fp = fopen(tmp_path, "w");
     if (!fp) return EAI_ERR_IO;
 
     for (int i = 0; i < store->count; i++) {
@@ -178,11 +235,25 @@ eai_status_t eai_pref_save(const eai_preference_store_t *store)
         if (fprintf(fp, "%s|%s|%d|%.6f|%.6f\n",
                     p->key, p->value, (int)p->type, p->weight, p->decay_rate) < 0) {
             fclose(fp);
+            remove(tmp_path);
             return EAI_ERR_IO;
         }
     }
 
-    if (fclose(fp) != 0) return EAI_ERR_IO;
+    if (fclose(fp) != 0) {
+        remove(tmp_path);
+        return EAI_ERR_IO;
+    }
+
+#if defined(_WIN32)
+    /* rename() will not replace an existing file on Windows. This reopens a
+     * narrow window there that POSIX does not have. */
+    remove(store->storage_path);
+#endif
+    if (rename(tmp_path, store->storage_path) != 0) {
+        remove(tmp_path);
+        return EAI_ERR_IO;
+    }
     return EAI_OK;
 }
 
@@ -192,6 +263,24 @@ eai_status_t eai_pref_load(eai_preference_store_t *store)
 
     FILE *fp = fopen(store->storage_path, "r");
     if (!fp) return EAI_ERR_IO;
+
+    /* Confirm the whole file is readable before touching the caller's store.
+     * Parsing straight into it clears store->count first, so a read error
+     * part-way through would report EAI_ERR_IO with the caller's existing
+     * preferences already replaced by a partial load. */
+    {
+        char probe[1024];
+        while (fgets(probe, sizeof(probe), fp) != NULL) { }
+        if (ferror(fp)) {
+            fclose(fp);
+            return EAI_ERR_IO;
+        }
+        if (fseek(fp, 0L, SEEK_SET) != 0) {
+            fclose(fp);
+            return EAI_ERR_IO;
+        }
+        clearerr(fp);
+    }
 
     store->count = 0;
     char line[1024];
@@ -206,6 +295,11 @@ eai_status_t eai_pref_load(eai_preference_store_t *store)
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
             line[--len] = '\0';
         }
+
+        /* eai_pref_set() rejects '\r' anywhere in a key or value, so a record
+         * carrying one that is not a CRLF line ending is corrupt. Skip it
+         * instead of handing the caller data set() would have refused. */
+        if (memchr(line, '\r', len) != NULL) continue;
 
         eai_preference_t *p = &store->entries[store->count];
         int type_int;
@@ -226,7 +320,7 @@ eai_status_t eai_pref_load(eai_preference_store_t *store)
             if (bars == 3 && q > key_end) num = q;
         }
 
-        if (num && sscanf(num + 1, "%d|%f|%f", &type_int, &weight, &decay) == 3) {
+        if (num && pref_parse_tail(num + 1, &type_int, &weight, &decay)) {
             if (!pref_type_valid((eai_preference_type_t)type_int) ||
                 !pref_unit_float_valid(weight) || !pref_unit_float_valid(decay)) {
                 continue;
