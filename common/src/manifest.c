@@ -9,6 +9,16 @@
 
 #define LOG_MOD "manifest"
 
+static const char *const k_kind_names[] = {
+    "llm", "vision", "anomaly", "classification", "custom"
+};
+#define EAI_MODEL_KIND_COUNT ((int)(sizeof(k_kind_names) / sizeof(k_kind_names[0])))
+
+static const char *const k_rt_names[] = {
+    "llama.cpp", "onnx", "tflite", "custom"
+};
+#define EAI_RUNTIME_TYPE_COUNT ((int)(sizeof(k_rt_names) / sizeof(k_rt_names[0])))
+
 eai_status_t eai_manifest_load(eai_model_manifest_t *m, const char *path)
 {
     if (!m || !path) return EAI_ERR_INVALID;
@@ -63,6 +73,20 @@ eai_status_t eai_manifest_validate(const eai_model_manifest_t *m)
         EAI_LOG_ERROR(LOG_MOD, "manifest missing version");
         return EAI_ERR_INVALID;
     }
+    if ((int)m->kind < 0 || (int)m->kind >= EAI_MODEL_KIND_COUNT) {
+        EAI_LOG_ERROR(LOG_MOD, "manifest invalid kind: %d", (int)m->kind);
+        return EAI_ERR_INVALID;
+    }
+    if ((int)m->runtime < 0 || (int)m->runtime >= EAI_RUNTIME_TYPE_COUNT) {
+        EAI_LOG_ERROR(LOG_MOD, "manifest invalid runtime: %d", (int)m->runtime);
+        return EAI_ERR_INVALID;
+    }
+    if (m->input_count < 0 || m->input_count > EAI_MANIFEST_MAX_INPUTS ||
+        m->output_count < 0 || m->output_count > EAI_MANIFEST_MAX_OUTPUTS ||
+        m->compat_arch_count < 0 || m->compat_arch_count > EAI_MANIFEST_MAX_ARCH) {
+        EAI_LOG_ERROR(LOG_MOD, "manifest count out of range");
+        return EAI_ERR_INVALID;
+    }
     if (m->footprint.ram_mb == 0) {
         EAI_LOG_WARN(LOG_MOD, "manifest missing RAM footprint");
     }
@@ -73,13 +97,15 @@ void eai_manifest_print(const eai_model_manifest_t *m)
 {
     if (!m) return;
 
-    static const char *kind_names[] = {"llm", "vision", "anomaly", "classification", "custom"};
-    static const char *rt_names[]   = {"llama.cpp", "onnx", "tflite", "custom"};
+    const char *kind_str = ((int)m->kind >= 0 && (int)m->kind < EAI_MODEL_KIND_COUNT)
+        ? k_kind_names[m->kind] : "unknown";
+    const char *rt_str = ((int)m->runtime >= 0 && (int)m->runtime < EAI_RUNTIME_TYPE_COUNT)
+        ? k_rt_names[m->runtime] : "unknown";
 
     printf("Model Manifest:\n");
     printf("  name:       %s\n", m->name);
-    printf("  kind:       %s\n", kind_names[m->kind]);
-    printf("  runtime:    %s\n", rt_names[m->runtime]);
+    printf("  kind:       %s\n", kind_str);
+    printf("  runtime:    %s\n", rt_str);
     printf("  version:    %s\n", m->version);
     printf("  RAM:        %u MB\n", m->footprint.ram_mb);
     printf("  storage:    %u MB\n", m->footprint.storage_mb);

@@ -20,32 +20,41 @@ eai_status_t eai_security_ctx_init(eai_security_ctx_t *ctx, const char *identity
 eai_status_t eai_security_grant(eai_security_ctx_t *ctx, const char *permission)
 {
     if (!ctx || !permission) return EAI_ERR_INVALID;
+    if (ctx->granted.count < 0) return EAI_ERR_INVALID;
+
+    const char *id = ctx->identity ? ctx->identity : "(null)";
     if (ctx->granted.count >= EAI_PERM_MAX) {
-        EAI_LOG_ERROR(LOG_MOD, "permission set full for %s", ctx->identity);
+        EAI_LOG_ERROR(LOG_MOD, "permission set full for %s", id);
         return EAI_ERR_NOMEM;
     }
 
     /* check duplicate */
     for (int i = 0; i < ctx->granted.count; i++) {
-        if (strcmp(ctx->granted.permissions[i], permission) == 0)
+        if (ctx->granted.permissions[i] &&
+            strcmp(ctx->granted.permissions[i], permission) == 0) {
             return EAI_OK;
+        }
     }
 
     ctx->granted.permissions[ctx->granted.count++] = permission;
-    EAI_LOG_DEBUG(LOG_MOD, "granted '%s' to %s", permission, ctx->identity);
+    EAI_LOG_DEBUG(LOG_MOD, "granted '%s' to %s", permission, id);
     return EAI_OK;
 }
 
 bool eai_security_check(const eai_security_ctx_t *ctx, const char *permission)
 {
     if (!ctx || !permission) return false;
+    if (ctx->granted.count < 0 || ctx->granted.count > EAI_PERM_MAX) return false;
+
     for (int i = 0; i < ctx->granted.count; i++) {
-        if (strcmp(ctx->granted.permissions[i], permission) == 0)
+        const char *granted = ctx->granted.permissions[i];
+        if (!granted) continue;
+        if (strcmp(granted, permission) == 0)
             return true;
         /* wildcard: "sensor:*" matches "sensor:read" */
-        size_t plen = strlen(ctx->granted.permissions[i]);
-        if (plen > 1 && ctx->granted.permissions[i][plen - 1] == '*') {
-            if (strncmp(ctx->granted.permissions[i], permission, plen - 1) == 0)
+        size_t plen = strlen(granted);
+        if (plen > 1 && granted[plen - 1] == '*') {
+            if (strncmp(granted, permission, plen - 1) == 0)
                 return true;
         }
     }
@@ -55,10 +64,12 @@ bool eai_security_check(const eai_security_ctx_t *ctx, const char *permission)
 bool eai_security_check_tool(const eai_security_ctx_t *ctx,
                              const char **required_perms, int count)
 {
-    if (!ctx || !required_perms) return false;
+    if (!ctx || !required_perms || count < 0) return false;
+    const char *id = ctx->identity ? ctx->identity : "(null)";
     for (int i = 0; i < count; i++) {
         if (!eai_security_check(ctx, required_perms[i])) {
-            EAI_LOG_WARN(LOG_MOD, "denied '%s' for %s", required_perms[i], ctx->identity);
+            EAI_LOG_WARN(LOG_MOD, "denied '%s' for %s",
+                         required_perms[i] ? required_perms[i] : "(null)", id);
             return false;
         }
     }
