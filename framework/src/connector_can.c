@@ -4,6 +4,8 @@
 
 #include "eai_fw/connector.h"
 #include "eai/log.h"
+#include <errno.h>
+#include <limits.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +13,7 @@
 #ifdef __linux__
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <sys/time.h>
 #include <net/if.h>
 #include <linux/can.h>
 #include <linux/can/raw.h>
@@ -21,43 +24,159 @@
 #endif
 
 #define LOG_MOD "conn-can"
+#define CAN_DEFAULT_BITRATE    500000
+#define CAN_MAX_BITRATE        8000000
+#define CAN_DEFAULT_TIMEOUT_MS 5000
+#define CAN_IFNAME_MAX         16
 
 typedef struct {
-    char interface_name[32];  /* e.g., "can0", "vcan0" */
+    char interface_name[CAN_IFNAME_MAX];  /* e.g., "can0", "vcan0" */
     int  bitrate;
+    int  timeout_ms;
     bool connected;
 #if CAN_SOCKET_SUPPORT
-    int  sock;
+    int      sock;
+    bool     filter_configured;
+    bool     has_filter;
+    uint32_t active_filter_id;
 #endif
 } can_ctx_t;
 
+#if CAN_SOCKET_SUPPORT
+/* sock = -1 prevents can_connect() entry teardown from closing fd 0 (stdin). */
+static can_ctx_t g_can_ctx = { .sock = -1 };
+#else
 static can_ctx_t g_can_ctx;
+#endif
+
+static bool can_parse_positive_int(const char *s, int min_v, int max_v, int *out)
+{
+    if (!s || s[0] < '0' || s[0] > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || v < min_v || v > max_v) {
+        return false;
+    }
+    *out = (int)v;
+    return true;
+}
+
+static bool can_parse_id(const char *s, uint32_t *out)
+{
+    if (!s || s[0] < '0' || s[0] > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 0);
+    if (errno == ERANGE || !end || *end != '\0' || v > 0x1FFFFFFFUL) {
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static void can_drop_connection(eai_fw_connector_t *conn, can_ctx_t *ctx)
+{
+#if CAN_SOCKET_SUPPORT
+    if (ctx && ctx->sock >= 0) {
+        close(ctx->sock);
+        ctx->sock = -1;
+    }
+#endif
+    if (ctx) ctx->connected = false;
+    if (conn) conn->state = EAI_CONN_DISCONNECTED;
+}
 
 static eai_status_t can_connect(eai_fw_connector_t *conn,
                                  const eai_kv_t *params, int param_count)
 {
-    can_ctx_t *ctx = &g_can_ctx;
-    memset(ctx, 0, sizeof(*ctx));
-    strncpy(ctx->interface_name, "can0", sizeof(ctx->interface_name) - 1);
-    ctx->bitrate = 500000;
-#if CAN_SOCKET_SUPPORT
-    ctx->sock = -1;
-#endif
+    if (!conn) return EAI_ERR_INVALID;
 
-    for (int i = 0; i < param_count; i++) {
-        if (strcmp(params[i].key, "interface") == 0)
-            strncpy(ctx->interface_name, params[i].value, sizeof(ctx->interface_name) - 1);
-        if (strcmp(params[i].key, "bitrate") == 0)
-            ctx->bitrate = atoi(params[i].value);
+    can_ctx_t *ctx = &g_can_ctx;
+#if CAN_SOCKET_SUPPORT
+    if (ctx->sock >= 0) {
+        close(ctx->sock);
+        ctx->sock = -1;
+    }
+#endif
+    ctx->connected = false;
+    conn->ctx = NULL;
+
+    if (param_count < 0 || (param_count > 0 && !params)) {
+        conn->state = EAI_CONN_ERROR;
+        return EAI_ERR_INVALID;
     }
 
-    conn->ctx = ctx;
+    char interface_name[CAN_IFNAME_MAX];
+    memset(interface_name, 0, sizeof(interface_name));
+    memcpy(interface_name, "can0", 5);
+    int bitrate = CAN_DEFAULT_BITRATE;
+    int timeout_ms = CAN_DEFAULT_TIMEOUT_MS;
 
+    for (int i = 0; i < param_count; i++) {
+        if (!params[i].key || !params[i].value) {
+            conn->state = EAI_CONN_ERROR;
+            return EAI_ERR_INVALID;
+        }
+        if (strcmp(params[i].key, "interface") == 0) {
+            size_t ilen = strlen(params[i].value);
+            size_t max_len = sizeof(interface_name) - 1;
 #if CAN_SOCKET_SUPPORT
+            if ((size_t)(IFNAMSIZ - 1) < max_len) {
+                max_len = (size_t)(IFNAMSIZ - 1);
+            }
+#endif
+            if (ilen == 0 || ilen > max_len) {
+                EAI_LOG_ERROR(LOG_MOD, "invalid CAN interface name");
+                conn->state = EAI_CONN_ERROR;
+                return EAI_ERR_INVALID;
+            }
+            memcpy(interface_name, params[i].value, ilen + 1);
+        } else if (strcmp(params[i].key, "bitrate") == 0) {
+            if (!can_parse_positive_int(params[i].value, 1, CAN_MAX_BITRATE, &bitrate)) {
+                EAI_LOG_ERROR(LOG_MOD, "invalid CAN bitrate: %s", params[i].value);
+                conn->state = EAI_CONN_ERROR;
+                return EAI_ERR_INVALID;
+            }
+        } else if (strcmp(params[i].key, "timeout_ms") == 0) {
+            if (!can_parse_positive_int(params[i].value, 1, 600000, &timeout_ms)) {
+                EAI_LOG_ERROR(LOG_MOD, "invalid CAN timeout_ms: %s", params[i].value);
+                conn->state = EAI_CONN_ERROR;
+                return EAI_ERR_INVALID;
+            }
+        }
+    }
+
+#if !CAN_SOCKET_SUPPORT
+    (void)bitrate;
+    (void)timeout_ms;
+    EAI_LOG_ERROR(LOG_MOD, "SocketCAN is not supported on this platform");
+    conn->state = EAI_CONN_ERROR;
+    return EAI_ERR_UNSUPPORTED;
+#else
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->sock = -1;
+    memcpy(ctx->interface_name, interface_name, sizeof(ctx->interface_name));
+    ctx->bitrate = bitrate;
+    ctx->timeout_ms = timeout_ms;
+
     /* Create SocketCAN raw socket */
     ctx->sock = socket(PF_CAN, SOCK_RAW, CAN_RAW);
     if (ctx->sock < 0) {
         EAI_LOG_ERROR(LOG_MOD, "failed to create CAN socket");
+        conn->state = EAI_CONN_ERROR;
+        return EAI_ERR_CONNECT;
+    }
+
+    struct timeval tv;
+    tv.tv_sec = ctx->timeout_ms / 1000;
+    tv.tv_usec = (ctx->timeout_ms % 1000) * 1000;
+    if (setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+        setsockopt(ctx->sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+        EAI_LOG_ERROR(LOG_MOD, "failed to set CAN socket timeouts");
+        close(ctx->sock);
+        ctx->sock = -1;
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
 
@@ -69,6 +188,7 @@ static eai_status_t can_connect(eai_fw_connector_t *conn,
         EAI_LOG_ERROR(LOG_MOD, "CAN interface '%s' not found", ctx->interface_name);
         close(ctx->sock);
         ctx->sock = -1;
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
 
@@ -81,31 +201,24 @@ static eai_status_t can_connect(eai_fw_connector_t *conn,
         EAI_LOG_ERROR(LOG_MOD, "CAN bind failed on %s", ctx->interface_name);
         close(ctx->sock);
         ctx->sock = -1;
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
-#else
-    EAI_LOG_WARN(LOG_MOD, "SocketCAN not available on this platform, using loopback mode");
-#endif
 
     ctx->connected = true;
+    conn->ctx = ctx;
     conn->state = EAI_CONN_CONNECTED;
     EAI_LOG_INFO(LOG_MOD, "connected to %s at %d bps", ctx->interface_name, ctx->bitrate);
     return EAI_OK;
+#endif
 }
 
 static eai_status_t can_disconnect(eai_fw_connector_t *conn)
 {
+    if (!conn) return EAI_ERR_INVALID;
     can_ctx_t *ctx = (can_ctx_t *)conn->ctx;
-    if (ctx && ctx->connected) {
-#if CAN_SOCKET_SUPPORT
-        if (ctx->sock >= 0) {
-            close(ctx->sock);
-            ctx->sock = -1;
-        }
-#endif
-        ctx->connected = false;
-    }
-    conn->state = EAI_CONN_DISCONNECTED;
+    can_drop_connection(conn, ctx);
+    conn->ctx = NULL;
     EAI_LOG_INFO(LOG_MOD, "disconnected");
     return EAI_OK;
 }
@@ -113,76 +226,144 @@ static eai_status_t can_disconnect(eai_fw_connector_t *conn)
 static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
                               void *buf, size_t buf_size, size_t *bytes_read)
 {
-    can_ctx_t *ctx = (can_ctx_t *)conn->ctx;
-    if (!ctx || !ctx->connected) return EAI_ERR_CONNECT;
+    if (bytes_read) *bytes_read = 0;
+    if (!conn || !buf || buf_size == 0) return EAI_ERR_INVALID;
 
-#if CAN_SOCKET_SUPPORT
-    struct can_frame frame;
-    int nbytes = read(ctx->sock, &frame, sizeof(frame));
-    if (nbytes < 0) {
-        EAI_LOG_ERROR(LOG_MOD, "CAN read error");
-        return EAI_ERR_CONNECT;
-    }
-    if (nbytes < (int)sizeof(frame)) {
+    bool has_filter = (can_id && can_id[0] != '\0');
+    uint32_t filter_id = 0;
+    if (has_filter && !can_parse_id(can_id, &filter_id)) {
+        EAI_LOG_ERROR(LOG_MOD, "invalid CAN ID filter: %s", can_id);
         return EAI_ERR_INVALID;
     }
 
-    /* Optionally filter by CAN ID */
-    if (can_id) {
-        uint32_t filter_id = (uint32_t)strtoul(can_id, NULL, 0);
-        if ((frame.can_id & CAN_SFF_MASK) != filter_id) {
+#if !CAN_SOCKET_SUPPORT
+    (void)filter_id;
+    return EAI_ERR_UNSUPPORTED;
+#else
+    can_ctx_t *ctx = (can_ctx_t *)conn->ctx;
+    if (!ctx || !ctx->connected || ctx->sock < 0) return EAI_ERR_CONNECT;
+
+    if (!ctx->filter_configured || ctx->has_filter != has_filter ||
+        (has_filter && ctx->active_filter_id != filter_id)) {
+        struct can_filter rfilter;
+        if (has_filter) {
+            bool filter_eff = (filter_id > 0x7FFu);
+            rfilter.can_id = (canid_t)(filter_eff ? (filter_id | CAN_EFF_FLAG) : filter_id);
+            rfilter.can_mask = (canid_t)((filter_eff ? CAN_EFF_MASK : CAN_SFF_MASK) |
+                                         CAN_EFF_FLAG | CAN_RTR_FLAG);
+        } else {
+            /* Exclude remote-request and error frames on unfiltered bus reads */
+            rfilter.can_id = 0;
+            rfilter.can_mask = CAN_RTR_FLAG | CAN_ERR_FLAG;
+        }
+        if (setsockopt(ctx->sock, SOL_CAN_RAW, CAN_RAW_FILTER,
+                       &rfilter, sizeof(rfilter)) != 0) {
+            EAI_LOG_ERROR(LOG_MOD, "failed to configure CAN_RAW_FILTER");
+            can_drop_connection(conn, ctx);
+            return EAI_ERR_CONNECT;
+        }
+        ctx->filter_configured = true;
+        ctx->has_filter = has_filter;
+        ctx->active_filter_id = filter_id;
+    }
+
+    struct can_frame frame;
+    ssize_t nbytes = read(ctx->sock, &frame, sizeof(frame));
+    if (nbytes < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            EAI_LOG_WARN(LOG_MOD, "CAN read timed out");
+            return EAI_ERR_TIMEOUT;
+        }
+        EAI_LOG_ERROR(LOG_MOD, "CAN read error");
+        can_drop_connection(conn, ctx);
+        return EAI_ERR_CONNECT;
+    }
+    if ((size_t)nbytes < sizeof(frame)) {
+        can_drop_connection(conn, ctx);
+        return EAI_ERR_INVALID;
+    }
+
+    if (frame.can_id & (CAN_ERR_FLAG | CAN_RTR_FLAG)) {
+        EAI_LOG_DEBUG(LOG_MOD, "ignoring non-data CAN frame (can_id=0x%08X)",
+                      (unsigned)frame.can_id);
+        if (bytes_read) *bytes_read = 0;
+        return EAI_OK;
+    }
+
+    bool frame_eff = (frame.can_id & CAN_EFF_FLAG) != 0;
+    uint32_t id_mask = frame_eff ? CAN_EFF_MASK : CAN_SFF_MASK;
+
+    /* Enforce ID and frame-format match in userspace in addition to CAN_RAW_FILTER */
+    if (has_filter) {
+        bool filter_eff = (filter_id > 0x7FFu);
+        if (frame_eff != filter_eff || (frame.can_id & id_mask) != filter_id) {
             if (bytes_read) *bytes_read = 0;
-            return EAI_OK; /* Not matching ID, return empty */
+            return EAI_OK;
         }
     }
 
-    size_t copy = frame.can_dlc < buf_size ? frame.can_dlc : buf_size;
-    memcpy(buf, frame.data, copy);
-    if (bytes_read) *bytes_read = copy;
+    if (frame.can_dlc > sizeof(frame.data)) {
+        EAI_LOG_ERROR(LOG_MOD, "invalid CAN DLC: %u", (unsigned)frame.can_dlc);
+        return EAI_ERR_INVALID;
+    }
+    size_t dlc = frame.can_dlc;
+    if (buf_size < dlc) {
+        EAI_LOG_ERROR(LOG_MOD, "CAN buffer too small (%zu < %zu)", buf_size, dlc);
+        return EAI_ERR_INVALID;
+    }
+    if (dlc > 0) memcpy(buf, frame.data, dlc);
+    if (bytes_read) *bytes_read = dlc;
 
-    EAI_LOG_DEBUG(LOG_MOD, "read CAN id=0x%03X dlc=%d", frame.can_id & CAN_SFF_MASK, frame.can_dlc);
-#else
-    /* Non-Linux fallback: return empty frame */
-    uint8_t frame[] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
-    size_t copy = sizeof(frame) < buf_size ? sizeof(frame) : buf_size;
-    memcpy(buf, frame, copy);
-    if (bytes_read) *bytes_read = copy;
-    EAI_LOG_DEBUG(LOG_MOD, "read CAN id=%s bytes=%zu (loopback)", can_id, copy);
-#endif
-
+    EAI_LOG_DEBUG(LOG_MOD, "read CAN id=0x%X dlc=%zu",
+                  (unsigned)(frame.can_id & id_mask), dlc);
     return EAI_OK;
+#endif
 }
 
 static eai_status_t can_write(eai_fw_connector_t *conn, const char *can_id,
                                const void *data, size_t data_len)
 {
-    can_ctx_t *ctx = (can_ctx_t *)conn->ctx;
-    if (!ctx || !ctx->connected) return EAI_ERR_CONNECT;
-
+    if (!conn || !can_id || can_id[0] == '\0' || (!data && data_len > 0)) {
+        return EAI_ERR_INVALID;
+    }
     if (data_len > 8) {
         EAI_LOG_ERROR(LOG_MOD, "CAN frame max 8 bytes, got %zu", data_len);
         return EAI_ERR_INVALID;
     }
 
-#if CAN_SOCKET_SUPPORT
+    uint32_t tx_id = 0;
+    if (!can_parse_id(can_id, &tx_id)) {
+        EAI_LOG_ERROR(LOG_MOD, "invalid CAN ID: %s", can_id);
+        return EAI_ERR_INVALID;
+    }
+
+#if !CAN_SOCKET_SUPPORT
+    return EAI_ERR_UNSUPPORTED;
+#else
+    can_ctx_t *ctx = (can_ctx_t *)conn->ctx;
+    if (!ctx || !ctx->connected || ctx->sock < 0) return EAI_ERR_CONNECT;
+
     struct can_frame frame;
     memset(&frame, 0, sizeof(frame));
-    frame.can_id = (uint32_t)strtoul(can_id, NULL, 0);
+    frame.can_id = (canid_t)(tx_id > 0x7FFu ? (tx_id | CAN_EFF_FLAG) : tx_id);
     frame.can_dlc = (uint8_t)data_len;
-    memcpy(frame.data, data, data_len);
+    if (data_len > 0) memcpy(frame.data, data, data_len);
 
-    int nbytes = write(ctx->sock, &frame, sizeof(frame));
-    if (nbytes != sizeof(frame)) {
+    ssize_t nbytes = write(ctx->sock, &frame, sizeof(frame));
+    if (nbytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        EAI_LOG_WARN(LOG_MOD, "CAN write timed out");
+        return EAI_ERR_TIMEOUT;
+    }
+    if (nbytes != (ssize_t)sizeof(frame)) {
         EAI_LOG_ERROR(LOG_MOD, "CAN write error");
+        can_drop_connection(conn, ctx);
         return EAI_ERR_CONNECT;
     }
 
-    EAI_LOG_INFO(LOG_MOD, "write CAN id=0x%03X dlc=%d", frame.can_id, frame.can_dlc);
-#else
-    EAI_LOG_INFO(LOG_MOD, "write CAN id=%s data_len=%zu (loopback)", can_id, data_len);
-#endif
-
+    EAI_LOG_INFO(LOG_MOD, "write CAN id=0x%03X dlc=%d",
+                 (unsigned)tx_id, frame.can_dlc);
     return EAI_OK;
+#endif
 }
 
 const eai_connector_ops_t eai_connector_can_ops = {
@@ -235,16 +416,18 @@ eai_status_t eai_fw_conn_connect_all(eai_fw_connector_mgr_t *mgr,
                                       const eai_kv_t *params, int param_count)
 {
     if (!mgr) return EAI_ERR_INVALID;
+    eai_status_t first_err = EAI_OK;
     for (int i = 0; i < mgr->count; i++) {
-        if (mgr->connectors[i].ops->connect) {
+        if (mgr->connectors[i].ops && mgr->connectors[i].ops->connect) {
             eai_status_t s = mgr->connectors[i].ops->connect(
                 &mgr->connectors[i], params, param_count);
             if (s != EAI_OK) {
                 EAI_LOG_ERROR("conn-mgr", "failed to connect: %s", mgr->connectors[i].name);
+                if (first_err == EAI_OK) first_err = s;
             }
         }
     }
-    return EAI_OK;
+    return first_err;
 }
 
 void eai_fw_conn_disconnect_all(eai_fw_connector_mgr_t *mgr)
