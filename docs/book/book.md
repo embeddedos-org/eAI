@@ -191,7 +191,7 @@ For MCUs, SBCs, and battery-powered edge devices (Cortex-M7, RPi, nRF5340).
 | **Agent** | ReAct-style think-act-observe loop with tool calling |
 | **Router** | Local/cloud/auto inference routing |
 | **Memory Lite** | 128-entry key-value store with LRU eviction |
-| **Security Lite** | Audit logging, prompt injection detection, boot verification |
+| **Security Lite** | Audit logging, prompt injection detection, anti-tamper checks (boot integrity verification: Planned) |
 | **Observability Lite** | Health counters, latency tracking, system monitoring |
 | **Sensor** | 32-sensor registry with calibration and moving-average filter |
 | **OTA Update** | Secure model updates with hash verification and rollback |
@@ -296,7 +296,13 @@ int main(void) {
     eai_security_ctx_t ctx;
     eai_security_ctx_init(&ctx, "edge-device-001");
     eai_min_sec_init(&sec, &ctx);
-    eai_min_sec_verify_boot(&sec);
+    eai_status_t boot_st = eai_min_sec_verify_boot(&sec);
+    if (boot_st == EAI_ERR_PERMISSION) {
+        // Fail closed on tamper evidence (e.g. debugger detected)
+        return 1;
+    }
+    // EAI_ERR_NOT_IMPLEMENTED is expected on hosted platforms until
+    // cryptographic boot integrity verification (Planned) is wired up.
 
     // Run agent
     eai_min_agent_t agent;
