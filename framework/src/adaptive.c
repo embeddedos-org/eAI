@@ -154,7 +154,10 @@ eai_status_t eai_fw_adaptive_record_feedback(eai_fw_adaptive_t *adaptive,
 
     /* generate training sample from positive feedback */
     if (score > 0.5f && input && output && adaptive->training) {
-        eai_training_buf_add(adaptive->training, input, output, score);
+        /* Do not report success when no sample was stored: an invalid training
+         * buffer makes eai_training_buf_add() reject the sample silently. */
+        eai_status_t s = eai_training_buf_add(adaptive->training, input, output, score);
+        if (s != EAI_OK) return s;
         EAI_LOG_DEBUG(LOG_MOD, "generated training sample from positive feedback (score=%.2f)", score);
     }
 
