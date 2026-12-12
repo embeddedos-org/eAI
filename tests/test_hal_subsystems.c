@@ -344,6 +344,64 @@ static void test_net_connect_refused(void)
     PASS();
 }
 
+static void test_net_dns_resolve_validation_and_small_buf(void)
+{
+    TEST(net_dns_resolve_validation_and_small_buf);
+    char small_ip[8];
+    memset(small_ip, 'A', sizeof(small_ip));
+    if (NET_OPS.dns_resolve("127.0.0.1", small_ip, sizeof(small_ip)) != EAI_ERR_INVALID ||
+        small_ip[0] != '\0') {
+        FAIL("small dns_resolve buffer did not fail with EAI_ERR_INVALID and NUL");
+        return;
+    }
+
+    char ip[32];
+    memset(ip, 'B', sizeof(ip));
+    if (NET_OPS.dns_resolve(NULL, ip, sizeof(ip)) != EAI_ERR_INVALID ||
+        ip[0] != '\0' ||
+        NET_OPS.dns_resolve("", ip, sizeof(ip)) != EAI_ERR_INVALID ||
+        NET_OPS.dns_resolve("127.0.0.1", NULL, sizeof(ip)) != EAI_ERR_INVALID ||
+        NET_OPS.dns_resolve("127.0.0.1", ip, 0) != EAI_ERR_INVALID) {
+        FAIL("dns_resolve did not reject invalid args");
+        return;
+    }
+    PASS();
+}
+
+static void test_net_handle_and_buffer_guards(void)
+{
+    TEST(net_handle_and_buffer_guards);
+    eai_socket_t s = (eai_socket_t)(intptr_t)0x1234;
+    if (NET_OPS.socket_create(NULL, EAI_SOCK_TCP) != EAI_ERR_INVALID ||
+        NET_OPS.socket_create(&s, (eai_socket_type_t)99) != EAI_ERR_INVALID) {
+        FAIL("socket_create did not reject NULL sock or invalid type");
+        return;
+    }
+
+    char buf[16] = {0};
+    size_t count = 99;
+    if (NET_OPS.connect(NULL, "127.0.0.1", 80) != EAI_ERR_INVALID ||
+        NET_OPS.connect(s, NULL, 80) != EAI_ERR_INVALID ||
+        NET_OPS.connect(s, "", 80) != EAI_ERR_INVALID ||
+        NET_OPS.send(NULL, buf, sizeof(buf), &count) != EAI_ERR_INVALID ||
+        count != 0) {
+        FAIL("connect or send failed NULL/empty validation");
+        return;
+    }
+
+    count = 99;
+    if (NET_OPS.send(s, NULL, 4, &count) != EAI_ERR_INVALID ||
+        NET_OPS.recv(NULL, buf, sizeof(buf), &count) != EAI_ERR_INVALID ||
+        count != 0 ||
+        NET_OPS.recv(s, NULL, sizeof(buf), &count) != EAI_ERR_INVALID) {
+        FAIL("send/recv NULL buffer or handle checks failed");
+        return;
+    }
+
+    NET_OPS.close(NULL);
+    PASS();
+}
+
 /* ========== Cleanup ========== */
 
 static void cleanup(void)
@@ -381,6 +439,8 @@ int main(void)
     test_net_socket_create_tcp();
     test_net_socket_create_udp();
     test_net_dns_resolve_localhost();
+    test_net_dns_resolve_validation_and_small_buf();
+    test_net_handle_and_buffer_guards();
     test_net_connect_refused();
 
     cleanup();
