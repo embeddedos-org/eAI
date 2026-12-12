@@ -380,6 +380,71 @@ static void test_gpio_output_isolation_and_validation(void)
     PASS();
 }
 
+static eai_status_t stub_dev_init(eai_bci_device_t *dev, const eai_kv_t *params, int n)
+{
+    (void)params; (void)n;
+    dev->num_channels = 2;
+    dev->sample_rate_hz = 250;
+    return EAI_OK;
+}
+static eai_status_t stub_dev_noop(eai_bci_device_t *dev) { (void)dev; return EAI_OK; }
+static void         stub_dev_shutdown(eai_bci_device_t *dev) { (void)dev; }
+static eai_status_t stub_dev_read_oob(eai_bci_device_t *dev, eai_bci_sample_t *out,
+                                      int max_samples, int *samples_read)
+{
+    (void)dev; (void)out;
+    *samples_read = max_samples + 40;
+    return EAI_OK;
+}
+static eai_status_t stub_dev_read_neg(eai_bci_device_t *dev, eai_bci_sample_t *out,
+                                      int max_samples, int *samples_read)
+{
+    (void)dev; (void)out; (void)max_samples;
+    *samples_read = -1;
+    return EAI_OK;
+}
+
+static void test_pipeline_step_rejects_bad_batch_count(void)
+{
+    TEST(pipeline_step_rejects_bad_batch_count);
+    eai_bci_device_ops_t oob_ops = {
+        .name = "oob_dev", .type = EAI_BCI_DEV_CUSTOM,
+        .init = stub_dev_init, .start_stream = stub_dev_noop,
+        .stop_stream = stub_dev_noop, .read_samples = stub_dev_read_oob,
+        .shutdown = stub_dev_shutdown
+    };
+    eai_bci_device_ops_t neg_ops = oob_ops;
+    neg_ops.name = "neg_dev";
+    neg_ops.read_samples = stub_dev_read_neg;
+
+    eai_bci_device_t dev;
+    eai_bci_decoder_t dec;
+    eai_bci_pipeline_t pipe;
+
+    eai_bci_device_init(&dev, &oob_ops, NULL, 0);
+    eai_bci_decoder_init(&dec, &eai_bci_decoder_threshold_ops, NULL, 0);
+    eai_bci_pipeline_init(&pipe, &dev, &dec, NULL, 1.0f, 50.0f, 50.0f);
+    eai_bci_pipeline_start(&pipe);
+    if (eai_bci_pipeline_step(&pipe) != EAI_ERR_INVALID || pipe.samples_processed != 0) {
+        eai_bci_pipeline_shutdown(&pipe);
+        FAIL("oversized samples_read was not rejected safely");
+        return;
+    }
+    eai_bci_pipeline_shutdown(&pipe);
+
+    eai_bci_device_init(&dev, &neg_ops, NULL, 0);
+    eai_bci_decoder_init(&dec, &eai_bci_decoder_threshold_ops, NULL, 0);
+    eai_bci_pipeline_init(&pipe, &dev, &dec, NULL, 1.0f, 50.0f, 50.0f);
+    eai_bci_pipeline_start(&pipe);
+    if (eai_bci_pipeline_step(&pipe) != EAI_ERR_INVALID || pipe.samples_processed != 0) {
+        eai_bci_pipeline_shutdown(&pipe);
+        FAIL("negative samples_read was not rejected safely");
+        return;
+    }
+    eai_bci_pipeline_shutdown(&pipe);
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI BCI Pipeline Tests ===\n");
@@ -394,6 +459,7 @@ int main(void)
     test_threshold_decoder_isolation_and_validation();
     test_snn_decoder_isolation_and_validation();
     test_gpio_output_isolation_and_validation();
+    test_pipeline_step_rejects_bad_batch_count();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;

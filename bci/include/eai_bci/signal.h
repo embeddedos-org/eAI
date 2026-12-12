@@ -24,7 +24,8 @@ typedef struct {
     int                  num_channels;
 } eai_bci_preprocessor_t;
 
-/* Ring buffer operations */
+/* Ring buffer operations.
+ * Push returns EAI_ERR_INVALID on NULL arguments or corrupted ring/channel bounds. */
 eai_status_t eai_bci_signal_init(eai_bci_signal_t *sig, uint8_t num_channels,
                                   uint32_t sample_rate_hz);
 eai_status_t eai_bci_signal_push(eai_bci_signal_t *sig, const eai_bci_sample_t *sample);
@@ -33,13 +34,18 @@ int          eai_bci_signal_get_window(const eai_bci_signal_t *sig, eai_bci_samp
 void         eai_bci_signal_clear(eai_bci_signal_t *sig);
 int          eai_bci_signal_count(const eai_bci_signal_t *sig);
 
-/* Preprocessing */
+/* Preprocessing.
+ * Filters require finite parameters with 0 < low_hz < high_hz < sample_rate_hz / 2
+ * and 0 < notch_hz < sample_rate_hz / 2; invalid bounds return EAI_ERR_INVALID
+ * without mutating pp. */
 eai_status_t eai_bci_preprocess_init(eai_bci_preprocessor_t *pp, int num_channels,
                                       float sample_rate_hz, float low_hz, float high_hz,
                                       float notch_hz);
 eai_status_t eai_bci_preprocess_sample(eai_bci_preprocessor_t *pp, eai_bci_sample_t *sample);
 
-/* Band power computation */
+/* Band power computation.
+ * Returns 0.0f if sig is invalid, channel is out of range, buffer is empty, or
+ * window_size <= 0. */
 float eai_bci_band_power(const eai_bci_signal_t *sig, int channel, int window_size);
 
 #endif /* EAI_BCI_SIGNAL_H */
