@@ -3,7 +3,7 @@ name: Cross-Platform HAL Tests
 on:
   workflow_dispatch:
   push:
-    branches: [main, develop]
+    branches: [master]
     paths:
       - 'platform/**'
       - 'accel/**'
