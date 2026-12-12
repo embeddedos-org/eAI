@@ -111,6 +111,69 @@ static void test_security_ctx(void)
 
     if (!eai_security_check(&ctx, "tool.read")) { FAIL("should allow tool.read"); return; }
     if (eai_security_check(&ctx, "tool.write")) { FAIL("should deny tool.write"); return; }
+
+    /* Issue #186: negative count and out-of-range granted.count fail closed; NULL slots safe. */
+    const char *req[] = { "tool.write" };
+    const char *null_req[] = { NULL };
+    if (eai_security_check_tool(&ctx, req, -1)) { FAIL("negative count failed open"); return; }
+    if (eai_security_check_tool(&ctx, NULL, 1) ||
+        eai_security_check_tool(&ctx, null_req, 1)) {
+        FAIL("NULL perms allowed");
+        return;
+    }
+    if (!eai_security_check_tool(&ctx, req, 0)) { FAIL("zero-perm tool denied"); return; }
+
+    eai_security_ctx_t empty_ctx;
+    memset(&empty_ctx, 0, sizeof(empty_ctx)); /* identity == NULL */
+    empty_ctx.granted.count = 1;               /* granted.permissions[0] == NULL */
+    if (eai_security_check_tool(&empty_ctx, null_req, 1)) {
+        FAIL("empty zero-init ctx passed NULL perm");
+        return;
+    }
+
+    ctx.granted.count = -1;
+    if (eai_security_grant(&ctx, "x") != EAI_ERR_INVALID ||
+        eai_security_check(&ctx, "tool.read")) {
+        FAIL("negative granted.count not rejected");
+        return;
+    }
+    ctx.granted.count = EAI_PERM_MAX + 5;
+    if (eai_security_check(&ctx, "tool.read")) {
+        FAIL("overflowed granted.count did not fail closed");
+        return;
+    }
+    PASS();
+}
+
+static void test_manifest_bounds(void)
+{
+    TEST(manifest_bounds);
+    eai_model_manifest_t m;
+    memset(&m, 0, sizeof(m));
+    strncpy(m.name, "test-model", sizeof(m.name) - 1);
+    strncpy(m.version, "1.0.0", sizeof(m.version) - 1);
+    m.kind = EAI_MODEL_LLM;
+    m.runtime = EAI_RUNTIME_ONNX;
+    if (eai_manifest_validate(&m) != EAI_OK) { FAIL("valid manifest rejected"); return; }
+
+    m.kind = (eai_model_kind_t)99;
+    if (eai_manifest_validate(&m) != EAI_ERR_INVALID) { FAIL("invalid kind accepted"); return; }
+    eai_manifest_print(&m); /* must not OOB-read kind_names */
+
+    m.kind = (eai_model_kind_t)-1;
+    if (eai_manifest_validate(&m) != EAI_ERR_INVALID) { FAIL("negative kind accepted"); return; }
+    eai_manifest_print(&m);
+
+    m.kind = EAI_MODEL_CUSTOM;
+    m.runtime = (eai_runtime_type_t)99;
+    if (eai_manifest_validate(&m) != EAI_ERR_INVALID) { FAIL("invalid runtime accepted"); return; }
+    eai_manifest_print(&m);
+
+    m.runtime = EAI_RUNTIME_CUSTOM;
+    m.input_count = EAI_MANIFEST_MAX_INPUTS + 1;
+    if (eai_manifest_validate(&m) != EAI_ERR_INVALID) { FAIL("overflow input_count accepted"); return; }
+    m.input_count = -1;
+    if (eai_manifest_validate(&m) != EAI_ERR_INVALID) { FAIL("negative input_count accepted"); return; }
     PASS();
 }
 
@@ -329,6 +392,7 @@ int main(void)
     test_tool_registry();
     test_tool_exec();
     test_security_ctx();
+    test_manifest_bounds();
     test_status_strings();
     test_new_error_codes();
 
