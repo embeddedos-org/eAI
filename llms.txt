@@ -20,6 +20,7 @@ power-aware model selection) rather than ported from the cloud.
 - [eAI Porting Guide](docs/porting-guide.md)
 - [eAI BCI Architecture](docs/bci/architecture.md)
 - [Getting Started with eAI BCI](docs/bci/getting_started.md)
+- [eAI BCI intent-decoder contract (BIO2)](docs/bci/intent-decoder-contract.md)
 
 ## Machine-readable
 
