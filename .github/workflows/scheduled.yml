@@ -1,0 +1,667 @@
+name: Scheduled
+
+# Every cron-only job for this repository: nightly regression, weekly build,
+# simulation tests, QEMU simulation tests and the EoSim sanity run.
+# governance/workflows.json in embeddedos-org/.github limits this repository
+# to a fixed set of workflow files; add a job to an existing file instead of
+# adding a file.
+#
+# This file merges five workflows that had one cron each. Each job runs only
+# on its own cron (github.event.schedule); a manual run picks one of the old
+# workflows with the 'only' input, or all of them. The OSSF Scorecard cron in
+# scorecard.yml is separate. Each old workflow had
+#   concurrency: ${{ github.workflow }}-${{ github.ref }}, cancel-in-progress: false
+# so the group below is keyed on which old workflow the run stands for: runs
+# of one old workflow still queue behind each other, and runs of different
+# ones do not wait for each other. The three EoSim workflows had
+# EOSIM_VERSION in workflow-level env; it is now on each of their jobs.
+on:
+  schedule:
+    - cron: "0 2 * * *"   # nightly (was nightly.yml)
+    - cron: "0 3 * * *"   # simulation-test (was simulation-test.yml)
+    - cron: "0 4 * * *"   # eosim-sanity (was eosim-sanity.yml)
+    - cron: "0 5 * * *"   # qemu-test (was qemu-test.yml)
+    - cron: "0 6 * * 1"   # weekly (was weekly.yml)
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Which of the old scheduled workflows to run
+        type: choice
+        default: all
+        options:
+          - all
+          - nightly
+          - weekly
+          - simulation-test
+          - qemu-test
+          - eosim-sanity
+
+concurrency:
+  group: scheduled-${{ github.event_name == 'workflow_dispatch' && inputs.only || github.event.schedule == '0 2 * * *' && 'nightly' || github.event.schedule == '0 6 * * 1' && 'weekly' || github.event.schedule == '0 3 * * *' && 'simulation-test' || github.event.schedule == '0 5 * * *' && 'qemu-test' || github.event.schedule == '0 4 * * *' && 'eosim-sanity' || 'other' }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Was nightly.yml.
+  native-build:
+    name: Native (${{ matrix.os }})
+    if: >-
+      github.event.schedule == '0 2 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","nightly"]'), inputs.only))
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -DEAI_BUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -C Release
+
+  profile-builds:
+    name: Profile (${{ matrix.profile }})
+    if: >-
+      github.event.schedule == '0 2 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","nightly"]'), inputs.only))
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [smart-camera, industrial-gateway, robot-controller, mobile-edge, adaptive-edge]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ${{ matrix.profile }}
+        run: |
+          cmake -B build -DEAI_PROFILE=${{ matrix.profile }}
+          cmake --build build
+
+  sanitizers:
+    name: Sanitizers (ASan + UBSan)
+    if: >-
+      github.event.schedule == '0 2 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","nightly"]'), inputs.only))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build with AddressSanitizer + UndefinedBehaviorSanitizer
+        run: |
+          cmake -B build-san \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DEAI_BUILD_TESTS=ON \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-san -j$(nproc)
+
+      - name: Run tests under sanitizers
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build-san --output-on-failure
+
+  report:
+    name: Nightly Report
+    if: >-
+      always()
+      && (github.event.schedule == '0 2 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","nightly"]'), inputs.only)))
+    runs-on: ubuntu-latest
+    needs: [native-build, profile-builds, sanitizers]
+    steps:
+      - name: Results
+        run: |
+          echo "## Nightly Regression Report — EAI"
+          echo "Date: $(date -u '+%Y-%m-%d %H:%M UTC')"
+          echo "| Job | Status |"
+          echo "|---|---|"
+          echo "| Native builds | ${{ needs.native-build.result }} |"
+          echo "| Profile builds | ${{ needs.profile-builds.result }} |"
+          echo "| Sanitizers | ${{ needs.sanitizers.result }} |"
+          if [ "${{ needs.native-build.result }}" != "success" ] || \
+             [ "${{ needs.profile-builds.result }}" != "success" ] || \
+             [ "${{ needs.sanitizers.result }}" != "success" ]; then
+            echo "❌ REGRESSION DETECTED"
+            exit 1
+          fi
+          echo "✅ All checks passed"
+
+  # Was weekly.yml. Renamed here: profile-builds -> weekly-profile-builds, report -> weekly-report.
+  full-build:
+    name: Full Build (${{ matrix.os }})
+    if: >-
+      github.event.schedule == '0 6 * * 1'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","weekly"]'), inputs.only))
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -DEAI_BUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -C Release
+
+  weekly-profile-builds:
+    name: Profile (${{ matrix.profile }})
+    if: >-
+      github.event.schedule == '0 6 * * 1'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","weekly"]'), inputs.only))
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [smart-camera, industrial-gateway, robot-controller, mobile-edge, adaptive-edge]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ${{ matrix.profile }}
+        run: |
+          cmake -B build -DEAI_PROFILE=${{ matrix.profile }}
+          cmake --build build
+
+  valgrind:
+    name: Valgrind Memcheck
+    if: >-
+      github.event.schedule == '0 6 * * 1'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","weekly"]'), inputs.only))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential valgrind
+
+      - name: Build (Debug)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Debug -DEAI_BUILD_TESTS=ON
+          cmake --build build -j$(nproc)
+
+      - name: Run tests under Valgrind
+        run: |
+          for test in $(find build -name "eai_test_*" -o -name "test_*" -type f -executable 2>/dev/null); do
+            echo "=== Valgrind: $(basename $test) ==="
+            valgrind --leak-check=full --show-leak-kinds=all --error-exitcode=1 \
+              --track-origins=yes "$test" || true
+          done
+
+  weekly-report:
+    name: Weekly Report
+    if: >-
+      always()
+      && (github.event.schedule == '0 6 * * 1'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","weekly"]'), inputs.only)))
+    runs-on: ubuntu-latest
+    needs: [full-build, weekly-profile-builds, valgrind]
+    steps:
+      - name: Summary
+        run: |
+          echo "## Weekly Report — EAI"
+          echo "| Job | Status |"
+          echo "|---|---|"
+          echo "| Full builds | ${{ needs.full-build.result }} |"
+          echo "| Profile builds | ${{ needs.weekly-profile-builds.result }} |"
+          echo "| Valgrind | ${{ needs.valgrind.result }} |"
+          if [ "${{ needs.full-build.result }}" != "success" ] || \
+             [ "${{ needs.weekly-profile-builds.result }}" != "success" ] || \
+             [ "${{ needs.valgrind.result }}" != "success" ]; then
+            echo "❌ REGRESSION DETECTED"
+            exit 1
+          fi
+          echo "✅ All checks passed"
+
+  # Was simulation-test.yml.
+  simulate:
+    name: Simulate (${{ matrix.platform }})
+    if: >-
+      github.event.schedule == '0 3 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","simulation-test"]'), inputs.only))
+    env:
+      EOSIM_VERSION: "3.0.2"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [x86_64-linux, arm64-linux, riscv64-linux, stm32f4, raspi4, esp32, nrf52]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install EoSim
+        uses: embeddedos-org/.github/.github/actions/install-eosim@master
+        with:
+          version: ${{ env.EOSIM_VERSION }}
+      - name: Validate platform
+        run: eosim list
+      - name: Run simulation
+        shell: bash
+        run: |
+          # Honest EoSim engine contracts (EoSim 4db3434a fixed #38):
+          # - qemu engine: qemu not installed -> "QEMU NOT INSTALLED", exit 2
+          #   (reported as SKIP); qemu installed -> it actually executes and
+          #   its exit code propagates. Never PASSED without execution.
+          # - native engine: "NO FIRMWARE", exit 2 (no fake pass over zeroed
+          #   memory). Real firmware execution needs a built image.
+          set +e
+          out=$(eosim run ${{ matrix.platform }} --headless --timeout 15 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          if echo "$out" | grep -q "via qemu"; then
+            if echo "$out" | grep -q "QEMU NOT INSTALLED"; then
+              [ "$code" -eq 2 ] || { echo "::error::expected exit 2, got $code"; exit 1; }
+              echo "${{ matrix.platform }}: SKIP (qemu not installed)"
+            else
+              [ "$code" -eq 0 ] || { echo "::error::qemu executed but failed, exit $code"; exit 1; }
+              echo "$out" | grep -q "PASSED" || { echo "::error::expected the PASSED contract message"; exit 1; }
+              echo "${{ matrix.platform }}: PASSED (qemu executed)"
+            fi
+          else
+            echo "$out" | grep -q "NO FIRMWARE" || { echo "::error::expected the NO FIRMWARE contract message"; exit 1; }
+            [ "$code" -eq 2 ] || { echo "::error::expected exit 2, got $code"; exit 1; }
+            echo "${{ matrix.platform }}: PASSED (no-firmware contract)"
+          fi
+
+  cross-platform:
+    name: Cross-Platform (${{ matrix.os }})
+    if: >-
+      github.event.schedule == '0 3 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","simulation-test"]'), inputs.only))
+    env:
+      EOSIM_VERSION: "3.0.2"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install EoSim
+        uses: embeddedos-org/.github/.github/actions/install-eosim@master
+        with:
+          version: ${{ env.EOSIM_VERSION }}
+      - name: Validate
+        run: eosim list && eosim doctor
+
+  sanity-gate:
+    name: Simulation Gate
+    if: >-
+      always()
+      && (github.event.schedule == '0 3 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","simulation-test"]'), inputs.only)))
+    env:
+      EOSIM_VERSION: "3.0.2"
+    runs-on: ubuntu-latest
+    needs: [simulate, cross-platform]
+    steps:
+      - name: Results
+        run: |
+          echo "| Job | Status |"
+          echo "|---|---|"
+          echo "| Simulations | ${{ needs.simulate.result }} |"
+          echo "| Cross-platform | ${{ needs.cross-platform.result }} |"
+          if [ "${{ needs.simulate.result }}" != "success" ]; then
+            echo "❌ Simulations failed"; exit 1
+          fi
+          if [ "${{ needs.cross-platform.result }}" != "success" ]; then
+            echo "❌ Cross-platform validation failed"; exit 1
+          fi
+          echo "✅ All simulation checks passed"
+
+  # Was qemu-test.yml. Renamed here: simulate -> qemu-simulate, sanity-gate -> qemu-sanity-gate.
+  qemu-simulate:
+    name: EoSim ${{ matrix.platform }}
+    if: >-
+      github.event.schedule == '0 5 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","qemu-test"]'), inputs.only))
+    env:
+      EOSIM_VERSION: "3.0.2"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - x86_64-linux
+          - arm64-linux
+          - riscv64-linux
+          - stm32f4
+          - raspi4
+          - vexpress-a9
+          - sifive_u
+          - qemu-q35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install EoSim
+        uses: embeddedos-org/.github/.github/actions/install-eosim@master
+        with:
+          version: ${{ env.EOSIM_VERSION }}
+      - name: Validate platform
+        run: eosim list
+      - name: Simulate ${{ matrix.platform }}
+        shell: bash
+        run: |
+          echo "=== EoSim Simulation: ${{ matrix.platform }} ==="
+          # Honest EoSim engine contracts (EoSim 4db3434a fixed #38):
+          # - qemu engine: qemu not installed -> "QEMU NOT INSTALLED", exit 2
+          #   (reported as SKIP); qemu installed -> it actually executes and
+          #   its exit code propagates. Never PASSED without execution.
+          # - native engine: "NO FIRMWARE", exit 2 (no fake pass over zeroed
+          #   memory). Real firmware execution needs a built image.
+          set +e
+          out=$(eosim run ${{ matrix.platform }} --headless --timeout 15 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          if echo "$out" | grep -q "via qemu"; then
+            if echo "$out" | grep -q "QEMU NOT INSTALLED"; then
+              [ "$code" -eq 2 ] || { echo "::error::expected exit 2, got $code"; exit 1; }
+              echo "${{ matrix.platform }}: SKIP (qemu not installed)"
+            else
+              [ "$code" -eq 0 ] || { echo "::error::qemu executed but failed, exit $code"; exit 1; }
+              echo "$out" | grep -q "PASSED" || { echo "::error::expected the PASSED contract message"; exit 1; }
+              echo "${{ matrix.platform }}: PASSED (qemu executed)"
+            fi
+          else
+            echo "$out" | grep -q "NO FIRMWARE" || { echo "::error::expected the NO FIRMWARE contract message"; exit 1; }
+            [ "$code" -eq 2 ] || { echo "::error::expected exit 2, got $code"; exit 1; }
+            echo "${{ matrix.platform }}: PASSED (no-firmware contract)"
+          fi
+      - name: Run platform tests
+        run: eosim test ${{ matrix.platform }}
+      - name: Collect artifacts
+        run: eosim artifact ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-sim-${{ matrix.platform }}
+          path: out/
+          retention-days: 7
+
+  cross-platform-verify:
+    name: Cross-Platform Verify (${{ matrix.os }})
+    if: >-
+      github.event.schedule == '0 5 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","qemu-test"]'), inputs.only))
+    env:
+      EOSIM_VERSION: "3.0.2"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install EoSim
+        uses: embeddedos-org/.github/.github/actions/install-eosim@master
+        with:
+          version: ${{ env.EOSIM_VERSION }}
+      - name: Validate all platforms
+        run: eosim list && eosim doctor
+
+  qemu-sanity-gate:
+    name: QEMU Simulation Gate
+    if: >-
+      always()
+      && (github.event.schedule == '0 5 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","qemu-test"]'), inputs.only)))
+    env:
+      EOSIM_VERSION: "3.0.2"
+    needs: [qemu-simulate, cross-platform-verify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Results
+        run: |
+          echo "════════════════════════════════════════════"
+          echo "  QEMU Simulation Results (via EoSim)"
+          echo "════════════════════════════════════════════"
+          echo "Simulation (8 platforms):      ${{ needs.qemu-simulate.result }}"
+          echo "Cross-Platform (Win/Lin/Mac):  ${{ needs.cross-platform-verify.result }}"
+          echo "════════════════════════════════════════════"
+          if [ "${{ needs.qemu-simulate.result }}" != "success" ]; then
+            echo "❌ Simulation failed"; exit 1
+          fi
+          if [ "${{ needs.cross-platform-verify.result }}" != "success" ]; then
+            echo "❌ Cross-platform verification failed"; exit 1
+          fi
+          echo "✅ All QEMU simulation checks passed"
+
+  # Was eosim-sanity.yml. Renamed here: sanity-gate -> eosim-sanity-gate.
+  install-validate:
+    name: Install & Validate (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    if: >-
+      github.event.schedule == '0 4 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","eosim-sanity"]'), inputs.only))
+    env:
+      EOSIM_VERSION: "3.0.2"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install EoSim
+        uses: embeddedos-org/.github/.github/actions/install-eosim@master
+        with:
+          version: ${{ env.EOSIM_VERSION }}
+      - name: Verify installation
+        run: |
+          eosim --version
+          eosim list
+      - name: Validate all platform configs
+        run: eosim list && eosim doctor
+
+  nested-simulation:
+    name: Nested Simulation (${{ matrix.platform }})
+    if: >-
+      github.event.schedule == '0 4 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","eosim-sanity"]'), inputs.only))
+    env:
+      EOSIM_VERSION: "3.0.2"
+    needs: install-validate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - x86_64-linux
+          - arm64-linux
+          - riscv64-linux
+          - stm32f4
+          - raspi4
+          - esp32
+          - nrf52
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install EoSim
+        uses: embeddedos-org/.github/.github/actions/install-eosim@master
+        with:
+          version: ${{ env.EOSIM_VERSION }}
+      - name: Simulate ${{ matrix.platform }}
+        shell: bash
+        run: |
+          # Honest EoSim engine contracts (EoSim 4db3434a fixed #38):
+          # - qemu engine: qemu not installed -> "QEMU NOT INSTALLED", exit 2
+          #   (reported as SKIP); qemu installed -> it actually executes and
+          #   its exit code propagates. Never PASSED without execution.
+          # - native engine: "NO FIRMWARE", exit 2 (no fake pass over zeroed
+          #   memory). Real firmware execution needs a built image.
+          set +e
+          out=$(eosim run ${{ matrix.platform }} --headless --timeout 10 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          if echo "$out" | grep -q "via qemu"; then
+            if echo "$out" | grep -q "QEMU NOT INSTALLED"; then
+              [ "$code" -eq 2 ] || { echo "::error::expected exit 2, got $code"; exit 1; }
+              echo "${{ matrix.platform }}: SKIP (qemu not installed)"
+            else
+              [ "$code" -eq 0 ] || { echo "::error::qemu executed but failed, exit $code"; exit 1; }
+              echo "$out" | grep -q "PASSED" || { echo "::error::expected the PASSED contract message"; exit 1; }
+              echo "${{ matrix.platform }}: PASSED (qemu executed)"
+            fi
+          else
+            echo "$out" | grep -q "NO FIRMWARE" || { echo "::error::expected the NO FIRMWARE contract message"; exit 1; }
+            [ "$code" -eq 2 ] || { echo "::error::expected exit 2, got $code"; exit 1; }
+            echo "${{ matrix.platform }}: PASSED (no-firmware contract)"
+          fi
+
+  nested-guest-install:
+    name: Guest OS Install (${{ matrix.guest }})
+    if: >-
+      github.event.schedule == '0 4 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","eosim-sanity"]'), inputs.only))
+    env:
+      EOSIM_VERSION: "3.0.2"
+    needs: install-validate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - guest: Linux x86_64
+            platform: x86_64-linux
+          - guest: Linux aarch64
+            platform: arm64-linux
+          - guest: Linux riscv64
+            platform: riscv64-linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install EoSim
+        uses: embeddedos-org/.github/.github/actions/install-eosim@master
+        with:
+          version: ${{ env.EOSIM_VERSION }}
+      - name: Boot guest and test EoSim inside
+        shell: bash
+        run: |
+          echo "=== Nested Guest: ${{ matrix.guest }} ==="
+          # Honest EoSim engine contracts (EoSim 4db3434a fixed #38):
+          # - qemu engine: qemu not installed -> "QEMU NOT INSTALLED", exit 2
+          #   (reported as SKIP); qemu installed -> it actually executes and
+          #   its exit code propagates. Never PASSED without execution.
+          # - native engine: "NO FIRMWARE", exit 2 (no fake pass over zeroed
+          #   memory). Real firmware execution needs a built image.
+          set +e
+          out=$(eosim run ${{ matrix.platform }} --headless --timeout 15 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          if echo "$out" | grep -q "via qemu"; then
+            if echo "$out" | grep -q "QEMU NOT INSTALLED"; then
+              [ "$code" -eq 2 ] || { echo "::error::expected exit 2, got $code"; exit 1; }
+              echo "${{ matrix.guest }}: SKIP (qemu not installed)"
+            else
+              [ "$code" -eq 0 ] || { echo "::error::qemu executed but failed, exit $code"; exit 1; }
+              echo "$out" | grep -q "PASSED" || { echo "::error::expected the PASSED contract message"; exit 1; }
+              echo "${{ matrix.guest }}: PASSED (qemu executed)"
+            fi
+          else
+            echo "$out" | grep -q "NO FIRMWARE" || { echo "::error::expected the NO FIRMWARE contract message"; exit 1; }
+            [ "$code" -eq 2 ] || { echo "::error::expected exit 2, got $code"; exit 1; }
+            echo "${{ matrix.guest }}: PASSED (no-firmware contract)"
+          fi
+
+  windows-sanity:
+    name: Windows Sanity
+    if: >-
+      github.event.schedule == '0 4 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","eosim-sanity"]'), inputs.only))
+    env:
+      EOSIM_VERSION: "3.0.2"
+    needs: install-validate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install EoSim
+        uses: embeddedos-org/.github/.github/actions/install-eosim@master
+        with:
+          version: ${{ env.EOSIM_VERSION }}
+      - name: Test EoSim on Windows
+        run: |
+          eosim --version
+          eosim list && eosim doctor
+          eosim list
+
+  macos-sanity:
+    name: macOS Sanity
+    if: >-
+      github.event.schedule == '0 4 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","eosim-sanity"]'), inputs.only))
+    env:
+      EOSIM_VERSION: "3.0.2"
+    needs: install-validate
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install EoSim
+        uses: embeddedos-org/.github/.github/actions/install-eosim@master
+        with:
+          version: ${{ env.EOSIM_VERSION }}
+      - name: Test EoSim on macOS
+        run: |
+          eosim --version
+          eosim list && eosim doctor
+          eosim list
+
+  eosim-sanity-gate:
+    name: EoSim Sanity Gate
+    if: >-
+      always()
+      && (github.event.schedule == '0 4 * * *'
+      || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all","eosim-sanity"]'), inputs.only)))
+    env:
+      EOSIM_VERSION: "3.0.2"
+    needs: [install-validate, nested-simulation, nested-guest-install, windows-sanity, macos-sanity]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Results
+        run: |
+          echo "════════════════════════════════════════════════"
+          echo "  EoSim Sanity Results"
+          echo "════════════════════════════════════════════════"
+          echo "Install & Validate (3 OS × 3 Py):  ${{ needs.install-validate.result }}"
+          echo "Nested Simulation (7 platforms):    ${{ needs.nested-simulation.result }}"
+          echo "Nested Guest Install (3 guests):    ${{ needs.nested-guest-install.result }}"
+          echo "Windows Sanity:                     ${{ needs.windows-sanity.result }}"
+          echo "macOS Sanity:                       ${{ needs.macos-sanity.result }}"
+          echo "════════════════════════════════════════════════"
+          if [ "${{ needs.install-validate.result }}" != "success" ]; then
+            echo "❌ Install/validate failed"; exit 1
+          fi
+          echo "✅ All EoSim sanity checks passed"

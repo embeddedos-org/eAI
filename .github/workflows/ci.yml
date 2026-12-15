@@ -1,16 +1,112 @@
 name: CI — eAI
 
+# Every push and pull-request check for this repository: C/C++ and Python
+# tests, the EIPC and ARM builds, the cross-platform HAL matrix, and the
+# workflow guard. governance/workflows.json in embeddedos-org/.github limits
+# this repository to a fixed set of workflow files; add a job to an existing
+# file instead of adding a file.
+#
+# Pull requests get CI/CD only after review. On a pull request only the
+# workflow guard runs until the pull request has an approving review from a
+# maintainer or a trusted review bot (reusable-approval-gate.yml in
+# embeddedos-org/.github); the approval itself (pull_request_review) then
+# starts the CI/CD jobs, and later pushes to an approved pull request run them
+# again. Push, tag and workflow_dispatch runs are not gated.
+#
+# This file merges the old ci.yml and cross-platform-hal.yml. Each job keeps
+# the events it had:
+#   test-c, build-eipc, test-python, build-arm, release (old ci.yml):
+#     push to master, push of a v* tag, pull requests into master.
+#   hal-* (old cross-platform-hal.yml): push to main or develop and pull
+#     requests into any branch, both only when platform/, accel/, formats/,
+#     common/ or framework/ changed (the 'changes' job); workflow_dispatch.
+# The old cross-platform-hal.yml workflow-level concurrency (cancel an older
+# run for the same ref) is now on each hal-* job; the old ci.yml jobs had no
+# concurrency and still have none, so this file has no workflow-level
+# concurrency. The old ci.yml had no permissions block (org default token);
+# its jobs still have none, the hal-* jobs keep contents: read.
 on:
   push:
-    branches: [master]
+    branches: [master, main, develop]
     tags: ["v*"]
   pull_request:
-    branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted]
+  workflow_dispatch:
 
 jobs:
+  # CI/CD gate: 'true' for every non-pull-request event, and for a pull
+  # request with an approving review (scripts/check_pr_approval.py in
+  # embeddedos-org/.github).
+  approval:
+    if: github.event_name != 'pull_request_review' || github.event.review.state == 'approved'
+    # The gate reads the pull request's reviews; a called workflow cannot
+    # have more permissions than its caller grants.
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: embeddedos-org/.github/.github/workflows/reusable-approval-gate.yml@master
+
+  # Path filters for the jobs below. A workflow has one `paths:` list, so
+  # per-job filters are computed here from the commit range instead.
+  # Pushes with no usable `before` commit, and manual runs, select every job.
+  changes:
+    name: Detect changed paths
+    needs: approval
+    if: needs.approval.outputs.approved == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      hal: ${{ steps.diff.outputs.hal }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          all=false
+          case "$EVENT" in
+            pull_request|pull_request_review) range="HEAD^1..HEAD" ;;
+            push)
+              if [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+                all=true
+              else
+                range="$BEFORE..$GITHUB_SHA"
+              fi ;;
+            *) all=true ;;
+          esac
+          changed() {
+            if $all; then echo true; return; fi
+            if [ -n "$(git diff --name-only "$range" -- "$@")" ]; then echo true; else echo false; fi
+          }
+          {
+            echo "hal=$(changed ':(glob)platform/**' ':(glob)accel/**' ':(glob)formats/**' ':(glob)common/**' ':(glob)framework/**')"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # Runs on every pull request, approved or not, and every push; not again
+  # for a review. Fails when .github/workflows/ holds a file that
+  # governance/workflows.json does not allow.
+  workflow-guard:
+    permissions:
+      contents: read
+    uses: embeddedos-org/.github/.github/workflows/reusable-workflow-guard.yml@master
+
   # ── C/C++ Tests ───────────────────────────────────────────────────────────
   test-c:
     name: C/C++ Tests
+    needs: approval
+    if: >-
+      needs.approval.outputs.approved == 'true'
+      && ((github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')))
+      || (contains(fromJSON('["pull_request","pull_request_review"]'), github.event_name) && github.event.pull_request.base.ref == 'master'))
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -47,6 +143,11 @@ jobs:
   # sibling checkout named eipc/, so check both repos out side by side.
   build-eipc:
     name: Build with EAI_EIPC_ENABLED=ON
+    needs: approval
+    if: >-
+      needs.approval.outputs.approved == 'true'
+      && ((github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')))
+      || (contains(fromJSON('["pull_request","pull_request_review"]'), github.event_name) && github.event.pull_request.base.ref == 'master'))
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -75,6 +176,11 @@ jobs:
   # ── Python Tests ──────────────────────────────────────────────────────────
   test-python:
     name: Python Tests
+    needs: approval
+    if: >-
+      needs.approval.outputs.approved == 'true'
+      && ((github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')))
+      || (contains(fromJSON('["pull_request","pull_request_review"]'), github.event_name) && github.event.pull_request.base.ref == 'master'))
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -94,7 +200,11 @@ jobs:
   build-arm:
     name: Cross-compile ARM Cortex-M4
     runs-on: ubuntu-22.04
-    needs: [test-c, test-python]
+    needs: [approval, test-c, test-python]
+    if: >-
+      needs.approval.outputs.approved == 'true'
+      && ((github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')))
+      || (contains(fromJSON('["pull_request","pull_request_review"]'), github.event_name) && github.event.pull_request.base.ref == 'master'))
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,8 +230,8 @@ jobs:
   release:
     name: Create GitHub Release
     runs-on: ubuntu-22.04
-    needs: [test-c, test-python, build-arm]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [approval, test-c, test-python, build-arm]
+    if: needs.approval.outputs.approved == 'true' && (startsWith(github.ref, 'refs/tags/v'))
     steps:
       - uses: actions/checkout@v4
       - name: Package
@@ -132,3 +242,533 @@ jobs:
         with:
           files: eai-${{ github.ref_name }}-src.tar.gz
           generate_release_notes: true
+
+  # Was cross-platform-hal.yml (every hal-* job below).
+  # ═══════════════════════════════════════════════════════════
+  # Full HAL test matrix — native
+  # ═══════════════════════════════════════════════════════════
+  hal-native:
+    name: HAL ${{ matrix.name }}
+    needs: [approval, changes]
+    if: >-
+      needs.approval.outputs.approved == 'true'
+      && needs.changes.outputs.hal == 'true'
+      && (github.event_name != 'push' || contains(fromJSON('["refs/heads/main","refs/heads/develop"]'), github.ref))
+    permissions:
+      contents: read
+    concurrency:
+      group: cross-platform-hal-${{ github.ref }}-hal-native-${{ matrix.name }}${{ github.event_name == 'pull_request_review' && github.event.review.state != 'approved' && format('-review-{0}', github.run_id) || '' }}
+      cancel-in-progress: true
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # --- Linux x64 (GCC) ---
+          - name: linux-x64-gcc
+            os: ubuntu-latest
+            cc: gcc
+            extra_cmake: ""
+
+          # --- Linux x64 (Clang) ---
+          - name: linux-x64-clang
+            os: ubuntu-latest
+            cc: clang
+            extra_cmake: ""
+
+          # --- macOS ARM64 (Apple Clang) ---
+          - name: macos-arm64
+            os: macos-latest
+            cc: clang
+            extra_cmake: "-DEAI_PLATFORM_MACOS=ON"
+
+          # --- macOS x64 (Apple Clang) ---
+          - name: macos-x64
+            os: macos-15-intel
+            cc: clang
+            extra_cmake: "-DEAI_PLATFORM_MACOS=ON"
+
+          # --- Windows x64 (MSVC) ---
+          - name: windows-x64-msvc
+            os: windows-latest
+            cc: cl
+            extra_cmake: ""
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -B build
+          -DEAI_BUILD_TESTS=ON
+          -DEAI_BUILD_ACCEL=ON
+          -DEAI_BUILD_FORMATS=ON
+          -DEAI_BUILD_MIN=ON
+          -DEAI_BUILD_FRAMEWORK=ON
+          -DEAI_BUILD_BCI=ON
+          ${{ matrix.extra_cmake }}
+        env:
+          CC: ${{ matrix.cc }}
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Run all tests
+        run: ctest --test-dir build --output-on-failure -C Release --parallel 4
+
+      - name: Run HAL-specific tests
+        shell: bash
+        run: |
+          echo "=== HAL Platform Tests ==="
+          cd build
+          # Run individual HAL test binaries for detailed output
+          for test_bin in eai_test_platform eai_test_hal_core eai_test_platform_hal eai_test_hal_subsystems eai_test_eai_api eai_test_api_extended; do
+            if [ -f "tests/$test_bin" ]; then
+              echo "--- $test_bin ---"
+              tests/$test_bin || true
+            elif [ -f "tests/Release/$test_bin.exe" ]; then
+              echo "--- $test_bin ---"
+              tests/Release/$test_bin.exe || true
+            elif [ -f "tests/Debug/$test_bin.exe" ]; then
+              echo "--- $test_bin ---"
+              tests/Debug/$test_bin.exe || true
+            fi
+          done
+
+  # ═══════════════════════════════════════════════════════════
+  # Linux ARM64 via QEMU user-mode
+  # ═══════════════════════════════════════════════════════════
+  hal-qemu-arm64:
+    name: HAL linux-arm64 (QEMU)
+    needs: [approval, changes]
+    if: >-
+      needs.approval.outputs.approved == 'true'
+      && needs.changes.outputs.hal == 'true'
+      && (github.event_name != 'push' || contains(fromJSON('["refs/heads/main","refs/heads/develop"]'), github.ref))
+    permissions:
+      contents: read
+    concurrency:
+      group: cross-platform-hal-${{ github.ref }}-hal-qemu-arm64${{ github.event_name == 'pull_request_review' && github.event.review.state != 'approved' && format('-review-{0}', github.run_id) || '' }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user qemu-user-binfmt
+
+      - name: Configure
+        run: |
+          cmake -B build \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DEAI_BUILD_TESTS=ON \
+            -DEAI_BUILD_ACCEL=ON \
+            -DEAI_BUILD_FORMATS=ON \
+            -DEAI_BUILD_MIN=ON \
+            -DEAI_BUILD_FRAMEWORK=ON \
+            -DEAI_BUILD_BCI=ON
+
+      - name: Build
+        run: cmake --build build --parallel $(nproc)
+
+      - name: Test via QEMU
+        run: |
+          echo "=== ARM64 HAL Tests via QEMU user-mode ==="
+          cd build
+          # binfmt_misc should auto-invoke qemu-aarch64 for ARM64 binaries
+          for test_bin in tests/eai_test_platform tests/eai_test_hal_core tests/eai_test_platform_hal tests/eai_test_accel tests/eai_test_tensor tests/eai_test_status tests/eai_test_common; do
+            if [ -f "$test_bin" ]; then
+              echo "--- $(basename $test_bin) ---"
+              qemu-aarch64 -L /usr/aarch64-linux-gnu "$test_bin" || true
+            fi
+          done
+        env:
+          QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
+
+  # ═══════════════════════════════════════════════════════════
+  # Android NDK — build + emulator test
+  # ═══════════════════════════════════════════════════════════
+  hal-android:
+    name: Android (${{ matrix.abi }})
+    needs: [approval, changes]
+    if: >-
+      needs.approval.outputs.approved == 'true'
+      && needs.changes.outputs.hal == 'true'
+      && (github.event_name != 'push' || contains(fromJSON('["refs/heads/main","refs/heads/develop"]'), github.ref))
+    permissions:
+      contents: read
+    concurrency:
+      group: cross-platform-hal-${{ github.ref }}-hal-android-${{ matrix.abi }}${{ github.event_name == 'pull_request_review' && github.event.review.state != 'approved' && format('-review-{0}', github.run_id) || '' }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            api: 26
+            run_emulator: false
+          - abi: x86_64
+            api: 30
+            run_emulator: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java (required by Android SDK)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r26d
+
+      - name: Cache CMake build
+        uses: actions/cache@v6
+        with:
+          path: build-android-${{ matrix.abi }}
+          key: android-${{ matrix.abi }}-${{ hashFiles('CMakeLists.txt', 'platform/**', 'accel/**', 'common/**') }}
+
+      - name: Configure
+        run: |
+          cmake -B build-android-${{ matrix.abi }} \
+            -DCMAKE_TOOLCHAIN_FILE=${{ steps.ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=${{ matrix.abi }} \
+            -DANDROID_NATIVE_API_LEVEL=${{ matrix.api }} \
+            -DEAI_BUILD_TESTS=ON \
+            -DEAI_BUILD_CLI=OFF \
+            -DEAI_BUILD_ACCEL=ON \
+            -DEAI_BUILD_FORMATS=ON \
+            -DEAI_BUILD_MIN=ON \
+            -DEAI_BUILD_FRAMEWORK=OFF \
+            -DEAI_BUILD_BCI=OFF
+
+      - name: Build
+        run: cmake --build build-android-${{ matrix.abi }} --parallel $(nproc)
+
+      - name: Report library sizes
+        run: |
+          echo "=== Android ${{ matrix.abi }} library sizes ==="
+          find build-android-${{ matrix.abi }} -name '*.a' | sort | while read f; do
+            SIZE=$(stat --printf="%s" "$f")
+            printf "  %-40s %d KB\n" "$(basename $f)" "$((SIZE / 1024))"
+          done
+
+      - name: Run tests on Android emulator
+        if: matrix.run_emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          force-avd-creation: false
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            echo "=== Waiting for emulator ==="
+            adb wait-for-device
+            adb shell getprop ro.build.version.release
+
+            echo ""
+            echo "=== Pushing test binaries ==="
+            TEST_DIR="build-android-${{ matrix.abi }}/tests"
+            PASS=0 FAIL=0
+
+            for test_bin in $(find "$TEST_DIR" -maxdepth 1 -type f -executable 2>/dev/null); do
+              BASENAME=$(basename "$test_bin")
+              adb push "$test_bin" /data/local/tmp/ > /dev/null 2>&1
+              adb shell chmod 755 /data/local/tmp/"$BASENAME"
+
+              echo "--- $BASENAME ---"
+              if adb shell /data/local/tmp/"$BASENAME" 2>&1; then
+                PASS=$((PASS + 1))
+              else
+                FAIL=$((FAIL + 1))
+              fi
+            done
+
+            echo ""
+            echo "═══════════════════════════════"
+            echo "  Android Emulator Results"
+            echo "  Passed: $PASS  Failed: $FAIL"
+            echo "═══════════════════════════════"
+        timeout-minutes: 15
+        continue-on-error: true
+
+      - name: Upload test binaries
+        if: matrix.run_emulator
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-test-binaries-${{ matrix.abi }}
+          path: build-android-${{ matrix.abi }}/tests/eai_test_*
+          retention-days: 3
+
+  # ═══════════════════════════════════════════════════════════
+  # Android Firebase Test Lab (optional — needs secrets)
+  # ═══════════════════════════════════════════════════════════
+  hal-android-ftl:
+    name: Android FTL (Physical Devices)
+    runs-on: ubuntu-latest
+    needs: [approval, changes, hal-android]
+    # When enabling, keep the CI/CD gate of the other HAL jobs in front:
+    # needs.approval.outputs.approved == 'true' && needs.changes.outputs.hal == 'true' && ...
+    if: false  # Enable by setting to: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+    concurrency:
+      group: cross-platform-hal-${{ github.ref }}-hal-android-ftl${{ github.event_name == 'pull_request_review' && github.event.review.state != 'approved' && format('-review-{0}', github.run_id) || '' }}
+      cancel-in-progress: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download test binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: android-test-binaries-x86_64
+          path: test-binaries/
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GOOGLE_CLOUD_SA_KEY }}
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ secrets.GOOGLE_CLOUD_PROJECT }}
+
+      - name: Run on Firebase Test Lab
+        run: |
+          echo "=== Firebase Test Lab ==="
+          echo "Note: This requires a test APK wrapper."
+          echo "For native binaries, use 'gcloud firebase test android run' with a shell script."
+          echo "Skipping — APK wrapper not yet implemented."
+        continue-on-error: true
+
+  # ═══════════════════════════════════════════════════════════
+  # Dockerized HAL test matrix
+  # ═══════════════════════════════════════════════════════════
+  hal-docker:
+    name: Docker (${{ matrix.name }})
+    needs: [approval, changes]
+    if: >-
+      needs.approval.outputs.approved == 'true'
+      && needs.changes.outputs.hal == 'true'
+      && (github.event_name != 'push' || contains(fromJSON('["refs/heads/main","refs/heads/develop"]'), github.ref))
+    permissions:
+      contents: read
+    concurrency:
+      group: cross-platform-hal-${{ github.ref }}-hal-docker-${{ matrix.name }}${{ github.event_name == 'pull_request_review' && github.event.review.state != 'approved' && format('-review-{0}', github.run_id) || '' }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-glibc
+            dockerfile: Dockerfile
+            target: test-runner
+            build_args: ""
+          - name: clang
+            dockerfile: ci/docker/Dockerfile.clang
+            target: ""
+            build_args: ""
+          - name: alpine-musl
+            dockerfile: ci/docker/Dockerfile.alpine
+            target: ""
+            build_args: ""
+          - name: asan-ubsan
+            dockerfile: ci/docker/Dockerfile.asan
+            target: ""
+            build_args: ""
+          - name: arm64-qemu
+            dockerfile: ci/docker/Dockerfile.arm64
+            target: ""
+            build_args: ""
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Enable QEMU for ARM64 emulation
+      - name: Set up QEMU
+        if: matrix.name == 'arm64-qemu'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Build image
+        run: |
+          BUILD_CMD="docker build -f ${{ matrix.dockerfile }}"
+          if [ -n "${{ matrix.target }}" ]; then
+            BUILD_CMD="$BUILD_CMD --target ${{ matrix.target }}"
+          fi
+          $BUILD_CMD -t eai-test-${{ matrix.name }} .
+
+      - name: Run tests
+        run: docker run --rm eai-test-${{ matrix.name }}
+
+      - name: Container platform detection
+        if: matrix.name != 'arm64-qemu'
+        run: |
+          echo "=== Container detection test ==="
+          docker run --rm --entrypoint "" eai-test-${{ matrix.name }} \
+            sh -c "cat /proc/1/cgroup 2>/dev/null | head -5 || echo 'no cgroup info'"
+
+  # ═══════════════════════════════════════════════════════════
+  # Container platform detection (legacy inline builds)
+  # ═══════════════════════════════════════════════════════════
+  hal-container:
+    name: HAL Container (${{ matrix.name }})
+    needs: [approval, changes]
+    if: >-
+      needs.approval.outputs.approved == 'true'
+      && needs.changes.outputs.hal == 'true'
+      && (github.event_name != 'push' || contains(fromJSON('["refs/heads/main","refs/heads/develop"]'), github.ref))
+    permissions:
+      contents: read
+    concurrency:
+      group: cross-platform-hal-${{ github.ref }}-hal-container-${{ matrix.name }}${{ github.event_name == 'pull_request_review' && github.event.review.state != 'approved' && format('-review-{0}', github.run_id) || '' }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc13
+            image: gcc:13
+            install: "apt-get update && apt-get install -y cmake"
+          - name: alpine
+            image: alpine:3.19
+            install: "apk add --no-cache build-base cmake linux-headers"
+
+    container:
+      image: ${{ matrix.image }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: ${{ matrix.install }}
+
+      - name: Configure
+        run: |
+          cmake -B build \
+            -DEAI_BUILD_TESTS=ON \
+            -DEAI_BUILD_ACCEL=ON \
+            -DEAI_BUILD_FORMATS=ON \
+            -DEAI_PLATFORM_CONTAINER=ON
+
+      - name: Build
+        run: cmake --build build --parallel $(nproc)
+
+      - name: Test
+        run: |
+          cd build && ctest --output-on-failure --parallel 4
+          echo ""
+          echo "=== Container detection ==="
+          tests/eai_test_platform 2>&1 || true
+
+  # ═══════════════════════════════════════════════════════════
+  # MCU toolchain verification (build-only)
+  # ═══════════════════════════════════════════════════════════
+  hal-mcu:
+    name: HAL MCU (${{ matrix.target }})
+    needs: [approval, changes]
+    if: >-
+      needs.approval.outputs.approved == 'true'
+      && needs.changes.outputs.hal == 'true'
+      && (github.event_name != 'push' || contains(fromJSON('["refs/heads/main","refs/heads/develop"]'), github.ref))
+    permissions:
+      contents: read
+    concurrency:
+      group: cross-platform-hal-${{ github.ref }}-hal-mcu-${{ matrix.target }}${{ github.event_name == 'pull_request_review' && github.event.review.state != 'approved' && format('-review-{0}', github.run_id) || '' }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: cortex-m4
+            toolchain: cmake/toolchains/toolchain-arm-cortex-m4.cmake
+          - target: cortex-m7
+            toolchain: cmake/toolchains/toolchain-arm-cortex-m7.cmake
+          - target: cortex-m0plus
+            toolchain: cmake/toolchains/toolchain-arm-cortex-m0plus.cmake
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ARM toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
+
+      - name: Configure
+        run: |
+          cmake -B build \
+            -DCMAKE_TOOLCHAIN_FILE=${{ matrix.toolchain }} \
+            -DEAI_BUILD_TESTS=OFF \
+            -DEAI_BUILD_CLI=OFF \
+            -DEAI_BUILD_FRAMEWORK=OFF \
+            -DEAI_BUILD_BCI=OFF \
+            -DEAI_HAL_THREAD=OFF \
+            -DEAI_HAL_FS=OFF \
+            -DEAI_HAL_NET=OFF \
+            -DEAI_BUILD_FORMATS=OFF
+
+      - name: Build
+        run: cmake --build build --parallel $(nproc)
+
+      - name: Report sizes
+        run: |
+          echo "=== ${{ matrix.target }} binary sizes ==="
+          arm-none-eabi-size build/common/libeai_common.a || true
+          arm-none-eabi-size build/platform/libeai_platform.a || true
+          arm-none-eabi-size build/min/libeai_min.a || true
+
+  # ═══════════════════════════════════════════════════════════
+  # Gate
+  # ═══════════════════════════════════════════════════════════
+  hal-gate:
+    name: HAL Gate
+    # always() keeps the original "report even when a HAL job failed"; the
+    # gate below stops it running when the HAL jobs were not selected.
+    if: >-
+      always()
+      && needs.approval.outputs.approved == 'true'
+      && needs.changes.outputs.hal == 'true'
+      && (github.event_name != 'push' || contains(fromJSON('["refs/heads/main","refs/heads/develop"]'), github.ref))
+    needs: [approval, changes, hal-native, hal-qemu-arm64, hal-android, hal-android-ftl, hal-docker, hal-container, hal-mcu]
+    permissions:
+      contents: read
+    concurrency:
+      group: cross-platform-hal-${{ github.ref }}-hal-gate${{ github.event_name == 'pull_request_review' && github.event.review.state != 'approved' && format('-review-{0}', github.run_id) || '' }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Results
+        run: |
+          echo "═══════════════════════════════════════"
+          echo "  Cross-Platform HAL Test Results"
+          echo "═══════════════════════════════════════"
+          echo "Native (Lin/Win/Mac):  ${{ needs.hal-native.result }}"
+          echo "QEMU ARM64:           ${{ needs.hal-qemu-arm64.result }}"
+          echo "Android NDK:          ${{ needs.hal-android.result }}"
+          echo "Android FTL:          ${{ needs.hal-android-ftl.result }}"
+          echo "Docker matrix:        ${{ needs.hal-docker.result }}"
+          echo "Container inline:     ${{ needs.hal-container.result }}"
+          echo "MCU toolchains:       ${{ needs.hal-mcu.result }}"
+          echo "═══════════════════════════════════════"
+
+          # Native is required to pass
+          if [ "${{ needs.hal-native.result }}" != "success" ]; then
+            echo "❌ Native HAL tests failed"; exit 1
+          fi
+          echo "✅ HAL gate passed"
