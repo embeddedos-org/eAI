@@ -48,7 +48,31 @@ void         eai_tensor_destroy(eai_tensor_t *t);
 size_t       eai_dtype_size(eai_dtype_t dtype);
 int64_t      eai_tensor_numel(const eai_tensor_t *t);
 
-/* ========== Operations ========== */
+/* ========== Operations ==========
+ *
+ * Operand layouts, dtypes, output shapes, and attributes (eai_kv_t):
+ *   All tensors must be contiguous row-major EAI_DTYPE_F32 unless noted.
+ *
+ *   - EAI_OP_MATMUL:     in=[A(M,K), B(K,N)], out=(M,N).
+ *   - EAI_OP_CONV2D:     in=[X(N,Cin,H,W), W(Cout,Cin,KH,KW)], out=(N,Cout,Hout,Wout).
+ *                        Attrs: "stride" ("S" or "SH,SW", S>=1, default "1"),
+ *                               "padding" ("P" or "PH,PW", P>=0, default "0").
+ *   - EAI_OP_RELU:       in=[X(...)], out=same numel as X.
+ *   - EAI_OP_SOFTMAX:    in=[X(...)], out=same numel as X.
+ *   - EAI_OP_LAYERNORM:  in=[X(...)], out=same numel as X.
+ *   - EAI_OP_EMBEDDING:  in=[table(V,D) F32, indices(...) EAI_DTYPE_INT32],
+ *                        out=(...indices, D) F32; all indices must satisfy 0 <= id < V.
+ *   - EAI_OP_ATTENTION:  in=[Q(...,Sq,D), K(...,Skv,D), V(...,Skv,Dv)],
+ *                        out=(...,Sq,Dv) with matching leading batch dims (ndim >= 2).
+ *                        Attrs: "causal" ("0"|"false"|"1"|"true", default "false").
+ *   - EAI_OP_ADD / MUL:  in=[A(...), B(...)], out=same numel as A and B.
+ *   - EAI_OP_RESHAPE:    in=[X(...)], out=same numel as X (in-place allowed only if
+ *                        out->data == in->data; partial overlap is refused).
+ *   - EAI_OP_TRANSPOSE:  in=[X(...)], out=shape[d] == X.shape[perm[d]].
+ *                        Attrs: "perm" (comma-separated axis permutation of 0..ndim-1 where
+ *                               output dim d reads input dim perm[d]; default reverses dims).
+ *   - EAI_OP_CUSTOM:     backend-specific; refused (EAI_ERR_UNSUPPORTED) by CPU backend.
+ */
 
 typedef enum {
     EAI_OP_MATMUL = 0,
