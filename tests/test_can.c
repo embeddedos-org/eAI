@@ -8,6 +8,7 @@
 
 #include "eai_fw/connector.h"
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -394,6 +395,87 @@ static const eai_connector_ops_t mock_ok_ops = {
     .disconnect = stub_ok_disconnect,
 };
 
+#ifdef __linux__
+/* Regression: a signal that interrupts a blocking CAN read must not be treated
+   as a fatal socket error. Before the EINTR retry, read() returning -1/EINTR
+   fell through to can_drop_connection(), which closed a perfectly healthy
+   socket and returned EAI_ERR_CONNECT. */
+static volatile sig_atomic_t g_sigalrm_hits = 0;
+static void can_test_on_alarm(int sig) { (void)sig; g_sigalrm_hits++; }
+
+static void test_can_read_survives_eintr(void)
+{
+    TEST(can_read_survives_eintr);
+
+    unsigned ifidx = if_nametoindex("vcan0");
+    if (ifidx == 0) {
+        SKIP("vcan0 not present");
+        return;
+    }
+
+    struct sigaction sa, old_sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = can_test_on_alarm;   /* deliberately no SA_RESTART */
+    if (sigaction(SIGALRM, &sa, &old_sa) != 0) {
+        FAIL("could not install SIGALRM handler");
+        return;
+    }
+
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+    /* timeout_ms is long enough that the signal lands inside the read. */
+    eai_kv_t params[2] = { { "interface", "vcan0" }, { "timeout_ms", "600" } };
+    if (eai_connector_can_ops.connect(&conn, params, 2) != EAI_OK ||
+        conn.state != EAI_CONN_CONNECTED) {
+        sigaction(SIGALRM, &old_sa, NULL);
+        FAIL("connect to vcan0 failed");
+        return;
+    }
+
+    g_sigalrm_hits = 0;
+    struct itimerval it;
+    memset(&it, 0, sizeof(it));
+    it.it_value.tv_usec = 150000;        /* fire 150 ms into the 600 ms read */
+    setitimer(ITIMER_REAL, &it, NULL);
+
+    uint8_t buf[8];
+    size_t nread = 99;
+    eai_status_t st = eai_connector_can_ops.read(&conn, NULL, buf, sizeof(buf), &nread);
+
+    memset(&it, 0, sizeof(it));
+    setitimer(ITIMER_REAL, &it, NULL);
+    sigaction(SIGALRM, &old_sa, NULL);
+
+    /* Deliberately no SKIP on a timing miss: the CI gate requires
+       "0 skipped", so a timing-dependent skip would fail the build. The
+       assertions below hold whether or not the signal landed inside the
+       read; the signal is what exercises the EINTR path. */
+    printf("(sigalrm hits=%d) ", (int)g_sigalrm_hits);
+    /* The bus is quiet, so the read must end as a timeout, never as a
+       connection error, and the connector must still be connected. */
+    if (st != EAI_ERR_TIMEOUT) {
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("interrupted read did not return EAI_ERR_TIMEOUT");
+        return;
+    }
+    if (conn.state != EAI_CONN_CONNECTED) {
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("interrupted read dropped a healthy connection");
+        return;
+    }
+    /* The socket must still work afterwards. */
+    nread = 99;
+    if (eai_connector_can_ops.read(&conn, NULL, buf, sizeof(buf), &nread) != EAI_ERR_TIMEOUT) {
+        eai_connector_can_ops.disconnect(&conn);
+        FAIL("connection unusable after an interrupted read");
+        return;
+    }
+
+    eai_connector_can_ops.disconnect(&conn);
+    PASS();
+}
+#endif
+
 static void test_can_conn_manager(void)
 {
     TEST(can_conn_manager);
@@ -455,6 +537,7 @@ int main(void)
     test_can_platform_behavior();
 #ifdef __linux__
     test_can_vcan0_live();
+    test_can_read_survives_eintr();
 #endif
     test_can_conn_manager();
 

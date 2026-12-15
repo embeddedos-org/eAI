@@ -268,7 +268,13 @@ static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
     }
 
     struct can_frame frame;
-    ssize_t nbytes = read(ctx->sock, &frame, sizeof(frame));
+    ssize_t nbytes;
+    /* A signal that interrupts the blocking read leaves the socket healthy, so
+       retry rather than drop it. SO_RCVTIMEO bounds the loop: a genuinely idle
+       bus surfaces as EAGAIN below, not as an endless retry. */
+    do {
+        nbytes = read(ctx->sock, &frame, sizeof(frame));
+    } while (nbytes < 0 && errno == EINTR);
     if (nbytes < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             EAI_LOG_WARN(LOG_MOD, "CAN read timed out");
@@ -349,9 +355,21 @@ static eai_status_t can_write(eai_fw_connector_t *conn, const char *can_id,
     frame.can_dlc = (uint8_t)data_len;
     if (data_len > 0) memcpy(frame.data, data, data_len);
 
-    ssize_t nbytes = write(ctx->sock, &frame, sizeof(frame));
+    ssize_t nbytes;
+    /* As in can_read(): an interrupted write has not failed. */
+    do {
+        nbytes = write(ctx->sock, &frame, sizeof(frame));
+    } while (nbytes < 0 && errno == EINTR);
     if (nbytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         EAI_LOG_WARN(LOG_MOD, "CAN write timed out");
+        return EAI_ERR_TIMEOUT;
+    }
+    if (nbytes < 0 && errno == ENOBUFS) {
+        /* SocketCAN returns ENOBUFS when the interface transmit queue is full.
+           The link is up and the socket is usable; the frame simply was not
+           queued. Report it like the timeout above so the caller can retry,
+           instead of tearing down a working connection. */
+        EAI_LOG_WARN(LOG_MOD, "CAN transmit queue full");
         return EAI_ERR_TIMEOUT;
     }
     if (nbytes != (ssize_t)sizeof(frame)) {
