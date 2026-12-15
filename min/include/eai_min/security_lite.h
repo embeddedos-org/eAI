@@ -52,10 +52,14 @@ typedef struct {
 } eai_min_security_lite_t;
 
 eai_status_t eai_min_sec_init(eai_min_security_lite_t *sec, eai_security_ctx_t *ctx);
-/* Fail-closed contract (issue #123): a check that cannot be performed
- * refuses, never permits. verify_boot returns EAI_ERR_PERMISSION when
- * tampering is detected or the boot chain cannot be verified, and
- * EAI_ERR_NOT_IMPLEMENTED on platforms with no verification backend.
+/* Fail-closed contract (issue #123, #166): a check that cannot be
+ * performed refuses, never permits. verify_boot returns
+ * EAI_ERR_PERMISSION when tamper evidence or unverifiable process state
+ * is detected (for example an attached debugger on Linux/Windows or an
+ * unreadable/deleted executable path), and returns
+ * EAI_ERR_NOT_IMPLEMENTED with boot_verified == false when executable
+ * integrity verification is not implemented on the platform (including
+ * hosted Linux/Windows until binary digest verification is added).
  * verify_model returns EAI_ERR_PERMISSION when no expected hash is
  * supplied, so an unverified model is never loaded. */
 eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec);

@@ -73,22 +73,22 @@ eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec) {
      * 2. Kernel/OS image hash
      * 3. Runtime binary integrity
      *
-     * On hosted platforms (Linux/Windows), verify process integrity
-     * via /proc/self/exe hash or equivalent.
-     *
-     * Fail-closed contract (issue #123): a check that cannot be
-     * performed refuses, never permits. Tamper evidence (e.g. a
-     * debugger attached) and an unverifiable boot chain return
-     * EAI_ERR_PERMISSION; a platform with no verification backend
-     * returns EAI_ERR_NOT_IMPLEMENTED. */
+     * On hosted platforms (Linux/Windows), anti-tamper checks run first
+     * (failing closed with EAI_ERR_PERMISSION if tampering or
+     * unreadable process state is observed). Because cryptographic
+     * executable integrity verification is not yet implemented on
+     * hosted platforms, verify_boot then refuses fail-closed with
+     * EAI_ERR_NOT_IMPLEMENTED and leaves boot_verified = false
+     * (issues #123, #166). */
 
+#if defined(__linux__) || defined(_WIN32)
     bool boot_ok = true;
 
 #ifdef __linux__
     /* Verify /proc/self/exe is readable and matches expected path patterns */
-    char exe_path[256] = {0};
+    char exe_path[512] = {0};
     ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    if (len <= 0) {
+    if (len <= 0 || (size_t)len >= sizeof(exe_path) - 1) {
         EAI_LOG_WARN(MOD, "cannot read /proc/self/exe, boot chain unverifiable");
         boot_ok = false;
     } else {
@@ -102,22 +102,22 @@ eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec) {
         }
     }
 #elif defined(_WIN32)
-    /* On Windows, verify module integrity */
-    char module_path[260] = {0};
-    if (GetModuleFileNameA(NULL, module_path, sizeof(module_path)) > 0) {
-        EAI_LOG_DEBUG(MOD, "executable path: %s", module_path);
-    } else {
+    /* On Windows, verify module path readability and debugger absence */
+    char module_path[512] = {0};
+    DWORD path_len = GetModuleFileNameA(NULL, module_path, (DWORD)sizeof(module_path));
+    if (path_len == 0 || path_len >= (DWORD)sizeof(module_path)) {
         EAI_LOG_ERROR(MOD, "cannot read executable path, boot chain unverifiable");
         boot_ok = false;
+    } else {
+        EAI_LOG_DEBUG(MOD, "executable path: %s", module_path);
     }
-#else
-    /* No boot verification backend on this platform: fail closed instead
-     * of reporting success for a check that never ran. */
-    EAI_LOG_ERROR(MOD, "no boot verification backend for this platform");
-    eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
-                      "boot verification not implemented on this platform");
-    sec->violations++;
-    return EAI_ERR_NOT_IMPLEMENTED;
+
+    if (IsDebuggerPresent()) {
+        EAI_LOG_ERROR(MOD, "debugger detected during boot verification");
+        eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
+                          "debugger detected during boot verification");
+        boot_ok = false;
+    }
 #endif
 
     /* Check that we're not running under a debugger (anti-tamper) */
@@ -165,12 +165,7 @@ eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec) {
     }
 #endif
 
-    if (boot_ok) {
-        sec->boot_verified = true;
-        eai_min_sec_audit(sec, EAI_AUDIT_BOOT_CHECK, "boot chain verified");
-        EAI_LOG_INFO(MOD, "boot verification: PASSED");
-        return EAI_OK;
-    } else {
+    if (!boot_ok) {
         sec->boot_verified = false;
         eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
                           "boot chain verification failed");
@@ -178,6 +173,15 @@ eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec) {
         EAI_LOG_ERROR(MOD, "boot verification: FAILED");
         return EAI_ERR_PERMISSION;
     }
+#endif /* __linux__ || _WIN32 */
+
+    /* No executable integrity verification backend on this platform: fail
+     * closed without flagging a security violation on an untampered host. */
+    sec->boot_verified = false;
+    EAI_LOG_WARN(MOD, "boot integrity verification not implemented on this platform");
+    eai_min_sec_audit(sec, EAI_AUDIT_BOOT_CHECK,
+                      "boot verification not implemented on this platform");
+    return EAI_ERR_NOT_IMPLEMENTED;
 }
 
 eai_status_t eai_min_sec_verify_model(eai_min_security_lite_t *sec,

@@ -545,35 +545,39 @@ static void test_sec_verify_model_empty_hash_fails_closed(void)
     PASS();
 }
 
-static void test_sec_verify_boot_passes_when_untraced(void)
+static void test_sec_verify_boot_fails_closed_without_integrity_backend(void)
 {
-    TEST(sec_verify_boot_passes_when_untraced);
+    TEST(sec_verify_boot_fails_closed_without_integrity_backend);
+    if (eai_min_sec_verify_boot(NULL) != EAI_ERR_INVALID) {
+        FAIL("verify_boot with NULL sec did not return EAI_ERR_INVALID");
+        return;
+    }
+
     eai_min_security_lite_t sec;
     eai_min_sec_init(&sec, NULL);
 
-#if defined(__linux__) || defined(_WIN32)
-    /* Platforms with a verification backend: an untraced process passes. */
-    if (eai_min_sec_verify_boot(&sec) != EAI_OK) {
-        FAIL("verify_boot failed on an untraced process");
+    /* Ensure refusal clears any pre-existing boot_verified flag (#123, #166). */
+    sec.boot_verified = true;
+
+    eai_status_t st = eai_min_sec_verify_boot(&sec);
+    if (st == EAI_OK) {
+        FAIL("verify_boot returned EAI_OK without integrity verification (fail-open)");
         return;
     }
-    if (!sec.boot_verified) {
-        FAIL("boot not marked verified after a passing check");
-        return;
-    }
-#else
-    /* No verification backend on this platform: the fail-closed contract
-     * (#123) refuses with EAI_ERR_NOT_IMPLEMENTED instead of reporting
-     * success for a check that never ran. */
-    if (eai_min_sec_verify_boot(&sec) != EAI_ERR_NOT_IMPLEMENTED) {
-        FAIL("verify_boot did not refuse on a platform with no backend");
+    if (st != EAI_ERR_NOT_IMPLEMENTED) {
+        FAIL("expected EAI_ERR_NOT_IMPLEMENTED when no integrity backend exists");
         return;
     }
     if (sec.boot_verified) {
-        FAIL("boot marked verified on a platform with no backend");
+        FAIL("boot marked verified despite missing integrity verification");
         return;
     }
-#endif
+    if (sec.violations != 0 || eai_min_sec_audit_count(&sec) != 1 ||
+        sec.audit_log[0].event != EAI_AUDIT_BOOT_CHECK ||
+        sec.audit_log[0].flagged) {
+        FAIL("verify_boot refusal without integrity backend did not record unflagged BOOT_CHECK with 0 violations");
+        return;
+    }
     PASS();
 }
 
@@ -609,7 +613,9 @@ static void test_sec_verify_boot_traced_fails_closed(void)
         if (!traced) _exit(2);
         eai_min_security_lite_t sec;
         eai_min_sec_init(&sec, NULL);
-        _exit(eai_min_sec_verify_boot(&sec) == EAI_OK ? 1 : 0);
+        sec.boot_verified = true;
+        eai_status_t st = eai_min_sec_verify_boot(&sec);
+        _exit(st == EAI_ERR_PERMISSION && !sec.boot_verified && sec.violations == 1 ? 0 : 1);
     }
     int status = 0;
     /* First waitpid returns when the child stops on SIGSTOP; resume it,
@@ -650,7 +656,9 @@ static void test_sec_verify_boot_status_unreadable_fails_closed(void)
         if (setrlimit(RLIMIT_NOFILE, &rl) != 0) _exit(2);
         eai_min_security_lite_t sec;
         eai_min_sec_init(&sec, NULL);
-        _exit(eai_min_sec_verify_boot(&sec) == EAI_OK ? 1 : 0);
+        sec.boot_verified = true;
+        eai_status_t st = eai_min_sec_verify_boot(&sec);
+        _exit(st == EAI_ERR_PERMISSION && !sec.boot_verified && sec.violations == 1 ? 0 : 1);
     }
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) { FAIL("waitpid failed"); return; }
@@ -939,7 +947,7 @@ int main(void)
     test_agent_unknown_tool_failure_reaches_model();
     test_sec_verify_model_no_hash_fails_closed();
     test_sec_verify_model_empty_hash_fails_closed();
-    test_sec_verify_boot_passes_when_untraced();
+    test_sec_verify_boot_fails_closed_without_integrity_backend();
 #ifdef __linux__
     test_sec_verify_boot_traced_fails_closed();
     test_sec_verify_boot_status_unreadable_fails_closed();
