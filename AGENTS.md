@@ -82,6 +82,8 @@ tests in `tests/`; platform-specific code needs `#ifdef` guards for all
 targets; every human-authored PR must close a same-repository issue with
 `Fixes #<number>`.
 
+- Do not add GitHub Actions workflow files. This repository may only have the workflow files listed in governance/workflows.json in embeddedos-org/.github (ci.yml, pr-policy.yml, codeql.yml, scorecard.yml, scheduled.yml, release.yml, docs.yml). Add a job to one of those files; CI's workflow-guard job fails on any other file.
+
 ## Security
 
 See `SECURITY.md`. Report vulnerabilities to security@embeddedos.org — do NOT

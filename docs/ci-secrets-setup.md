@@ -64,7 +64,7 @@ with `packages: write` permission instead of a separate secret.
 After adding secrets, run the workflow manually:
 
 ```
-GitHub → Actions → Cross-Platform HAL Tests → Run workflow
+GitHub → Actions → CI — eAI → Run workflow
 ```
 
 The Android emulator job will appear as a separate check. Firebase Test Lab

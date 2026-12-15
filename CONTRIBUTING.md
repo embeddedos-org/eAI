@@ -59,7 +59,7 @@ cmake -B build-gateway -DEAI_PROFILE=industrial-gateway && cmake --build build-g
 
 ### Nightly Regression (Informational)
 
-The nightly workflow runs additional checks not required for PRs but monitored for regressions:
+The nightly jobs in `.github/workflows/scheduled.yml` run additional checks not required for PRs but monitored for regressions:
 
 - Full test suite with `EAI_BUILD_TESTS=ON` on all 3 OS platforms
 - All 4 profile builds
