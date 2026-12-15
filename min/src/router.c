@@ -28,6 +28,39 @@ typedef int sock_t;
 
 #define LOG_MOD "min-router"
 
+/* Escape a string for safe embedding in a JSON quoted value.
+ * Returns the number of bytes written to dst (excluding NUL). */
+static size_t json_escape(const char *src, size_t src_len,
+                           char *dst, size_t dst_size)
+{
+    size_t si = 0, di = 0;
+    if (!src || !dst || dst_size == 0) return 0;
+
+    while (si < src_len && src[si] && di < dst_size - 1) {
+        char c = src[si];
+        switch (c) {
+        case '"':  case '\\':
+            if (di + 2 >= dst_size) goto done;
+            dst[di++] = '\\'; dst[di++] = c;   break;
+        case '\n':
+            if (di + 2 >= dst_size) goto done;
+            dst[di++] = '\\'; dst[di++] = 'n'; break;
+        case '\r':
+            if (di + 2 >= dst_size) goto done;
+            dst[di++] = '\\'; dst[di++] = 'r'; break;
+        case '\t':
+            if (di + 2 >= dst_size) goto done;
+            dst[di++] = '\\'; dst[di++] = 't'; break;
+        default:
+            dst[di++] = c;                      break;
+        }
+        si++;
+    }
+done:
+    dst[di] = '\0';
+    return di;
+}
+
 eai_status_t eai_min_router_init(eai_min_router_t *router, eai_route_target_t default_target)
 {
     if (!router) return EAI_ERR_INVALID;
@@ -174,12 +207,17 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
     }
     freeaddrinfo(res);
 
-    /* Build JSON request body */
-    char body[4096];
+    /* Build JSON request body — the user text must be escaped so that
+     * quotes, backslashes, and control characters do not break the JSON. */
+    char escaped[3072];
+    size_t esc_len = in->text_len < 3000 ? in->text_len : 3000;
+    json_escape(in->text, esc_len, escaped, sizeof(escaped));
+
+    char body[8192];
     int body_len = snprintf(body, sizeof(body),
-        "{\"model\":\"default\",\"messages\":[{\"role\":\"user\",\"content\":\"%.*s\"}],"
+        "{\"model\":\"default\",\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}],"
         "\"max_tokens\":256,\"temperature\":0.7}",
-        (int)(in->text_len < 3000 ? in->text_len : 3000), in->text);
+        escaped);
 
     /* Build HTTP POST request */
     char request[8192];
