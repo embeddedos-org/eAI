@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <sys/time.h>
+#include <time.h>
 #include <net/if.h>
 #include <linux/can.h>
 #include <linux/can/raw.h>
@@ -74,6 +75,53 @@ static bool can_parse_id(const char *s, uint32_t *out)
     *out = (uint32_t)v;
     return true;
 }
+
+#if CAN_SOCKET_SUPPORT
+/* One timeout budget per connector call (eAI#158 review).
+   SO_RCVTIMEO/SO_SNDTIMEO bound each individual read()/write(), not the
+   sequence of them, so a bare `while (errno == EINTR)` retry restarts the
+   full wait on every signal and a stream of signals can outlast timeout_ms
+   indefinitely. These helpers take one monotonic deadline at the start of a
+   call and shrink the socket timeout to the remaining time before each retry,
+   so the documented per-call bound holds however many signals arrive. */
+static void can_deadline_from_now(const can_ctx_t *ctx, struct timespec *deadline)
+{
+    clock_gettime(CLOCK_MONOTONIC, deadline);
+    deadline->tv_sec  += ctx->timeout_ms / 1000;
+    deadline->tv_nsec += (long)(ctx->timeout_ms % 1000) * 1000000L;
+    if (deadline->tv_nsec >= 1000000000L) {
+        deadline->tv_sec  += 1;
+        deadline->tv_nsec -= 1000000000L;
+    }
+}
+
+/* Returns false when the budget is spent; otherwise arms `opt` with what is
+   left. A remaining time of zero would mean "block forever" to the kernel, so
+   it is clamped to 1 us. */
+static bool can_arm_remaining(const can_ctx_t *ctx, const struct timespec *deadline, int opt)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long long us = (long long)(deadline->tv_sec - now.tv_sec) * 1000000LL
+                 + (long long)(deadline->tv_nsec - now.tv_nsec) / 1000LL;
+    if (us <= 0) return false;
+    struct timeval tv;
+    tv.tv_sec  = (time_t)(us / 1000000LL);
+    tv.tv_usec = (suseconds_t)(us % 1000000LL);
+    if (tv.tv_sec == 0 && tv.tv_usec == 0) tv.tv_usec = 1;
+    (void)setsockopt(ctx->sock, SOL_SOCKET, opt, &tv, sizeof(tv));
+    return true;
+}
+
+/* Restore the full per-call timeout the connector was configured with. */
+static void can_restore_timeout(const can_ctx_t *ctx, int opt)
+{
+    struct timeval tv;
+    tv.tv_sec  = ctx->timeout_ms / 1000;
+    tv.tv_usec = (ctx->timeout_ms % 1000) * 1000;
+    (void)setsockopt(ctx->sock, SOL_SOCKET, opt, &tv, sizeof(tv));
+}
+#endif
 
 static void can_drop_connection(eai_fw_connector_t *conn, can_ctx_t *ctx)
 {
@@ -270,11 +318,20 @@ static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
     struct can_frame frame;
     ssize_t nbytes;
     /* A signal that interrupts the blocking read leaves the socket healthy, so
-       retry rather than drop it. SO_RCVTIMEO bounds the loop: a genuinely idle
-       bus surfaces as EAGAIN below, not as an endless retry. */
-    do {
+       retry rather than drop it -- but against ONE deadline for the whole call,
+       not a fresh SO_RCVTIMEO per retry. */
+    struct timespec deadline;
+    can_deadline_from_now(ctx, &deadline);
+    for (;;) {
         nbytes = read(ctx->sock, &frame, sizeof(frame));
-    } while (nbytes < 0 && errno == EINTR);
+        if (nbytes >= 0 || errno != EINTR) break;
+        if (!can_arm_remaining(ctx, &deadline, SO_RCVTIMEO)) {
+            can_restore_timeout(ctx, SO_RCVTIMEO);
+            EAI_LOG_WARN(LOG_MOD, "CAN read timed out");
+            return EAI_ERR_TIMEOUT;
+        }
+    }
+    can_restore_timeout(ctx, SO_RCVTIMEO);
     if (nbytes < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             EAI_LOG_WARN(LOG_MOD, "CAN read timed out");
@@ -356,10 +413,20 @@ static eai_status_t can_write(eai_fw_connector_t *conn, const char *can_id,
     if (data_len > 0) memcpy(frame.data, data, data_len);
 
     ssize_t nbytes;
-    /* As in can_read(): an interrupted write has not failed. */
-    do {
+    /* As in can_read(): an interrupted write has not failed, and the retries
+       share one deadline rather than restarting SO_SNDTIMEO each time. */
+    struct timespec deadline;
+    can_deadline_from_now(ctx, &deadline);
+    for (;;) {
         nbytes = write(ctx->sock, &frame, sizeof(frame));
-    } while (nbytes < 0 && errno == EINTR);
+        if (nbytes >= 0 || errno != EINTR) break;
+        if (!can_arm_remaining(ctx, &deadline, SO_SNDTIMEO)) {
+            can_restore_timeout(ctx, SO_SNDTIMEO);
+            EAI_LOG_WARN(LOG_MOD, "CAN write timed out");
+            return EAI_ERR_TIMEOUT;
+        }
+    }
+    can_restore_timeout(ctx, SO_SNDTIMEO);
     if (nbytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         EAI_LOG_WARN(LOG_MOD, "CAN write timed out");
         return EAI_ERR_TIMEOUT;
