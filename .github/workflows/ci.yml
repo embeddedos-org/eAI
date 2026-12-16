@@ -21,6 +21,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y cmake ninja-build gcc-12 g++-12 python3-pip
           pip3 install pytest pytest-cov
+      - name: Set up virtual CAN (vcan0)
+        run: |
+          if ! sudo modprobe vcan 2>/dev/null; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Options::=--force-confdef "linux-modules-extra-$(uname -r)"
+            sudo modprobe vcan
+          fi
+          sudo ip link add dev vcan0 type vcan
+          sudo ip link set up vcan0
       - name: Build & test
         run: |
           cmake -B build -G Ninja \
@@ -31,6 +39,25 @@ jobs:
           # No `|| true`: a failing test must fail the job. --no-tests=error
           # catches an empty test set, which ctest otherwise reports as success.
           cd build && ctest --output-on-failure --no-tests=error
+      - name: ASan/UBSan test on vcan0
+        run: |
+          # Docker (asan-ubsan) skips live vcan0 without NET_ADMIN; run eai_test_can
+          # under ASan+UBSan+LSan here where vcan0 is active.
+          cmake -B build-san -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-12 \
+            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DEAI_BUILD_TESTS=ON \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-san --target eai_test_can --parallel $(nproc)
+          set -o pipefail
+          log_file=$(mktemp)
+          ASAN_OPTIONS=detect_leaks=1 \
+            UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            ./build-san/tests/eai_test_can | tee "$log_file"
+          grep -qE "^Results: [0-9]+/[0-9]+ passed, 0 skipped, 0 failed$" "$log_file"
+          rm -f "$log_file"
       - name: Build & test OpenBCI backend (EAI_BCI_OPENBCI=ON)
         run: |
           cmake -B build-openbci -G Ninja \
