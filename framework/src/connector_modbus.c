@@ -73,7 +73,7 @@ typedef struct {
     uint16_t transaction_id;
 } modbus_ctx_t;
 
-static modbus_ctx_t g_modbus_ctx;
+static modbus_ctx_t g_modbus_ctx = { .sock = SOCK_INVALID };
 
 static int modbus_send_raw(modbus_ctx_t *ctx, const uint8_t *data, size_t len)
 {
@@ -107,31 +107,77 @@ static void modbus_drop_connection(eai_fw_connector_t *conn, modbus_ctx_t *ctx)
     conn->state = EAI_CONN_DISCONNECTED;
 }
 
+/* Strict decimal parse of [lo, hi]; atoi() would turn "abc" into 0 and
+ * "99999" into an out-of-range port without complaint. */
+static int modbus_parse_int(const char *s, long lo, long hi, int *out)
+{
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (s[0] == '\0' || !end || *end != '\0' || v < lo || v > hi) return -1;
+    *out = (int)v;
+    return 0;
+}
+
 static eai_status_t modbus_connect(eai_fw_connector_t *conn,
                                     const eai_kv_t *params, int param_count)
 {
+    if (!conn) return EAI_ERR_INVALID;
     modbus_ctx_t *ctx = &g_modbus_ctx;
-    memset(ctx, 0, sizeof(*ctx));
-    ctx->sock = SOCK_INVALID;
-    strncpy(ctx->host, "localhost", sizeof(ctx->host) - 1);
-    ctx->port = 502;
-    ctx->slave_id = 1;
-    ctx->timeout_ms = MODBUS_DEFAULT_TIMEOUT_MS;
+    /* Close any previous connection first: the memset below would
+     * otherwise drop the socket handle and leak it on every reconnect. */
+    if (ctx->sock != SOCK_INVALID) {
+        sock_close(ctx->sock);
+        ctx->sock = SOCK_INVALID;
+    }
+    ctx->connected = false;
+    if (param_count < 0 || (param_count > 0 && !params)) {
+        conn->state = EAI_CONN_ERROR;
+        return EAI_ERR_INVALID;
+    }
+
+    char host[sizeof(((modbus_ctx_t *)0)->host)];
+    snprintf(host, sizeof(host), "localhost");
+    int port = 502;
+    int slave_id = 1;
+    int timeout_ms = MODBUS_DEFAULT_TIMEOUT_MS;
 
     for (int i = 0; i < param_count; i++) {
-        if (strcmp(params[i].key, "host") == 0)
-            strncpy(ctx->host, params[i].value, sizeof(ctx->host) - 1);
-        if (strcmp(params[i].key, "port") == 0)
-            ctx->port = atoi(params[i].value);
-        if (strcmp(params[i].key, "slave_id") == 0)
-            ctx->slave_id = atoi(params[i].value);
+        if (!params[i].key || !params[i].value) {
+            conn->state = EAI_CONN_ERROR;
+            return EAI_ERR_INVALID;
+        }
+        if (strcmp(params[i].key, "host") == 0) {
+            size_t len = strlen(params[i].value);
+            if (len == 0 || len >= sizeof(host)) {
+                conn->state = EAI_CONN_ERROR;
+                return EAI_ERR_INVALID;
+            }
+            memcpy(host, params[i].value, len + 1);
+        }
+        if (strcmp(params[i].key, "port") == 0 &&
+            modbus_parse_int(params[i].value, 1, 65535, &port) != 0) {
+            conn->state = EAI_CONN_ERROR;
+            return EAI_ERR_INVALID;
+        }
+        /* The unit identifier is one byte on the wire. */
+        if (strcmp(params[i].key, "slave_id") == 0 &&
+            modbus_parse_int(params[i].value, 0, 255, &slave_id) != 0) {
+            conn->state = EAI_CONN_ERROR;
+            return EAI_ERR_INVALID;
+        }
         /* Positive timeout_ms overrides default 5000 ms for socket send/recv I/O; TCP connect uses OS default */
         if (strcmp(params[i].key, "timeout_ms") == 0) {
             int t = atoi(params[i].value);
-            if (t > 0) ctx->timeout_ms = t;
+            if (t > 0) timeout_ms = t;
         }
     }
 
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->sock = SOCK_INVALID;
+    memcpy(ctx->host, host, sizeof(ctx->host));
+    ctx->port = port;
+    ctx->slave_id = slave_id;
+    ctx->timeout_ms = timeout_ms;
     conn->ctx = ctx;
 
 #ifdef _WIN32
@@ -149,12 +195,14 @@ static eai_status_t modbus_connect(eai_fw_connector_t *conn,
 
     if (getaddrinfo(ctx->host, port_str, &hints, &res) != 0) {
         EAI_LOG_ERROR(LOG_MOD, "DNS resolve failed for %s", ctx->host);
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
 
     ctx->sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (ctx->sock == SOCK_INVALID) {
         freeaddrinfo(res);
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
 
@@ -163,6 +211,7 @@ static eai_status_t modbus_connect(eai_fw_connector_t *conn,
         sock_close(ctx->sock);
         ctx->sock = SOCK_INVALID;
         freeaddrinfo(res);
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
     freeaddrinfo(res);
@@ -172,6 +221,7 @@ static eai_status_t modbus_connect(eai_fw_connector_t *conn,
     if (setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_ms, sizeof(tv_ms)) != 0 ||
         setsockopt(ctx->sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv_ms, sizeof(tv_ms)) != 0) {
         modbus_drop_connection(conn, ctx);
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
 #else
@@ -181,6 +231,7 @@ static eai_status_t modbus_connect(eai_fw_connector_t *conn,
     if (setsockopt(ctx->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
         setsockopt(ctx->sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
         modbus_drop_connection(conn, ctx);
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
 #endif

@@ -402,6 +402,110 @@ static void test_modbus_read_rejects_wrong_exception_fc(void)
     PASS();
 }
 
+/* Reconnecting without disconnect must close the previous socket instead of
+ * leaking it: the first peer has to see the connection closed. */
+static void test_modbus_reconnect_closes_previous_socket(void)
+{
+    TEST(modbus_reconnect_closes_previous_socket);
+    int port_a = 0, port_b = 0;
+    test_sock_t lfd_a = start_listener(&port_a);
+    test_sock_t lfd_b = start_listener(&port_b);
+    if (lfd_a == TEST_SOCK_INVALID || lfd_b == TEST_SOCK_INVALID) {
+        if (lfd_a != TEST_SOCK_INVALID) test_sock_close(lfd_a);
+        if (lfd_b != TEST_SOCK_INVALID) test_sock_close(lfd_b);
+        FAIL("failed to start listeners"); return;
+    }
+
+    char pa[16], pb[16];
+    snprintf(pa, sizeof(pa), "%d", port_a);
+    snprintf(pb, sizeof(pb), "%d", port_b);
+    eai_kv_t params_a[2] = { { "host", "127.0.0.1" }, { "port", pa } };
+    eai_kv_t params_b[2] = { { "host", "127.0.0.1" }, { "port", pb } };
+
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.ops = &eai_connector_modbus_ops;
+
+    int ok = 0;
+    test_sock_t peer_a = TEST_SOCK_INVALID;
+    if (conn.ops->connect(&conn, params_a, 2) == EAI_OK) {
+        peer_a = eai_test_wait_accept(lfd_a, 2000, NULL);
+    }
+    if (peer_a != TEST_SOCK_INVALID) {
+#ifdef _WIN32
+        DWORD tv_ms = 2000;
+        setsockopt(peer_a, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_ms, sizeof(tv_ms));
+#else
+        struct timeval tv = { 2, 0 };
+        setsockopt(peer_a, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+        if (conn.ops->connect(&conn, params_b, 2) == EAI_OK) {
+            char c;
+            /* 0 = orderly close by the connector; -1 = still open (timeout). */
+            ok = recv(peer_a, &c, 1, 0) == 0;
+        }
+        test_sock_close(peer_a);
+    }
+    conn.ops->disconnect(&conn);
+    test_sock_close(lfd_a);
+    test_sock_close(lfd_b);
+
+    if (!ok) { FAIL("first socket was not closed on reconnect"); return; }
+    PASS();
+}
+
+static void test_modbus_connect_rejects_bad_params(void)
+{
+    TEST(modbus_connect_rejects_bad_params);
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.ops = &eai_connector_modbus_ops;
+
+    const eai_kv_t bad[][1] = {
+        { { "port", "0" } },
+        { { "port", "65536" } },
+        { { "port", "502x" } },
+        { { "port", "" } },
+        { { "slave_id", "256" } },
+        { { "slave_id", "-1" } },
+        { { "slave_id", "abc" } },
+        { { "host", "" } },
+        { { "host", NULL } },
+        { { NULL, "502" } },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        conn.state = EAI_CONN_DISCONNECTED;
+        if (conn.ops->connect(&conn, bad[i], 1) != EAI_ERR_INVALID ||
+            conn.state != EAI_CONN_ERROR) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "bad param #%u accepted", (unsigned)i);
+            FAIL(msg); return;
+        }
+    }
+    conn.state = EAI_CONN_DISCONNECTED;
+    if (conn.ops->connect(&conn, NULL, 1) != EAI_ERR_INVALID || conn.state != EAI_CONN_ERROR) {
+        FAIL("NULL params with count 1 accepted"); return;
+    }
+    if (conn.ops->connect(NULL, NULL, 0) != EAI_ERR_INVALID) {
+        FAIL("NULL conn accepted"); return;
+    }
+
+    /* A refused TCP connect leaves the connector in the error state. */
+    int port = 0;
+    test_sock_t lfd = start_listener(&port);
+    if (lfd == TEST_SOCK_INVALID) { FAIL("failed to start listener"); return; }
+    test_sock_close(lfd); /* nothing listens on port now */
+    char ps[16];
+    snprintf(ps, sizeof(ps), "%d", port);
+    eai_kv_t refused[2] = { { "host", "127.0.0.1" }, { "port", ps } };
+    conn.state = EAI_CONN_DISCONNECTED;
+    if (conn.ops->connect(&conn, refused, 2) != EAI_ERR_CONNECT ||
+        conn.state != EAI_CONN_ERROR) {
+        FAIL("failed TCP connect did not set EAI_CONN_ERROR"); return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== eai_test_modbus ===\n");
@@ -414,6 +518,8 @@ int main(void)
     test_modbus_write_unterminated_buffer();
     test_modbus_write_rejects_oversized_string();
     test_modbus_write_exception_response();
+    test_modbus_reconnect_closes_previous_socket();
+    test_modbus_connect_rejects_bad_params();
     printf("Results: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
 }

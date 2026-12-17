@@ -72,6 +72,11 @@ extern const eai_connector_ops_t eai_connector_mqtt_ops;
  * EAI_ERR_UNSUPPORTED without reading or mutating caller buffers.
  * Status per §28: Experimental (transport handshake only). */
 extern const eai_connector_ops_t eai_connector_opcua_ops;
+/* Modbus TCP connector. Connect params: "host", "port" (1-65535),
+ * "slave_id" (unit id, 0-255) and "timeout_ms"; a malformed or out-of-range
+ * value is rejected with EAI_ERR_INVALID. Connecting again closes the
+ * previous socket. On failed connect (with non-NULL conn), conn->state is
+ * set to EAI_CONN_ERROR. */
 extern const eai_connector_ops_t eai_connector_modbus_ops;
 extern const eai_connector_ops_t eai_connector_can_ops;
 
