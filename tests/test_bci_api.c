@@ -155,6 +155,48 @@ static void test_a_created_handle_still_runs(void)
     PASS();
 }
 
+// strncpy(label, src, label_size - 1) leaves the buffer unterminated when the
+// label is truncated, and writes nothing at all for label_size == 1. The
+// caller's buffer must always come back as a NUL-terminated string.
+static void test_get_intent_label_is_always_terminated(void)
+{
+    TEST(get_intent_label_is_always_terminated);
+    eai_bci_handle_t *h = eai_bci_create("simulator", "threshold", NULL);
+    if (!h) { FAIL("create failed"); return; }
+    if (eai_bci_start(h) != 0) { eai_bci_destroy(h); FAIL("start failed"); return; }
+    int polled = -1;
+    for (int i = 0; i < 16 && polled != 0; i++) polled = eai_bci_poll(h);
+    eai_bci_stop(h);
+    if (polled != 0) { eai_bci_destroy(h); FAIL("no intent decoded"); return; }
+
+    char full[64];
+    if (eai_bci_get_intent(h, full, (int)sizeof(full), NULL, NULL) != 0 ||
+        strlen(full) < 2) {
+        eai_bci_destroy(h);
+        FAIL("expected a decoded label of at least 2 chars");
+        return;
+    }
+
+    char small[8];
+    memset(small, 'X', sizeof(small));
+    if (eai_bci_get_intent(h, small, 2, NULL, NULL) != 0 ||
+        small[0] != full[0] || small[1] != '\0' || small[2] != 'X') {
+        eai_bci_destroy(h);
+        FAIL("truncated label must be NUL-terminated within label_size");
+        return;
+    }
+
+    memset(small, 'X', sizeof(small));
+    if (eai_bci_get_intent(h, small, 1, NULL, NULL) != 0 ||
+        small[0] != '\0' || small[1] != 'X') {
+        eai_bci_destroy(h);
+        FAIL("label_size == 1 must yield an empty string");
+        return;
+    }
+    eai_bci_destroy(h);
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI BCI C API Tests ===\n");
@@ -169,6 +211,7 @@ int main(void)
     test_acquisition_stubs_are_not_selectable();
     test_tinyml_decoder_is_unavailable();
     test_a_created_handle_still_runs();
+    test_get_intent_label_is_always_terminated();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
