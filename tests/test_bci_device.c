@@ -116,6 +116,97 @@ static void test_simulator_calibrate(void)
     PASS();
 }
 
+static void test_simulator_independent_contexts(void)
+{
+    TEST(simulator_independent_contexts);
+    eai_kv_t params_b[] = {{"channels", "2"}, {"sample_rate", "500"}};
+    eai_bci_device_t dev_a;
+    eai_bci_device_t dev_b;
+
+    if (eai_bci_device_init(&dev_a, &eai_bci_device_simulator_ops, NULL, 0) != EAI_OK) {
+        FAIL("init A failed");
+        return;
+    }
+    if (eai_bci_device_start(&dev_a) != EAI_OK) {
+        eai_bci_device_shutdown(&dev_a);
+        FAIL("start A failed");
+        return;
+    }
+    if (eai_bci_device_init(&dev_b, &eai_bci_device_simulator_ops, params_b, 2) != EAI_OK) {
+        eai_bci_device_shutdown(&dev_a);
+        FAIL("init B failed");
+        return;
+    }
+    if (!dev_a.ctx || !dev_b.ctx || dev_a.ctx == dev_b.ctx) {
+        eai_bci_device_shutdown(&dev_b);
+        eai_bci_device_shutdown(&dev_a);
+        FAIL("expected distinct per-handle contexts");
+        return;
+    }
+
+    /* Initialising and shutting down B must leave A's stream running. */
+    eai_bci_device_shutdown(&dev_b);
+    eai_bci_device_shutdown(&dev_b);
+    eai_bci_sample_t samples[4];
+    int nread = 0;
+    if (dev_b.ctx != NULL ||
+        eai_bci_device_read(&dev_a, samples, 4, &nread) != EAI_OK || nread != 4) {
+        eai_bci_device_shutdown(&dev_a);
+        FAIL("shutdown of handle B stopped handle A");
+        return;
+    }
+    eai_bci_device_shutdown(&dev_a);
+    PASS();
+}
+
+static void test_simulator_invalid_params_fail_cleanly(void)
+{
+    TEST(simulator_invalid_params_fail_cleanly);
+    const eai_kv_t bad[] = {
+        {"sample_rate", "0"},
+        {"sample_rate", "-250"},
+        {"sample_rate", "250Hz"},
+        {"sample_rate", "99999999999"},
+        {"channels", "0"},
+        {"channels", "9"},
+        {"channels", "260"},
+        {"channels", NULL},
+    };
+    eai_bci_device_t dev;
+    if (eai_bci_device_init(&dev, &eai_bci_device_simulator_ops, NULL, 1) != EAI_ERR_INVALID ||
+        eai_bci_device_init(&dev, &eai_bci_device_simulator_ops, bad, -1) != EAI_ERR_INVALID) {
+        FAIL("NULL params / negative count should return EAI_ERR_INVALID");
+        return;
+    }
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        if (eai_bci_device_init(&dev, &eai_bci_device_simulator_ops, &bad[i], 1) !=
+                EAI_ERR_INVALID || dev.ctx != NULL) {
+            FAIL("invalid simulator param should return EAI_ERR_INVALID with NULL ctx");
+            return;
+        }
+    }
+    PASS();
+}
+
+static void test_simulator_impedance_after_shutdown(void)
+{
+    TEST(simulator_impedance_after_shutdown);
+    eai_bci_device_t dev;
+    if (eai_bci_device_init(&dev, &eai_bci_device_simulator_ops, NULL, 0) != EAI_OK) {
+        FAIL("init failed");
+        return;
+    }
+    const eai_bci_device_ops_t *ops = dev.ops;
+    eai_bci_device_shutdown(&dev);
+
+    float impedance[4];
+    if (ops->get_impedance(&dev, impedance, 4) != EAI_ERR_INVALID) {
+        FAIL("get_impedance on shut-down device should return EAI_ERR_INVALID");
+        return;
+    }
+    PASS();
+}
+
 #ifdef EAI_BCI_OPENBCI_ENABLED
 static void test_openbci_independent_contexts(void)
 {
@@ -236,6 +327,9 @@ int main(void)
     test_simulator_read_without_stream();
     test_simulator_impedance();
     test_simulator_calibrate();
+    test_simulator_independent_contexts();
+    test_simulator_invalid_params_fail_cleanly();
+    test_simulator_impedance_after_shutdown();
 #ifdef EAI_BCI_OPENBCI_ENABLED
     test_openbci_independent_contexts();
     test_openbci_invalid_params_fail_cleanly();
