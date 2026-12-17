@@ -18,6 +18,9 @@
 #include <unistd.h>
 #endif
 #include "eai/common.h"
+#ifdef EAI_EIPC_ENABLED
+#include "eai/eipc_listener.h"
+#endif
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
@@ -380,6 +383,29 @@ cleanup:
     }
 }
 
+#ifdef EAI_EIPC_ENABLED
+/* A zero destination size made strncpy(dst, src, size - 1) copy up to
+ * SIZE_MAX bytes. It must be rejected before anything is received. */
+static void test_eipc_listener_zero_size(void)
+{
+    TEST(eipc_listener_zero_size);
+    eai_eipc_listener_t listener;
+    memset(&listener, 0, sizeof(listener));
+    listener.has_client = true;
+    listener.active_conn.sock = EIPC_INVALID_SOCKET;
+
+    char buf[8];
+    float conf = 0.0f;
+    if (eai_eipc_listener_receive_intent(&listener, buf, 0, &conf) != EAI_ERR_INVALID) {
+        FAIL("receive_intent accepted intent_size 0"); return;
+    }
+    if (eai_eipc_listener_receive_chat(&listener, buf, 0, NULL, 0) != EAI_ERR_INVALID) {
+        FAIL("receive_chat accepted prompt_size 0"); return;
+    }
+    PASS();
+}
+#endif
+
 int main(void)
 {
     printf("=== EAI Common Tests ===\n\n");
@@ -395,6 +421,9 @@ int main(void)
     test_manifest_bounds();
     test_status_strings();
     test_new_error_codes();
+#ifdef EAI_EIPC_ENABLED
+    test_eipc_listener_zero_size();
+#endif
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);

@@ -51,6 +51,13 @@ eai_status_t eai_eipc_listener_accept(eai_eipc_listener_t *listener)
 {
     if (!listener || !listener->listening) return EAI_ERR_INVALID;
 
+    /* eipc_server_accept() overwrites active_conn, so close the current
+     * client first or its socket leaks. */
+    if (listener->has_client) {
+        eipc_conn_close(&listener->active_conn);
+        listener->has_client = false;
+    }
+
     eipc_status_t rc = eipc_server_accept(&listener->server, &listener->active_conn);
     if (rc != EIPC_OK) {
         EAI_LOG_ERROR(LOG_MOD, "eipc_server_accept failed: %d", rc);
@@ -66,7 +73,7 @@ eai_status_t eai_eipc_listener_receive_intent(eai_eipc_listener_t *listener,
                                                char *intent, size_t intent_size,
                                                float *confidence)
 {
-    if (!listener || !listener->has_client || !intent || !confidence)
+    if (!listener || !listener->has_client || !intent || intent_size == 0 || !confidence)
         return EAI_ERR_INVALID;
 
     eipc_message_t msg;
@@ -156,7 +163,7 @@ eai_status_t eai_eipc_listener_receive_chat(eai_eipc_listener_t *listener,
                                              char *prompt, size_t prompt_size,
                                              char *session_id, size_t session_size)
 {
-    if (!listener || !listener->has_client || !prompt)
+    if (!listener || !listener->has_client || !prompt || prompt_size == 0)
         return EAI_ERR_INVALID;
 
     eipc_message_t msg;
