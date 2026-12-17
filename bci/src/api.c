@@ -119,8 +119,11 @@ EAI_BCI_EXPORT int eai_bci_get_intent(eai_bci_handle_t *h, char *label, int labe
     const eai_bci_intent_t *intent = eai_bci_pipeline_last_intent(&h->pipeline);
     if (!intent) return -1;
 
-    if (label && label_size > 0)
-        strncpy(label, intent->label, label_size - 1);
+    if (label && label_size > 0) {
+        /* strncpy does not terminate on truncation; always terminate. */
+        strncpy(label, intent->label, (size_t)label_size - 1);
+        label[label_size - 1] = '\0';
+    }
     if (confidence) *confidence = intent->confidence;
     if (class_id) *class_id = intent->class_id;
     return 0;
