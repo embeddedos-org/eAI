@@ -231,6 +231,54 @@ static void test_cloud_https_not_downgraded(void)
     PASS();
 }
 
+/* infer_cloud must validate in/out, and must refuse a request that does not
+ * fit its buffer: snprintf's untruncated length was used as the send length,
+ * so a long API key sent adjacent stack memory to the server. The request is
+ * now built before connecting, so port 1 (nothing listening) is never used. */
+static void test_cloud_rejects_bad_args_and_oversized_request(void)
+{
+    TEST(cloud_rejects_bad_args_and_oversized_request);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static char long_key[9000];
+    memset(long_key, 'k', sizeof(long_key) - 1);
+    long_key[sizeof(long_key) - 1] = '\0';
+
+    eai_min_router_t router;
+    eai_min_router_init(&router, EAI_ROUTE_CLOUD);
+    eai_min_router_set_cloud(&router, "http://127.0.0.1:1/v1/chat/completions", long_key);
+
+    eai_inference_input_t in = {0};
+    in.text = "hello";
+    in.text_len = 5;
+    eai_inference_output_t out;
+    memset(&out, 0, sizeof(out));
+
+    if (eai_min_router_infer_cloud(&router, NULL, &out) != EAI_ERR_INVALID ||
+        eai_min_router_infer_cloud(&router, &in, NULL) != EAI_ERR_INVALID) {
+        FAIL("NULL in/out not rejected"); return;
+    }
+    eai_inference_input_t no_text = {0};
+    no_text.text_len = 5;
+    if (eai_min_router_infer_cloud(&router, &no_text, &out) != EAI_ERR_INVALID) {
+        FAIL("NULL text with non-zero length not rejected"); return;
+    }
+    eai_status_t st = eai_min_router_infer_cloud(&router, &in, &out);
+    if (st != EAI_ERR_INVALID) {
+        char msg[96];
+        snprintf(msg, sizeof(msg),
+                 "oversized request must be refused (got status %d, want %d)",
+                 (int)st, (int)EAI_ERR_INVALID);
+        FAIL(msg);
+        return;
+    }
+    if (out.text_len != 0) {
+        FAIL("refused request must not produce output");
+        return;
+    }
+#endif
+    PASS();
+}
+
 /* Issue #43: stub_load_model closed the model FILE twice on the short-read
  * path (fclose after fread, then fclose again in the else branch) -- undefined
  * behavior. The fix removes the second close. A short read is not
@@ -930,6 +978,7 @@ int main(void)
     test_sensor_long_name();
     test_router_mode();
     test_cloud_https_not_downgraded();
+    test_cloud_rejects_bad_args_and_oversized_request();
     test_load_unparseable_model_falls_back();
     test_load_missing_model_falls_back();
     test_load_empty_model_falls_back();

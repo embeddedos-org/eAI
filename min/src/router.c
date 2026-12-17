@@ -120,6 +120,7 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
                                          const eai_inference_input_t *in,
                                          eai_inference_output_t *out)
 {
+    if (!in || !out || (!in->text && in->text_len > 0)) return EAI_ERR_INVALID;
     if (!router || !router->cloud_available) return EAI_ERR_CONNECT;
 
     EAI_LOG_INFO(LOG_MOD, "cloud inference: endpoint=%s, input_len=%zu",
@@ -140,6 +141,41 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
         return EAI_ERR_UNSUPPORTED;
     }
     EAI_LOG_WARN(LOG_MOD, "Using unencrypted HTTP for cloud inference (INSECURE)");
+
+    /* Build JSON request body */
+    char body[4096];
+    int body_len = snprintf(body, sizeof(body),
+        "{\"model\":\"default\",\"messages\":[{\"role\":\"user\",\"content\":\"%.*s\"}],"
+        "\"max_tokens\":256,\"temperature\":0.7}",
+        (int)(in->text_len < 3000 ? in->text_len : 3000), in->text);
+    if (body_len < 0 || (size_t)body_len >= sizeof(body)) {
+        EAI_LOG_ERROR(LOG_MOD, "cloud request body does not fit (%d bytes)", body_len);
+        return EAI_ERR_INVALID;
+    }
+
+    /* Build HTTP POST request */
+    char request[8192];
+    int req_len = snprintf(request, sizeof(request),
+        "POST %s HTTP/1.1\r\n"
+        "Host: %s\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: %d\r\n"
+        "%s%s%s"
+        "Connection: close\r\n"
+        "\r\n"
+        "%s",
+        path, host, body_len,
+        router->api_key ? "Authorization: Bearer " : "",
+        router->api_key ? router->api_key : "",
+        router->api_key ? "\r\n" : "",
+        body);
+    /* snprintf returns the untruncated length. Sending req_len bytes of a
+     * truncated request would read past request[] and put adjacent stack
+     * memory on the wire, so refuse a request that does not fit. */
+    if (req_len < 0 || (size_t)req_len >= sizeof(request)) {
+        EAI_LOG_ERROR(LOG_MOD, "cloud request does not fit (%d bytes)", req_len);
+        return EAI_ERR_INVALID;
+    }
 
 #ifdef _WIN32
     WSADATA wsa;
@@ -173,30 +209,6 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
         return EAI_ERR_CONNECT;
     }
     freeaddrinfo(res);
-
-    /* Build JSON request body */
-    char body[4096];
-    int body_len = snprintf(body, sizeof(body),
-        "{\"model\":\"default\",\"messages\":[{\"role\":\"user\",\"content\":\"%.*s\"}],"
-        "\"max_tokens\":256,\"temperature\":0.7}",
-        (int)(in->text_len < 3000 ? in->text_len : 3000), in->text);
-
-    /* Build HTTP POST request */
-    char request[8192];
-    int req_len = snprintf(request, sizeof(request),
-        "POST %s HTTP/1.1\r\n"
-        "Host: %s\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %d\r\n"
-        "%s%s%s"
-        "Connection: close\r\n"
-        "\r\n"
-        "%s",
-        path, host, body_len,
-        router->api_key ? "Authorization: Bearer " : "",
-        router->api_key ? router->api_key : "",
-        router->api_key ? "\r\n" : "",
-        body);
 
     /* Send request */
     size_t sent = 0;
