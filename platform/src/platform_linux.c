@@ -58,6 +58,7 @@ static eai_status_t linux_read_gpio(eai_platform_t *plat, int pin, int *value)
     (void)plat; (void)pin; (void)value;
     return EAI_ERR_UNSUPPORTED;
 #endif
+    if (!value) return EAI_ERR_INVALID;
     char path[128];
     snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value", pin);
     FILE *fp = fopen(path, "r");
@@ -118,11 +119,15 @@ static eai_status_t linux_get_memory_info(eai_platform_t *plat,
         *available = (uint64_t)(vm_stat.free_count + vm_stat.inactive_count) * page_size;
     }
     return EAI_OK;
+#else
+    (void)plat; (void)total; (void)available;
+    return EAI_ERR_UNSUPPORTED;
 #endif
 }
 
 static eai_status_t linux_get_cpu_temp(eai_platform_t *plat, float *temp_c)
 {
+    if (!temp_c) return EAI_ERR_INVALID;
     FILE *fp = fopen("/sys/class/thermal/thermal_zone0/temp", "r");
     if (!fp) return EAI_ERR_IO;
     int millideg;

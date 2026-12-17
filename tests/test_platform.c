@@ -44,6 +44,18 @@ static void test_platform_init_null(void)
     PASS();
 }
 
+static void test_platform_init_null_init_op(void)
+{
+    TEST(platform_init_null_init_op);
+    /* Stub ops tables (e.g. "linux-unavailable" on Windows) leave .init NULL. */
+    static const eai_platform_ops_t stub_ops = { .name = "stub" };
+    eai_platform_t plat;
+    eai_status_t st = eai_platform_init(&plat, &stub_ops);
+    if (st != EAI_ERR_UNSUPPORTED) { FAIL("expected EAI_ERR_UNSUPPORTED"); return; }
+    if (plat.initialized) { FAIL("stub platform marked initialized"); return; }
+    PASS();
+}
+
 static void test_platform_device_info(void)
 {
     TEST(platform_device_info);
@@ -105,6 +117,7 @@ int main(void)
     test_platform_detect();
     test_platform_detect_null();
     test_platform_init_null();
+    test_platform_init_null_init_op();
     test_platform_device_info();
     test_platform_memory_info();
     test_platform_shutdown_idempotent();
