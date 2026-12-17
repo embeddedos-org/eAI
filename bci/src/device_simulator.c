@@ -3,6 +3,8 @@
 // ISO/IEC 25000 | ISO/IEC/IEEE 15288:2023
 
 #include "eai_bci/device.h"
+#include "bci_internal.h"
+#include <limits.h>
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
@@ -24,8 +26,6 @@ typedef struct {
     float    snr_db;
 } sim_ctx_t;
 
-static sim_ctx_t g_sim_ctx;
-
 /* Deterministic PRNG (xorshift32) */
 static float sim_noise(sim_ctx_t *ctx)
 {
@@ -39,30 +39,49 @@ static float sim_noise(sim_ctx_t *ctx)
 
 static eai_status_t sim_init(eai_bci_device_t *dev, const eai_kv_t *params, int param_count)
 {
-    memset(&g_sim_ctx, 0, sizeof(g_sim_ctx));
-    g_sim_ctx.sample_rate_hz = 250;
-    g_sim_ctx.num_channels   = 4;
-    g_sim_ctx.seed           = 42;
-    g_sim_ctx.paradigm       = 0;
-    g_sim_ctx.snr_db         = 10.0f;
+    if (!dev || param_count < 0 || (param_count > 0 && !params))
+        return EAI_ERR_INVALID;
 
-    for (int i = 0; i < param_count && params; i++) {
-        if (strcmp(params[i].key, "sample_rate") == 0)
-            g_sim_ctx.sample_rate_hz = (uint32_t)atoi(params[i].value);
-        else if (strcmp(params[i].key, "channels") == 0)
-            g_sim_ctx.num_channels = (uint8_t)atoi(params[i].value);
-        else if (strcmp(params[i].key, "paradigm") == 0)
-            g_sim_ctx.paradigm = atoi(params[i].value);
+    /* Each device owns its context: a shared static let a second simulator
+     * re-initialise, and its shutdown stop, the first one's stream. */
+    sim_ctx_t *ctx = (sim_ctx_t *)calloc(1, sizeof(*ctx));
+    if (!ctx) return EAI_ERR_NOMEM;
+
+    ctx->sample_rate_hz = 250;
+    ctx->num_channels   = 4;
+    ctx->seed           = 42;
+    ctx->paradigm       = 0;
+    ctx->snr_db         = 10.0f;
+
+    for (int i = 0; i < param_count; i++) {
+        if (!params[i].key || !params[i].value) {
+            free(ctx);
+            return EAI_ERR_INVALID;
+        }
+        if (strcmp(params[i].key, "sample_rate") == 0) {
+            /* sample_rate is a divisor in sim_read_samples: 0 must not get in. */
+            int rate = 0;
+            if (!bci_parse_int_range(params[i].value, 1, INT_MAX, &rate)) {
+                free(ctx);
+                return EAI_ERR_INVALID;
+            }
+            ctx->sample_rate_hz = (uint32_t)rate;
+        } else if (strcmp(params[i].key, "channels") == 0) {
+            int channels = 0;
+            if (!bci_parse_int_range(params[i].value, 1, EAI_BCI_MAX_CHANNELS, &channels)) {
+                free(ctx);
+                return EAI_ERR_INVALID;
+            }
+            ctx->num_channels = (uint8_t)channels;
+        } else if (strcmp(params[i].key, "paradigm") == 0)
+            ctx->paradigm = atoi(params[i].value);
         else if (strcmp(params[i].key, "seed") == 0)
-            g_sim_ctx.seed = (uint32_t)atoi(params[i].value);
+            ctx->seed = (uint32_t)atoi(params[i].value);
     }
 
-    if (g_sim_ctx.num_channels > EAI_BCI_MAX_CHANNELS)
-        g_sim_ctx.num_channels = EAI_BCI_MAX_CHANNELS;
-
-    dev->ctx            = &g_sim_ctx;
-    dev->num_channels   = g_sim_ctx.num_channels;
-    dev->sample_rate_hz = g_sim_ctx.sample_rate_hz;
+    dev->ctx            = ctx;
+    dev->num_channels   = ctx->num_channels;
+    dev->sample_rate_hz = ctx->sample_rate_hz;
     dev->state          = EAI_BCI_STATE_DISCONNECTED;
 
     return EAI_OK;
@@ -70,8 +89,8 @@ static eai_status_t sim_init(eai_bci_device_t *dev, const eai_kv_t *params, int 
 
 static eai_status_t sim_start_stream(eai_bci_device_t *dev)
 {
+    if (!dev || !dev->ctx) return EAI_ERR_INVALID;
     sim_ctx_t *ctx = (sim_ctx_t *)dev->ctx;
-    if (!ctx) return EAI_ERR_INVALID;
     ctx->streaming      = true;
     ctx->sample_counter = 0;
     dev->state          = EAI_BCI_STATE_STREAMING;
@@ -80,8 +99,8 @@ static eai_status_t sim_start_stream(eai_bci_device_t *dev)
 
 static eai_status_t sim_stop_stream(eai_bci_device_t *dev)
 {
+    if (!dev || !dev->ctx) return EAI_ERR_INVALID;
     sim_ctx_t *ctx = (sim_ctx_t *)dev->ctx;
-    if (!ctx) return EAI_ERR_INVALID;
     ctx->streaming = false;
     dev->state     = EAI_BCI_STATE_DISCONNECTED;
     return EAI_OK;
@@ -142,8 +161,9 @@ static float generate_eeg_sample(sim_ctx_t *ctx, int channel, uint64_t sample_id
 static eai_status_t sim_read_samples(eai_bci_device_t *dev, eai_bci_sample_t *out,
                                       int max_samples, int *samples_read)
 {
+    if (samples_read) *samples_read = 0;
+    if (!dev || !dev->ctx || !out || max_samples <= 0) return EAI_ERR_INVALID;
     sim_ctx_t *ctx = (sim_ctx_t *)dev->ctx;
-    if (!ctx) return EAI_ERR_INVALID;
     if (!ctx->streaming) return EAI_ERR_BCI_SIGNAL;
 
     int count = max_samples > 16 ? 16 : max_samples;
@@ -165,6 +185,7 @@ static eai_status_t sim_read_samples(eai_bci_device_t *dev, eai_bci_sample_t *ou
 
 static eai_status_t sim_calibrate(eai_bci_device_t *dev)
 {
+    if (!dev || !dev->ctx) return EAI_ERR_INVALID;
     dev->state = EAI_BCI_STATE_CALIBRATING;
     dev->state = EAI_BCI_STATE_STREAMING;
     return EAI_OK;
@@ -173,6 +194,7 @@ static eai_status_t sim_calibrate(eai_bci_device_t *dev)
 static eai_status_t sim_get_impedance(eai_bci_device_t *dev, float *impedance_ohms,
                                        int max_channels)
 {
+    if (!dev || !dev->ctx || !impedance_ohms || max_channels < 0) return EAI_ERR_INVALID;
     sim_ctx_t *ctx = (sim_ctx_t *)dev->ctx;
     int n = max_channels < ctx->num_channels ? max_channels : ctx->num_channels;
     for (int i = 0; i < n; i++) {
@@ -183,8 +205,8 @@ static eai_status_t sim_get_impedance(eai_bci_device_t *dev, float *impedance_oh
 
 static void sim_shutdown(eai_bci_device_t *dev)
 {
-    sim_ctx_t *ctx = (sim_ctx_t *)dev->ctx;
-    if (ctx) ctx->streaming = false;
+    if (!dev) return;
+    free(dev->ctx);
     dev->state = EAI_BCI_STATE_DISCONNECTED;
     dev->ctx   = NULL;
 }
