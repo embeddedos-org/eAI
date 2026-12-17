@@ -4,6 +4,7 @@
 #include "eai/platform.h"
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 
 #ifndef _WIN32
 #ifdef __linux__
@@ -11,19 +12,22 @@
 static eai_status_t linux_hal_gpio_configure(eai_platform_t *plat, int pin, eai_gpio_dir_t dir)
 {
     char path[128];
+    int ok;
     /* Export the pin */
     FILE *fp = fopen("/sys/class/gpio/export", "w");
     if (!fp) return EAI_ERR_IO;
-    fprintf(fp, "%d", pin);
-    fclose(fp);
+    ok = fprintf(fp, "%d", pin) >= 0;
+    if (fclose(fp) != 0) ok = 0;
+    /* EBUSY means the pin is already exported, which is fine. */
+    if (!ok && errno != EBUSY) return EAI_ERR_IO;
 
     /* Set direction */
     snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/direction", pin);
     fp = fopen(path, "w");
     if (!fp) return EAI_ERR_IO;
-    fprintf(fp, "%s", (dir == EAI_GPIO_OUTPUT) ? "out" : "in");
-    fclose(fp);
-    return EAI_OK;
+    ok = fprintf(fp, "%s", (dir == EAI_GPIO_OUTPUT) ? "out" : "in") >= 0;
+    if (fclose(fp) != 0) ok = 0;
+    return ok ? EAI_OK : EAI_ERR_IO;
 }
 
 static eai_status_t linux_hal_gpio_read(eai_platform_t *plat, int pin, int *value)
@@ -46,9 +50,10 @@ static eai_status_t linux_hal_gpio_write(eai_platform_t *plat, int pin, int valu
     snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value", pin);
     FILE *fp = fopen(path, "w");
     if (!fp) return EAI_ERR_IO;
-    fprintf(fp, "%d", value);
-    fclose(fp);
-    return EAI_OK;
+    /* sysfs rejects bad values on flush, so fclose must be checked too. */
+    int ok = fprintf(fp, "%d", value) >= 0;
+    if (fclose(fp) != 0) ok = 0;
+    return ok ? EAI_OK : EAI_ERR_IO;
 }
 
 static eai_status_t linux_hal_gpio_set_interrupt(eai_platform_t *plat, int pin,
