@@ -104,6 +104,48 @@ static void test_observability_long_span_name(void)
     PASS();
 }
 
+static void test_observability_span_slots_reused_after_end(void)
+{
+    TEST(observability_span_slots_reused_after_end);
+    static eai_fw_observability_t obs;
+    eai_fw_obs_init(&obs, true);
+
+    /* Far more completed spans than the table holds. */
+    for (int i = 0; i < EAI_OBS_MAX_SPANS * 2; i++) {
+        if (eai_fw_obs_span_start(&obs, "infer", NULL) != EAI_OK) {
+            FAIL("span_start failed after ended spans filled the table"); return;
+        }
+        if (eai_fw_obs_span_end(&obs, "infer") != EAI_OK) {
+            FAIL("span_end failed"); return;
+        }
+    }
+    if (obs.span_count != EAI_OBS_MAX_SPANS) { FAIL("span_count out of range"); return; }
+
+    /* Every slot open: there is nothing to recycle. */
+    eai_fw_obs_init(&obs, true);
+    char name[16];
+    for (int i = 0; i < EAI_OBS_MAX_SPANS; i++) {
+        snprintf(name, sizeof(name), "s%d", i);
+        if (eai_fw_obs_span_start(&obs, name, NULL) != EAI_OK) {
+            FAIL("span_start failed below capacity"); return;
+        }
+    }
+    if (eai_fw_obs_span_start(&obs, "extra", NULL) != EAI_ERR_NOMEM) {
+        FAIL("must not overwrite an active span"); return;
+    }
+    /* Ending one span frees exactly that slot for reuse. */
+    if (eai_fw_obs_span_end(&obs, "s7") != EAI_OK) { FAIL("end s7"); return; }
+    if (eai_fw_obs_span_start(&obs, "extra", NULL) != EAI_OK) {
+        FAIL("ended slot was not reused"); return;
+    }
+    if (strcmp(obs.spans[7].name, "extra") != 0 || !obs.spans[7].active) {
+        FAIL("reused slot holds stale data"); return;
+    }
+    if (eai_fw_obs_span_end(&obs, "extra") != EAI_OK) { FAIL("end extra"); return; }
+    if (!obs.spans[8].active) { FAIL("ending extra touched another span"); return; }
+    PASS();
+}
+
 static void test_observability_short_names_stay_distinct(void)
 {
     TEST(observability_short_names_stay_distinct);
@@ -1984,6 +2026,7 @@ int main(void)
     test_observability_long_metric_name();
     test_observability_long_span_name();
     test_observability_short_names_stay_distinct();
+    test_observability_span_slots_reused_after_end();
     test_fed_aggregate_skips_removed_participant();
     test_fw_mem_update_to_no_ttl_is_saved();
     test_fw_mem_update_to_ttl_is_not_saved();
