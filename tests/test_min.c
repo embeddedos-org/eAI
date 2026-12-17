@@ -231,6 +231,57 @@ static void test_cloud_https_not_downgraded(void)
     PASS();
 }
 
+/* Over-long update paths were silently truncated, so verify/apply operated
+ * on a different file. They must be refused. SHA-256("abc"), FIPS 180-2. */
+#define UPD_SHA256_ABC "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+static void test_update_rejects_long_paths(void)
+{
+    TEST(update_rejects_long_paths);
+    const char *src = "test_min_update_src.bin";
+    const char *fail_msg = NULL;
+    static eai_min_update_t upd;
+    static char long_path[EAI_UPDATE_PATH_MAX + 40];
+    static char near_max[EAI_UPDATE_PATH_MAX];
+    memset(long_path, 'p', sizeof(long_path) - 1);
+    long_path[sizeof(long_path) - 1] = '\0';
+    /* Fits in EAI_UPDATE_PATH_MAX, but "<path>.tmp" does not. The directory
+     * does not exist, so rename() fails and apply takes the copy path. */
+    snprintf(near_max, sizeof(near_max), "test_min_no_such_dir/");
+    size_t used = strlen(near_max);
+    memset(near_max + used, 't', EAI_UPDATE_PATH_MAX - 3 - used);
+    near_max[EAI_UPDATE_PATH_MAX - 3] = '\0';
+
+    eai_min_update_init(&upd);
+    if (eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, long_path, UPD_SHA256_ABC)
+            != EAI_ERR_INVALID || eai_min_update_state(&upd) != EAI_UPDATE_IDLE) {
+        FAIL("over-long update path accepted"); return;
+    }
+
+    FILE *f = fopen(src, "wb");
+    if (!f) { FAIL("cannot create update file"); return; }
+    fwrite("abc", 1, 3, f);
+    fclose(f);
+
+    if (eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, src, UPD_SHA256_ABC) != EAI_OK ||
+        eai_min_update_verify(&upd) != EAI_OK) {
+        fail_msg = "valid update did not verify"; goto cleanup;
+    }
+    if (eai_min_update_apply(&upd, long_path) != EAI_ERR_INVALID ||
+        eai_min_update_state(&upd) != EAI_UPDATE_APPLYING) {
+        fail_msg = "over-long target path accepted"; goto cleanup;
+    }
+    if (eai_min_update_apply(&upd, near_max) != EAI_ERR_INVALID ||
+        eai_min_update_state(&upd) != EAI_UPDATE_FAILED) {
+        fail_msg = "truncated temp path not refused"; goto cleanup;
+    }
+
+cleanup:
+    remove(src);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
 /* Issue #43: stub_load_model closed the model FILE twice on the short-read
  * path (fclose after fread, then fclose again in the else branch) -- undefined
  * behavior. The fix removes the second close. A short read is not
@@ -939,6 +990,7 @@ int main(void)
     test_agent_unknown_tool_failure_reaches_model();
     test_sec_verify_model_no_hash_fails_closed();
     test_sec_verify_model_empty_hash_fails_closed();
+    test_update_rejects_long_paths();
     test_sec_verify_boot_passes_when_untraced();
 #ifdef __linux__
     test_sec_verify_boot_traced_fails_closed();

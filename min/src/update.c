@@ -57,6 +57,13 @@ eai_status_t eai_min_update_prepare(eai_min_update_t *upd, eai_update_type_t typ
         return EAI_ERR_INVALID;
     }
 
+    /* A longer path was silently cut to EAI_UPDATE_PATH_MAX - 1 bytes and
+     * verify/apply then worked on a different file. Refuse it instead. */
+    if (strlen(new_path) >= EAI_UPDATE_PATH_MAX) {
+        EAI_LOG_ERROR(MOD, "update path too long (max %d bytes)", EAI_UPDATE_PATH_MAX - 1);
+        return EAI_ERR_INVALID;
+    }
+
     upd->type = type;
     strncpy(upd->pending_path, new_path, EAI_UPDATE_PATH_MAX - 1);
     upd->pending_path[EAI_UPDATE_PATH_MAX - 1] = '\0';
@@ -230,6 +237,11 @@ eai_status_t eai_min_update_verify(eai_min_update_t *upd) {
 
 eai_status_t eai_min_update_apply(eai_min_update_t *upd, const char *target_path) {
     if (!upd || !target_path) return EAI_ERR_INVALID;
+    /* current_path would otherwise record a truncated target. */
+    if (strlen(target_path) >= EAI_UPDATE_PATH_MAX) {
+        EAI_LOG_ERROR(MOD, "target path too long (max %d bytes)", EAI_UPDATE_PATH_MAX - 1);
+        return EAI_ERR_INVALID;
+    }
     if (upd->state != EAI_UPDATE_APPLYING && upd->state != EAI_UPDATE_VERIFYING) {
         EAI_LOG_ERROR(MOD, "cannot apply update in state=%s",
                       update_state_str(upd->state));
@@ -262,7 +274,15 @@ eai_status_t eai_min_update_apply(eai_min_update_t *upd, const char *target_path
         }
 
         char tmp_path[EAI_UPDATE_PATH_MAX];
-        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+        int tmp_len = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+        if (tmp_len < 0 || (size_t)tmp_len >= sizeof(tmp_path)) {
+            /* A truncated "<target>.tmp" names some other file, which would
+             * be overwritten and then renamed or removed. */
+            fclose(src);
+            EAI_LOG_ERROR(MOD, "temp path too long for target: %s", target_path);
+            upd->state = EAI_UPDATE_FAILED;
+            return EAI_ERR_INVALID;
+        }
         FILE *dst = fopen(tmp_path, "wb");
         if (!dst) {
             fclose(src);
