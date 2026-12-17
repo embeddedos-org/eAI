@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include "eai_min/security_lite.h"
 #include "eai/log.h"
+#include "sha256_file.h"
 
 #include <string.h>
 #include <time.h>
@@ -180,6 +181,18 @@ eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec) {
     }
 }
 
+/* Case-insensitive equality of two hex digest strings (ASCII only). */
+static bool hex_equal_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        char x = *a++;
+        char y = *b++;
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return false;
+    }
+    return *a == *b;
+}
+
 eai_status_t eai_min_sec_verify_model(eai_min_security_lite_t *sec,
                                        const char *model_path, const char *expected_hash) {
     if (!sec || !model_path) return EAI_ERR_INVALID;
@@ -187,8 +200,24 @@ eai_status_t eai_min_sec_verify_model(eai_min_security_lite_t *sec,
     EAI_LOG_INFO(MOD, "verifying model: %s", model_path);
 
     if (expected_hash && strlen(expected_hash) > 0) {
-        snprintf(sec->audit_log[0].message, EAI_AUDIT_MSG_MAX,
-                 "model hash check: %s", expected_hash);
+        char computed[EAI_MIN_SHA256_HEX_LEN + 1];
+        if (eai_min_sha256_file_hex(model_path, computed) != EAI_OK) {
+            EAI_LOG_ERROR(MOD, "cannot open model file: %s", model_path);
+            sec->model_verified = false;
+            eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
+                              "model load refused: model file unreadable");
+            sec->violations++;
+            return EAI_ERR_NOT_FOUND;
+        }
+        if (!hex_equal_ci(computed, expected_hash)) {
+            EAI_LOG_ERROR(MOD, "model hash mismatch: expected=%s computed=%s",
+                          expected_hash, computed);
+            sec->model_verified = false;
+            eai_min_sec_audit(sec, EAI_AUDIT_SECURITY_VIOLATION,
+                              "model load refused: hash mismatch");
+            sec->violations++;
+            return EAI_ERR_PERMISSION;
+        }
         sec->model_verified = true;
         eai_min_sec_audit(sec, EAI_AUDIT_MODEL_LOAD,
                           "model integrity verified");
