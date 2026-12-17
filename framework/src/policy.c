@@ -60,7 +60,9 @@ eai_policy_action_t eai_fw_policy_check(const eai_fw_policy_t *policy,
             matches(r->resource, resource) &&
             matches(r->operation, operation)) {
             if (r->action == EAI_POLICY_AUDIT) {
-                EAI_LOG_INFO(LOG_MOD, "AUDIT: %s -> %s [%s]", subject, resource, operation);
+                EAI_LOG_INFO(LOG_MOD, "AUDIT: %s -> %s [%s]",
+                             subject ? subject : "(none)", resource ? resource : "(none)",
+                             operation ? operation : "(none)");
             }
             return r->action;
         }
