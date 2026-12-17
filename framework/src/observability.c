@@ -17,7 +17,11 @@ static uint64_t get_time_us(void)
     LARGE_INTEGER freq, counter;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&counter);
-    return (uint64_t)(counter.QuadPart * 1000000 / freq.QuadPart);
+    /* counter * 1000000 overflows int64 after ~10.7 days at a 10 MHz
+     * counter, so split into whole seconds and remainder first. */
+    uint64_t c = (uint64_t)counter.QuadPart;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    return (c / f) * 1000000 + (c % f) * 1000000 / f;
 }
 #else
 #include <sys/time.h>
@@ -86,9 +90,22 @@ eai_status_t eai_fw_obs_span_start(eai_fw_observability_t *obs, const char *name
                                     const char *parent)
 {
     if (!obs || !obs->enabled || !name) return EAI_ERR_INVALID;
-    if (obs->span_count >= EAI_OBS_MAX_SPANS) return EAI_ERR_NOMEM;
 
-    eai_trace_span_t *span = &obs->spans[obs->span_count++];
+    eai_trace_span_t *span = NULL;
+    if (obs->span_count < EAI_OBS_MAX_SPANS) {
+        span = &obs->spans[obs->span_count++];
+    } else {
+        /* Table full: recycle the oldest ended span so tracing keeps
+         * working instead of failing with NOMEM forever. Only fail when
+         * every slot holds a span that is still open. */
+        for (int i = 0; i < obs->span_count; i++) {
+            if (!obs->spans[i].active &&
+                (!span || obs->spans[i].end_us < span->end_us))
+                span = &obs->spans[i];
+        }
+        if (!span) return EAI_ERR_NOMEM;
+        memset(span, 0, sizeof(*span));
+    }
     strncpy(span->name, name, EAI_OBS_SPAN_NAME - 1);
     span->start_us = get_time_us();
     span->end_us = 0;
@@ -101,17 +118,21 @@ eai_status_t eai_fw_obs_span_end(eai_fw_observability_t *obs, const char *name)
 {
     if (!obs || !obs->enabled || !name) return EAI_ERR_INVALID;
 
+    /* Recycled slots break index order, so end the most recently started
+     * matching span rather than the one at the highest index. */
+    eai_trace_span_t *found = NULL;
     for (int i = obs->span_count - 1; i >= 0; i--) {
         if (obs->spans[i].active &&
-            stored_name_matches(obs->spans[i].name, name, EAI_OBS_SPAN_NAME)) {
-            obs->spans[i].end_us = get_time_us();
-            obs->spans[i].active = false;
-            EAI_LOG_DEBUG(LOG_MOD, "span '%s' duration=%llu us",
-                          name, (unsigned long long)(obs->spans[i].end_us - obs->spans[i].start_us));
-            return EAI_OK;
-        }
+            stored_name_matches(obs->spans[i].name, name, EAI_OBS_SPAN_NAME) &&
+            (!found || obs->spans[i].start_us > found->start_us))
+            found = &obs->spans[i];
     }
-    return EAI_ERR_NOT_FOUND;
+    if (!found) return EAI_ERR_NOT_FOUND;
+    found->end_us = get_time_us();
+    found->active = false;
+    EAI_LOG_DEBUG(LOG_MOD, "span '%s' duration=%llu us",
+                  name, (unsigned long long)(found->end_us - found->start_us));
+    return EAI_OK;
 }
 
 void eai_fw_obs_dump_metrics(const eai_fw_observability_t *obs)
