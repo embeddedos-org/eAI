@@ -4,6 +4,7 @@
 
 #include "eai_bci/eipc.h"
 #include "eai/log.h"
+#include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -164,9 +165,13 @@ eai_status_t eai_bci_eipc_stream_signal(eai_bci_eipc_t *eipc, const eai_bci_samp
                                          int count)
 {
     if (!eipc || !samples) return EAI_ERR_INVALID;
+    /* payload_len is a uint16_t: an unchecked count wrapped (count = -1 sent
+     * ~64 KB read past the caller's buffer) or silently truncated. */
+    if (count <= 0 || (size_t)count > UINT16_MAX / sizeof(eai_bci_sample_t))
+        return EAI_ERR_INVALID;
 
     if (eipc->connected && eipc->socket_fd >= 0) {
-        uint16_t payload_len = (uint16_t)(count * sizeof(eai_bci_sample_t));
+        uint16_t payload_len = (uint16_t)((size_t)count * sizeof(eai_bci_sample_t));
 
         eipc_bci_header_t hdr;
         hdr.type = EIPC_BCI_MSG_SIGNAL;
