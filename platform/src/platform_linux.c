@@ -80,9 +80,10 @@ static eai_status_t linux_write_gpio(eai_platform_t *plat, int pin, int value)
     snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value", pin);
     FILE *fp = fopen(path, "w");
     if (!fp) return EAI_ERR_IO;
-    fprintf(fp, "%d", value);
-    fclose(fp);
-    return EAI_OK;
+    /* sysfs rejects bad values on flush, so fclose must be checked too. */
+    int ok = fprintf(fp, "%d", value) >= 0;
+    if (fclose(fp) != 0) ok = 0;
+    return ok ? EAI_OK : EAI_ERR_IO;
 }
 
 static eai_status_t linux_get_memory_info(eai_platform_t *plat,
