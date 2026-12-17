@@ -189,6 +189,13 @@ eai_status_t eai_bci_preprocess_sample(eai_bci_preprocessor_t *pp, eai_bci_sampl
     if (!preprocess_valid_state(pp) || !sample)
         return EAI_ERR_INVALID;
 
+    /* Check every channel before touching any state: a NaN/Inf fed into the
+     * DC estimate or IIR history would poison all later output for good. */
+    for (int ch = 0; ch < pp->num_channels; ch++) {
+        if (!isfinite(sample->channels[ch]))
+            return EAI_ERR_INVALID;
+    }
+
     for (int ch = 0; ch < pp->num_channels; ch++) {
         float x = sample->channels[ch];
 

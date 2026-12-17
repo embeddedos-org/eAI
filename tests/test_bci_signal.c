@@ -259,6 +259,45 @@ static void test_signal_and_preprocess_guards(void)
     PASS();
 }
 
+// A NaN/Inf channel value used to flow into dc_offset and the IIR history and
+// turn every later output NaN. It must be rejected before any state changes,
+// so the preprocessor keeps producing exactly what an untouched one would.
+static void test_preprocess_rejects_non_finite(void)
+{
+    TEST(preprocess_rejects_non_finite);
+    eai_bci_preprocessor_t pp, ref;
+    if (eai_bci_preprocess_init(&pp, 2, 250.0f, 1.0f, 50.0f, 50.0f) != EAI_OK ||
+        eai_bci_preprocess_init(&ref, 2, 250.0f, 1.0f, 50.0f, 50.0f) != EAI_OK) {
+        FAIL("preprocess_init failed");
+        return;
+    }
+
+    const float bad_values[] = { NAN, INFINITY, -INFINITY };
+    for (unsigned i = 0; i < sizeof(bad_values) / sizeof(bad_values[0]); i++) {
+        eai_bci_sample_t bad = {0};
+        bad.channels[0] = 10.0f;
+        bad.channels[1] = bad_values[i];
+        if (eai_bci_preprocess_sample(&pp, &bad) != EAI_ERR_INVALID) {
+            FAIL("non-finite sample accepted");
+            return;
+        }
+    }
+
+    for (int n = 0; n < 8; n++) {
+        eai_bci_sample_t a = {0}, b = {0};
+        a.channels[0] = b.channels[0] = 100.0f + (float)n;
+        a.channels[1] = b.channels[1] = 200.0f - (float)n;
+        if (eai_bci_preprocess_sample(&pp, &a) != EAI_OK ||
+            eai_bci_preprocess_sample(&ref, &b) != EAI_OK ||
+            !isfinite(a.channels[0]) || !isfinite(a.channels[1]) ||
+            a.channels[0] != b.channels[0] || a.channels[1] != b.channels[1]) {
+            FAIL("rejected sample changed preprocessor state");
+            return;
+        }
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI BCI Signal Tests ===\n");
@@ -273,6 +312,7 @@ int main(void)
     test_preprocess_sample();
     test_signal_clear();
     test_signal_and_preprocess_guards();
+    test_preprocess_rejects_non_finite();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
