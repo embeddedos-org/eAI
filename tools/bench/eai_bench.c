@@ -43,23 +43,33 @@ static int compare_double(const void *a, const void *b)
     return (da > db) - (da < db);
 }
 
-static bench_result_t run_benchmark(int warmup, int iterations)
+static eai_status_t run_benchmark(int warmup, int iterations, bench_result_t *out)
 {
     bench_result_t result;
     memset(&result, 0, sizeof(result));
     result.iterations = iterations;
 
     double *times = (double *)calloc(iterations, sizeof(double));
-    if (!times) return result;
+    if (!times) return EAI_ERR_NOMEM;
 
     /* Create a simple matmul benchmark */
     int64_t shape_a[] = {128, 128};
     int64_t shape_b[] = {128, 128};
     int64_t shape_c[] = {128, 128};
     eai_tensor_t a, b, c;
-    eai_tensor_create(&a, EAI_DTYPE_F32, shape_a, 2);
-    eai_tensor_create(&b, EAI_DTYPE_F32, shape_b, 2);
-    eai_tensor_create(&c, EAI_DTYPE_F32, shape_c, 2);
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    memset(&c, 0, sizeof(c));
+    eai_status_t st = eai_tensor_create(&a, EAI_DTYPE_F32, shape_a, 2);
+    if (st == EAI_OK) st = eai_tensor_create(&b, EAI_DTYPE_F32, shape_b, 2);
+    if (st == EAI_OK) st = eai_tensor_create(&c, EAI_DTYPE_F32, shape_c, 2);
+    if (st != EAI_OK) {
+        eai_tensor_destroy(&a);
+        eai_tensor_destroy(&b);
+        eai_tensor_destroy(&c);
+        free(times);
+        return st;
+    }
 
     /* Fill with random data */
     float *fa = (float *)a.data, *fb = (float *)b.data;
@@ -92,8 +102,8 @@ static bench_result_t run_benchmark(int warmup, int iterations)
     };
 
     /* Warmup */
-    for (int i = 0; i < warmup; i++) {
-        eai_accel_dispatch(&graph);
+    for (int i = 0; i < warmup && st == EAI_OK; i++) {
+        st = eai_accel_dispatch(&graph);
     }
 
     /* Benchmark */
@@ -101,9 +111,9 @@ static bench_result_t run_benchmark(int warmup, int iterations)
     result.min_ms = 1e9;
     result.max_ms = 0;
 
-    for (int i = 0; i < iterations; i++) {
+    for (int i = 0; i < iterations && st == EAI_OK; i++) {
         double t0 = time_ms();
-        eai_accel_dispatch(&graph);
+        st = eai_accel_dispatch(&graph);
         double t1 = time_ms();
 
         double elapsed = t1 - t0;
@@ -111,6 +121,14 @@ static bench_result_t run_benchmark(int warmup, int iterations)
         total += elapsed;
         if (elapsed < result.min_ms) result.min_ms = elapsed;
         if (elapsed > result.max_ms) result.max_ms = elapsed;
+    }
+
+    if (st != EAI_OK) {
+        eai_tensor_destroy(&a);
+        eai_tensor_destroy(&b);
+        eai_tensor_destroy(&c);
+        free(times);
+        return st;
     }
 
     result.avg_ms = total / iterations;
@@ -126,7 +144,8 @@ static bench_result_t run_benchmark(int warmup, int iterations)
     eai_tensor_destroy(&c);
     free(times);
 
-    return result;
+    *out = result;
+    return EAI_OK;
 }
 
 int eai_bench_main(int argc, const char **argv)
@@ -140,7 +159,12 @@ int eai_bench_main(int argc, const char **argv)
     printf("Warmup: %d iterations\n", warmup);
     printf("Benchmark: %d iterations\n\n", iterations);
 
-    bench_result_t r = run_benchmark(warmup, iterations);
+    bench_result_t r;
+    eai_status_t st = run_benchmark(warmup, iterations, &r);
+    if (st != EAI_OK) {
+        fprintf(stderr, "Error: benchmark failed: %s\n", eai_status_str(st));
+        return 1;
+    }
 
     printf("--- Results (128x128 F32 MatMul) ---\n");
     printf("  Min:  %8.3f ms\n", r.min_ms);

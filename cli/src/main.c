@@ -141,7 +141,11 @@ static int cmd_run(const eai_config_t *cfg)
 
         /* Create runtime */
         eai_min_runtime_t runtime;
-        eai_min_runtime_create(&runtime, EAI_RUNTIME_LLAMA_CPP);
+        eai_status_t rs = eai_min_runtime_create(&runtime, EAI_RUNTIME_LLAMA_CPP);
+        if (rs != EAI_OK) {
+            fprintf(stderr, "Error: cannot create runtime: %s\n", eai_status_str(rs));
+            return 1;
+        }
 
         /* Load stub model */
         eai_model_manifest_t manifest = {0};
@@ -152,7 +156,12 @@ static int cmd_run(const eai_config_t *cfg)
         manifest.footprint.ram_mb = 2048;
         manifest.footprint.storage_mb = 2300;
 
-        eai_min_runtime_load(&runtime, "models/phi-mini-q4.gguf", &manifest);
+        rs = eai_min_runtime_load(&runtime, "models/phi-mini-q4.gguf", &manifest);
+        if (rs != EAI_OK) {
+            fprintf(stderr, "Error: cannot load model: %s\n", eai_status_str(rs));
+            eai_min_runtime_destroy(&runtime);
+            return 1;
+        }
 
         /* Create memory */
         eai_mem_lite_t memory;
@@ -173,6 +182,7 @@ static int cmd_run(const eai_config_t *cfg)
         printf("Output: %s\n", eai_min_agent_output(&agent));
 
         eai_min_runtime_destroy(&runtime);
+        if (s != EAI_OK) return 1;
     }
     else {
         printf("Mode: EAI-Framework (industrial)\n\n");
