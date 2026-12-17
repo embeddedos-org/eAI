@@ -28,6 +28,7 @@ static eai_status_t linux_hal_gpio_configure(eai_platform_t *plat, int pin, eai_
 
 static eai_status_t linux_hal_gpio_read(eai_platform_t *plat, int pin, int *value)
 {
+    if (!value) return EAI_ERR_INVALID;
     char path[128];
     snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value", pin);
     FILE *fp = fopen(path, "r");

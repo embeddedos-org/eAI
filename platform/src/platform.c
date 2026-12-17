@@ -16,6 +16,8 @@ eai_status_t eai_platform_init(eai_platform_t *plat, const eai_platform_ops_t *o
     plat->hal = NULL;
     plat->initialized = false;
 
+    if (!ops->init) return EAI_ERR_UNSUPPORTED;
+
     eai_status_t s = ops->init(plat);
     if (s == EAI_OK) {
         plat->initialized = true;

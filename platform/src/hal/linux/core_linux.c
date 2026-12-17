@@ -61,6 +61,7 @@ static eai_status_t linux_hal_get_os_name(eai_platform_t *plat, char *buf, size_
 
 static eai_status_t linux_hal_get_cpu_temp(eai_platform_t *plat, float *temp_c)
 {
+    if (!temp_c) return EAI_ERR_INVALID;
     FILE *fp = fopen("/sys/class/thermal/thermal_zone0/temp", "r");
     if (!fp) return EAI_ERR_IO;
     int millideg;
