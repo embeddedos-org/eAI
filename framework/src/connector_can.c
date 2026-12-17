@@ -31,12 +31,49 @@ typedef struct {
 #endif
 } can_ctx_t;
 
+#if CAN_SOCKET_SUPPORT
+static can_ctx_t g_can_ctx = { .sock = -1 };
+
+/* Parse a standard (11-bit) CAN identifier. strtoul() alone turns NULL into
+ * a crash and "abc" into id 0. */
+static int can_parse_id(const char *s, uint32_t *out)
+{
+    if (!s || s[0] == '\0') return -1;
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 0);
+    if (!end || *end != '\0' || s[0] == '-' || v > CAN_SFF_MASK) return -1;
+    *out = (uint32_t)v;
+    return 0;
+}
+#else
 static can_ctx_t g_can_ctx;
+#endif
 
 static eai_status_t can_connect(eai_fw_connector_t *conn,
                                  const eai_kv_t *params, int param_count)
 {
+    if (!conn) return EAI_ERR_INVALID;
     can_ctx_t *ctx = &g_can_ctx;
+#if CAN_SOCKET_SUPPORT
+    /* Close any previous socket first: the memset below would otherwise
+     * drop the descriptor and leak it on every reconnect. */
+    if (ctx->sock >= 0) {
+        close(ctx->sock);
+        ctx->sock = -1;
+    }
+#endif
+    ctx->connected = false;
+    if (param_count < 0 || (param_count > 0 && !params)) {
+        conn->state = EAI_CONN_ERROR;
+        return EAI_ERR_INVALID;
+    }
+    for (int i = 0; i < param_count; i++) {
+        if (!params[i].key || !params[i].value) {
+            conn->state = EAI_CONN_ERROR;
+            return EAI_ERR_INVALID;
+        }
+    }
+
     memset(ctx, 0, sizeof(*ctx));
     strncpy(ctx->interface_name, "can0", sizeof(ctx->interface_name) - 1);
     ctx->bitrate = 500000;
@@ -58,6 +95,8 @@ static eai_status_t can_connect(eai_fw_connector_t *conn,
     ctx->sock = socket(PF_CAN, SOCK_RAW, CAN_RAW);
     if (ctx->sock < 0) {
         EAI_LOG_ERROR(LOG_MOD, "failed to create CAN socket");
+        ctx->sock = -1;
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
 
@@ -69,6 +108,7 @@ static eai_status_t can_connect(eai_fw_connector_t *conn,
         EAI_LOG_ERROR(LOG_MOD, "CAN interface '%s' not found", ctx->interface_name);
         close(ctx->sock);
         ctx->sock = -1;
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
 
@@ -81,10 +121,11 @@ static eai_status_t can_connect(eai_fw_connector_t *conn,
         EAI_LOG_ERROR(LOG_MOD, "CAN bind failed on %s", ctx->interface_name);
         close(ctx->sock);
         ctx->sock = -1;
+        conn->state = EAI_CONN_ERROR;
         return EAI_ERR_CONNECT;
     }
 #else
-    EAI_LOG_WARN(LOG_MOD, "SocketCAN not available on this platform, using loopback mode");
+    EAI_LOG_WARN(LOG_MOD, "SocketCAN not available on this platform; read/write are unsupported");
 #endif
 
     ctx->connected = true;
@@ -113,10 +154,14 @@ static eai_status_t can_disconnect(eai_fw_connector_t *conn)
 static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
                               void *buf, size_t buf_size, size_t *bytes_read)
 {
+#if CAN_SOCKET_SUPPORT
+    if (!conn) return EAI_ERR_INVALID;
+    uint32_t filter_id = 0;
+    if (can_id && can_parse_id(can_id, &filter_id) != 0) return EAI_ERR_INVALID;
+
     can_ctx_t *ctx = (can_ctx_t *)conn->ctx;
     if (!ctx || !ctx->connected) return EAI_ERR_CONNECT;
 
-#if CAN_SOCKET_SUPPORT
     struct can_frame frame;
     int nbytes = read(ctx->sock, &frame, sizeof(frame));
     if (nbytes < 0) {
@@ -129,7 +174,6 @@ static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
 
     /* Optionally filter by CAN ID */
     if (can_id) {
-        uint32_t filter_id = (uint32_t)strtoul(can_id, NULL, 0);
         if ((frame.can_id & CAN_SFF_MASK) != filter_id) {
             if (bytes_read) *bytes_read = 0;
             return EAI_OK; /* Not matching ID, return empty */
@@ -141,35 +185,42 @@ static eai_status_t can_read(eai_fw_connector_t *conn, const char *can_id,
     if (bytes_read) *bytes_read = copy;
 
     EAI_LOG_DEBUG(LOG_MOD, "read CAN id=0x%03X dlc=%d", frame.can_id & CAN_SFF_MASK, frame.can_dlc);
-#else
-    /* Non-Linux fallback: return empty frame */
-    uint8_t frame[] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
-    size_t copy = sizeof(frame) < buf_size ? sizeof(frame) : buf_size;
-    memcpy(buf, frame, copy);
-    if (bytes_read) *bytes_read = copy;
-    EAI_LOG_DEBUG(LOG_MOD, "read CAN id=%s bytes=%zu (loopback)", can_id, copy);
-#endif
-
     return EAI_OK;
+#else
+    /* No SocketCAN: there is no bus to read. Refuse rather than hand back
+     * fabricated frame data as a successful read. */
+    (void)conn; (void)can_id; (void)buf; (void)buf_size;
+    if (bytes_read) *bytes_read = 0;
+    EAI_LOG_WARN(LOG_MOD, "CAN read unsupported: SocketCAN not available on this platform");
+    return EAI_ERR_UNSUPPORTED;
+#endif
 }
 
 static eai_status_t can_write(eai_fw_connector_t *conn, const char *can_id,
                                const void *data, size_t data_len)
 {
-    can_ctx_t *ctx = (can_ctx_t *)conn->ctx;
-    if (!ctx || !ctx->connected) return EAI_ERR_CONNECT;
-
+#if CAN_SOCKET_SUPPORT
+    if (!conn) return EAI_ERR_INVALID;
     if (data_len > 8) {
         EAI_LOG_ERROR(LOG_MOD, "CAN frame max 8 bytes, got %zu", data_len);
         return EAI_ERR_INVALID;
     }
+    if (data_len > 0 && !data) return EAI_ERR_INVALID;
+    /* The orchestrator passes NULL when a step has no "address" param. */
+    uint32_t id = 0;
+    if (can_parse_id(can_id, &id) != 0) {
+        EAI_LOG_ERROR(LOG_MOD, "invalid CAN id '%s'", can_id ? can_id : "(null)");
+        return EAI_ERR_INVALID;
+    }
 
-#if CAN_SOCKET_SUPPORT
+    can_ctx_t *ctx = (can_ctx_t *)conn->ctx;
+    if (!ctx || !ctx->connected) return EAI_ERR_CONNECT;
+
     struct can_frame frame;
     memset(&frame, 0, sizeof(frame));
-    frame.can_id = (uint32_t)strtoul(can_id, NULL, 0);
+    frame.can_id = id;
     frame.can_dlc = (uint8_t)data_len;
-    memcpy(frame.data, data, data_len);
+    if (data_len > 0) memcpy(frame.data, data, data_len);
 
     int nbytes = write(ctx->sock, &frame, sizeof(frame));
     if (nbytes != sizeof(frame)) {
@@ -178,11 +229,13 @@ static eai_status_t can_write(eai_fw_connector_t *conn, const char *can_id,
     }
 
     EAI_LOG_INFO(LOG_MOD, "write CAN id=0x%03X dlc=%d", frame.can_id, frame.can_dlc);
-#else
-    EAI_LOG_INFO(LOG_MOD, "write CAN id=%s data_len=%zu (loopback)", can_id, data_len);
-#endif
-
     return EAI_OK;
+#else
+    /* No SocketCAN: nothing is sent, so do not report success. */
+    (void)conn; (void)can_id; (void)data; (void)data_len;
+    EAI_LOG_WARN(LOG_MOD, "CAN write unsupported: SocketCAN not available on this platform");
+    return EAI_ERR_UNSUPPORTED;
+#endif
 }
 
 const eai_connector_ops_t eai_connector_can_ops = {
