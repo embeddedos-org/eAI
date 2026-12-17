@@ -81,6 +81,18 @@ eai_status_t eai_fw_adaptive_run_training_cycle(eai_fw_adaptive_t *adaptive)
 {
     if (!adaptive) return EAI_ERR_INVALID;
     if (!adaptive->runtime) return EAI_ERR_INVALID;
+
+    /* The orchestrator's LEARN step calls this directly, without
+     * eai_fw_adaptive_should_train(), so enforce the same gates here. */
+    if (!adaptive->config.enable_learning) {
+        EAI_LOG_WARN(LOG_MOD, "training refused: learning disabled in config");
+        return EAI_ERR_PERMISSION;
+    }
+    if (adaptive->policy && !adaptive->policy->allow_on_device_learning) {
+        EAI_LOG_WARN(LOG_MOD, "training refused: on-device learning denied by policy");
+        return EAI_ERR_PERMISSION;
+    }
+
     if (!adaptive->training || adaptive->training->count == 0) {
         EAI_LOG_DEBUG(LOG_MOD, "no training samples, skipping cycle");
         return EAI_OK;
@@ -109,6 +121,7 @@ eai_status_t eai_fw_adaptive_run_training_cycle(eai_fw_adaptive_t *adaptive)
     EAI_LOG_INFO(LOG_MOD, "training cycle: %d samples, max %u steps", n, max_steps);
 
     uint32_t steps = 0;
+    eai_status_t rc = EAI_OK;
     for (int i = 0; i < n && steps < max_steps; i++, steps++) {
         eai_training_input_t in = {
             .input_text = samples[i].input_text,
@@ -121,13 +134,15 @@ eai_status_t eai_fw_adaptive_run_training_cycle(eai_fw_adaptive_t *adaptive)
         eai_status_t s = adaptive->runtime->ops->train_step(adaptive->runtime, &in, &out);
         if (s != EAI_OK) {
             EAI_LOG_WARN(LOG_MOD, "train_step failed at step %u: %s", steps, eai_status_str(s));
+            rc = s;
             break;
         }
         adaptive->last_loss = out.loss;
     }
 
-    adaptive->cycles_run++;
     free(samples);
+    if (rc != EAI_OK) return rc;
+    adaptive->cycles_run++;
 
     EAI_LOG_INFO(LOG_MOD, "training cycle %u complete: %u steps, loss=%.4f",
                  adaptive->cycles_run, steps, adaptive->last_loss);
