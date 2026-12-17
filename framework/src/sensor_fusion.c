@@ -146,7 +146,10 @@ static float fuse_kalman(eai_fusion_group_t *g) {
     return k->estimate;
 }
 
-static float fuse_vote(eai_fusion_group_t *g, bool require_unanimous) {
+/* Writes the voted value to *out. Returns false, leaving *out untouched,
+ * when require_unanimous is set and the sources disagree: there is no
+ * value they all vote for. */
+static bool fuse_vote(eai_fusion_group_t *g, bool require_unanimous, float *out) {
     float values[EAI_FUSION_MAX_SOURCES];
     int count = 0;
 
@@ -155,7 +158,10 @@ static float fuse_vote(eai_fusion_group_t *g, bool require_unanimous) {
             values[count++] = g->sources[i].last_value;
         }
     }
-    if (count == 0) return 0.0f;
+    if (count == 0) {
+        *out = 0.0f;
+        return true;
+    }
 
     /* Simple majority: find value closest to median */
     for (int i = 0; i < count - 1; i++) {
@@ -172,11 +178,12 @@ static float fuse_vote(eai_fusion_group_t *g, bool require_unanimous) {
         float range = values[count - 1] - values[0];
         float mean = (values[0] + values[count - 1]) / 2.0f;
         if (range > fabsf(mean) * 0.1f) {
-            return 0.0f;
+            return false;
         }
     }
 
-    return values[count / 2];
+    *out = values[count / 2];
+    return true;
 }
 
 eai_status_t eai_fw_fusion_fuse(eai_fw_sensor_fusion_t *sf, const char *group) {
@@ -201,10 +208,15 @@ eai_status_t eai_fw_fusion_fuse(eai_fw_sensor_fusion_t *sf, const char *group) {
             g->fused_value = fuse_kalman(g);
             break;
         case EAI_FUSION_VOTE_MAJORITY:
-            g->fused_value = fuse_vote(g, false);
+            fuse_vote(g, false, &g->fused_value);
             break;
         case EAI_FUSION_VOTE_UNANIMOUS:
-            g->fused_value = fuse_vote(g, true);
+            if (!fuse_vote(g, true, &g->fused_value)) {
+                /* Disagreement is not a fused reading. Keep the previous
+                 * value, as the no-data path does, and say so. */
+                g->confidence = 0.0f;
+                return EAI_ERR_RUNTIME;
+            }
             break;
         case EAI_FUSION_MAX_VALUE: {
             float max = -1e30f;

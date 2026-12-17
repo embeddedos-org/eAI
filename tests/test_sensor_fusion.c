@@ -80,6 +80,35 @@ static int test_no_reported_source_is_not_fused(void)
     return 0;
 }
 
+static int test_unanimous_vote_reports_disagreement(void)
+{
+    eai_fw_sensor_fusion_t sf;
+    float value = 0.0f, confidence = 0.0f;
+
+    CHECK(eai_fw_fusion_init(&sf) == EAI_OK, "init");
+    CHECK(eai_fw_fusion_create_group(&sf, "temp", EAI_FUSION_VOTE_UNANIMOUS) == EAI_OK, "group");
+    CHECK(eai_fw_fusion_add_source(&sf, "temp", "a", 1.0f) == EAI_OK, "source a");
+    CHECK(eai_fw_fusion_add_source(&sf, "temp", "b", 1.0f) == EAI_OK, "source b");
+
+    /* Agreeing sources fuse normally. */
+    CHECK(eai_fw_fusion_update_source(&sf, "temp", "a", 20.0f) == EAI_OK, "update a");
+    CHECK(eai_fw_fusion_update_source(&sf, "temp", "b", 20.5f) == EAI_OK, "update b");
+    CHECK(eai_fw_fusion_fuse(&sf, "temp") == EAI_OK, "agreeing sources fuse");
+    eai_fw_fusion_get(&sf, "temp", &value, &confidence);
+    CHECK(fabsf(value - 20.5f) < 1e-4f, "agreed value is reported");
+    CHECK(fabsf(confidence - 1.0f) < 1e-4f, "full confidence when all agree");
+
+    /* Disagreeing sources must not look like a confident reading of 0. */
+    CHECK(eai_fw_fusion_update_source(&sf, "temp", "b", 80.0f) == EAI_OK, "update b");
+    CHECK(eai_fw_fusion_fuse(&sf, "temp") == EAI_ERR_RUNTIME,
+          "disagreement is reported as an error");
+    eai_fw_fusion_get(&sf, "temp", &value, &confidence);
+    printf("  unanimous:    value=%.2f confidence=%.2f\n", value, confidence);
+    CHECK(confidence == 0.0f, "confidence is 0 on disagreement");
+    CHECK(fabsf(value - 20.5f) < 1e-4f, "last agreed value is not overwritten with 0");
+    return 0;
+}
+
 int main(void)
 {
     int failed = 0;
@@ -88,6 +117,7 @@ int main(void)
     failed |= test_weighted_avg_ignores_unreported_source();
     failed |= test_min_value_ignores_unreported_source();
     failed |= test_no_reported_source_is_not_fused();
+    failed |= test_unanimous_vote_reports_disagreement();
 
     printf("=== Results: %d/%d checks passed ===\n", tests_passed, tests_run);
     return failed ? 1 : 0;
