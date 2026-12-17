@@ -100,6 +100,16 @@ eai_status_t eai_gguf_load(const char *path, gguf_context_t *ctx)
     EAI_LOG_INFO(LOG_MOD, "GGUF v%u: %lu KV pairs, %lu tensors",
                  ctx->version, (unsigned long)ctx->n_kv, (unsigned long)ctx->n_tensors);
 
+    /* Counts at or above the loader's limit cannot be read. Skipping the
+     * section left n_kv/n_tensors set with NULL arrays (and the file
+     * position wrong for the following section), yet returned EAI_OK. */
+    if (ctx->n_kv >= 100000 || ctx->n_tensors >= 100000) {
+        EAI_LOG_ERROR(LOG_MOD, "GGUF counts exceed loader limit (100000)");
+        fclose(fp);
+        eai_gguf_free(ctx);
+        return EAI_ERR_FORMAT;
+    }
+
     /* Read KV pairs */
     if (ctx->n_kv > 0 && ctx->n_kv < 100000) {
         ctx->kv = (gguf_kv_t *)calloc((size_t)ctx->n_kv, sizeof(gguf_kv_t));
@@ -241,6 +251,7 @@ int eai_gguf_get_int(const gguf_context_t *ctx, const char *key, int default_val
 eai_status_t eai_gguf_get_tensor(const gguf_context_t *ctx, const char *name, eai_tensor_t *tensor)
 {
     if (!ctx || !name || !tensor) return EAI_ERR_INVALID;
+    if (!ctx->tensors) return EAI_ERR_NOT_FOUND;
 
     for (uint64_t i = 0; i < ctx->n_tensors; i++) {
         if (ctx->tensors[i].name && strcmp(ctx->tensors[i].name, name) == 0) {

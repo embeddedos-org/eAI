@@ -233,6 +233,58 @@ static void test_gguf_get_tensor_null_params(void)
     PASS();
 }
 
+/* Helper: write a bare GGUF header with the given counts and no sections. */
+static int write_gguf_header(const char *path, uint64_t n_tensors, uint64_t n_kv)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return 0;
+    uint32_t magic = 0x46554747;
+    uint32_t version = 3;
+    fwrite(&magic, 4, 1, fp);
+    fwrite(&version, 4, 1, fp);
+    fwrite(&n_tensors, 8, 1, fp);
+    fwrite(&n_kv, 8, 1, fp);
+    fclose(fp);
+    return 1;
+}
+
+/* Counts over the loader limit used to be skipped while load returned
+ * EAI_OK with n_tensors set and tensors == NULL; get_tensor then
+ * dereferenced NULL. */
+static void test_gguf_load_rejects_counts_over_limit(void)
+{
+    TEST(gguf_load_rejects_counts_over_limit);
+    const char *path = "test_gguf_over_limit.gguf";
+    gguf_context_t ctx;
+    eai_tensor_t tensor;
+
+    if (!write_gguf_header(path, 100000, 0)) { FAIL("cannot create file"); return; }
+    if (eai_gguf_load(path, &ctx) != EAI_ERR_FORMAT) {
+        FAIL("n_tensors over limit accepted"); remove(path); return;
+    }
+    if (ctx.n_tensors != 0 || ctx.tensors != NULL) {
+        FAIL("ctx not cleared after rejected load"); remove(path); return;
+    }
+    if (eai_gguf_get_tensor(&ctx, "w", &tensor) != EAI_ERR_NOT_FOUND) {
+        FAIL("get_tensor on rejected ctx"); remove(path); return;
+    }
+
+    if (!write_gguf_header(path, 0, 100000)) { FAIL("cannot create file"); return; }
+    if (eai_gguf_load(path, &ctx) != EAI_ERR_FORMAT) {
+        FAIL("n_kv over limit accepted"); remove(path); return;
+    }
+    remove(path);
+
+    /* get_tensor must not dereference a NULL tensors array even when a
+     * caller-built ctx carries a non-zero count. */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.n_tensors = 5;
+    if (eai_gguf_get_tensor(&ctx, "w", &tensor) != EAI_ERR_NOT_FOUND) {
+        FAIL("get_tensor with NULL tensors did not return NOT_FOUND"); return;
+    }
+    PASS();
+}
+
 static void test_gguf_free_null(void)
 {
     TEST(gguf_free_null);
@@ -401,6 +453,7 @@ int main(void)
     test_gguf_get_int_default();
     test_gguf_get_tensor_nonexistent();
     test_gguf_get_tensor_null_params();
+    test_gguf_load_rejects_counts_over_limit();
     test_gguf_free_null();
     test_gguf_free_double();
     test_onnx_load_null_path();
