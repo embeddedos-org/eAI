@@ -33,6 +33,10 @@ static eai_status_t win_file_open(eai_file_t *file, const char *path, int flags)
 
 static eai_status_t win_file_read(eai_file_t file, void *buf, size_t size, size_t *bytes_read)
 {
+    if (bytes_read) *bytes_read = 0;
+    if (!file || (!buf && size > 0)) return EAI_ERR_INVALID;
+    /* fread returns 0 without setting EOF for a zero-length request. */
+    if (size == 0) return EAI_OK;
     size_t n = fread(buf, 1, size, (FILE *)file);
     if (bytes_read) *bytes_read = n;
     return (n > 0 || feof((FILE *)file)) ? EAI_OK : EAI_ERR_IO;

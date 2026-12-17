@@ -31,6 +31,7 @@ static void *thread_trampoline(void *ctx)
 
 static eai_status_t posix_thread_create(eai_thread_t *thread, eai_thread_fn_t fn, void *arg)
 {
+    if (!thread || !fn) return EAI_ERR_INVALID;
     thread_trampoline_t *t = (thread_trampoline_t *)malloc(sizeof(*t));
     if (!t) return EAI_ERR_NOMEM;
     t->fn = fn;
