@@ -26,11 +26,15 @@ static void android_hal_shutdown(eai_platform_t *plat)
 
 static eai_status_t android_hal_get_device_info(eai_platform_t *plat, char *buf, size_t buf_size)
 {
-    char model[128] = "unknown";
-    char version[32] = "?";
+    /* __system_property_get writes up to PROP_VALUE_MAX bytes and stores ""
+     * (returning 0) when the property is absent. */
+    char model[PROP_VALUE_MAX];
+    char version[PROP_VALUE_MAX];
 
-    __system_property_get("ro.product.model", model);
-    __system_property_get("ro.build.version.release", version);
+    if (__system_property_get("ro.product.model", model) <= 0)
+        snprintf(model, sizeof(model), "unknown");
+    if (__system_property_get("ro.build.version.release", version) <= 0)
+        snprintf(version, sizeof(version), "?");
 
     snprintf(buf, buf_size, "Android %s (%s)", version, model);
     return EAI_OK;
