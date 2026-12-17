@@ -545,6 +545,94 @@ static void test_sec_verify_model_empty_hash_fails_closed(void)
     PASS();
 }
 
+/* verify_model must hash the file: a non-empty expected hash alone is not
+ * proof of integrity. SHA-256("abc") is the FIPS 180-2 test vector. */
+#define SHA256_ABC "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+#define SHA256_ABC_UPPER "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+
+static void test_sec_verify_model_checks_file_hash(void)
+{
+    TEST(sec_verify_model_checks_file_hash);
+    const char *path = "test_min_verify_model.bin";
+    const char *fail_msg = NULL;
+    eai_min_security_lite_t sec;
+    eai_min_sec_init(&sec, NULL);
+
+    FILE *f = fopen(path, "wb");
+    if (!f) { FAIL("cannot create test model file"); return; }
+    fwrite("abc", 1, 3, f);
+    fclose(f);
+
+    /* An earlier audit entry must survive verification (ring head, not [0]). */
+    eai_min_sec_audit(&sec, EAI_AUDIT_AGENT_START, "first entry");
+
+    if (eai_min_sec_verify_model(&sec, "test_min_no_such_model.bin", SHA256_ABC)
+            != EAI_ERR_NOT_FOUND || sec.model_verified) {
+        fail_msg = "nonexistent model file verified"; goto cleanup;
+    }
+    if (eai_min_sec_verify_model(&sec, path,
+            "0000000000000000000000000000000000000000000000000000000000000000")
+            != EAI_ERR_PERMISSION || sec.model_verified) {
+        fail_msg = "wrong hash verified"; goto cleanup;
+    }
+    if (eai_min_sec_verify_model(&sec, path, SHA256_ABC "00") != EAI_ERR_PERMISSION) {
+        fail_msg = "hash with trailing characters verified"; goto cleanup;
+    }
+    if (eai_min_sec_verify_model(&sec, path, SHA256_ABC) != EAI_OK || !sec.model_verified) {
+        fail_msg = "correct lowercase hash rejected"; goto cleanup;
+    }
+    sec.model_verified = false;
+    if (eai_min_sec_verify_model(&sec, path, SHA256_ABC_UPPER) != EAI_OK ||
+        !sec.model_verified) {
+        fail_msg = "correct uppercase hash rejected"; goto cleanup;
+    }
+    if (strcmp(sec.audit_log[0].message, "first entry") != 0) {
+        fail_msg = "verify_model overwrote audit_log[0]"; goto cleanup;
+    }
+    if (sec.audit_count != 6 ||
+        strcmp(sec.audit_log[(sec.audit_head - 1) % EAI_AUDIT_MAX_ENTRIES].message,
+               "model integrity verified") != 0) {
+        fail_msg = "verification not recorded through the audit ring"; goto cleanup;
+    }
+
+cleanup:
+    remove(path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
+/* update_verify shares the SHA-256 file hasher with verify_model. */
+static void test_update_verify_hashes_file(void)
+{
+    TEST(update_verify_hashes_file);
+    const char *path = "test_min_update_verify.bin";
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+    eai_min_update_init(&upd);
+
+    FILE *f = fopen(path, "wb");
+    if (!f) { FAIL("cannot create test update file"); return; }
+    fwrite("abc", 1, 3, f);
+    fclose(f);
+
+    if (eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, path, SHA256_ABC) != EAI_OK ||
+        eai_min_update_verify(&upd) != EAI_OK ||
+        strcmp(upd.computed_hash, SHA256_ABC) != 0) {
+        fail_msg = "update_verify rejected the correct SHA-256"; goto cleanup;
+    }
+    upd.state = EAI_UPDATE_IDLE;
+    if (eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, "test_min_no_such_update.bin",
+                               SHA256_ABC) != EAI_OK ||
+        eai_min_update_verify(&upd) != EAI_ERR_NOT_FOUND) {
+        fail_msg = "update_verify accepted a missing file"; goto cleanup;
+    }
+
+cleanup:
+    remove(path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
 static void test_sec_verify_boot_passes_when_untraced(void)
 {
     TEST(sec_verify_boot_passes_when_untraced);
@@ -939,6 +1027,8 @@ int main(void)
     test_agent_unknown_tool_failure_reaches_model();
     test_sec_verify_model_no_hash_fails_closed();
     test_sec_verify_model_empty_hash_fails_closed();
+    test_sec_verify_model_checks_file_hash();
+    test_update_verify_hashes_file();
     test_sec_verify_boot_passes_when_untraced();
 #ifdef __linux__
     test_sec_verify_boot_traced_fails_closed();

@@ -57,7 +57,10 @@ eai_status_t eai_min_sec_init(eai_min_security_lite_t *sec, eai_security_ctx_t *
  * tampering is detected or the boot chain cannot be verified, and
  * EAI_ERR_NOT_IMPLEMENTED on platforms with no verification backend.
  * verify_model returns EAI_ERR_PERMISSION when no expected hash is
- * supplied, so an unverified model is never loaded. */
+ * supplied, so an unverified model is never loaded. Otherwise it hashes
+ * model_path with SHA-256 and compares the digest to expected_hash (64
+ * hex characters, case-insensitive): EAI_ERR_NOT_FOUND if the file cannot
+ * be opened, EAI_ERR_PERMISSION on mismatch. */
 eai_status_t eai_min_sec_verify_boot(eai_min_security_lite_t *sec);
 eai_status_t eai_min_sec_verify_model(eai_min_security_lite_t *sec,
                                        const char *model_path, const char *expected_hash);

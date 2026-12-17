@@ -4,6 +4,7 @@
 
 #include "eai_min/update.h"
 #include "eai/log.h"
+#include "sha256_file.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -78,25 +79,14 @@ eai_status_t eai_min_update_prepare(eai_min_update_t *upd, eai_update_type_t typ
     return EAI_OK;
 }
 
-eai_status_t eai_min_update_verify(eai_min_update_t *upd) {
-    if (!upd) return EAI_ERR_INVALID;
+/* Shared with security_lite.c (declared in sha256_file.h). */
+eai_status_t eai_min_sha256_file_hex(const char *path,
+                                     char out_hex[EAI_MIN_SHA256_HEX_LEN + 1]) {
+    if (!path || !out_hex) return EAI_ERR_INVALID;
 
-    upd->state = EAI_UPDATE_VERIFYING;
-    EAI_LOG_INFO(MOD, "verifying update: %s", upd->pending_path);
-
-    if (strlen(upd->expected_hash) == 0) {
-        EAI_LOG_ERROR(MOD, "no hash provided, verification failed (mandatory)");
-        upd->state = EAI_UPDATE_FAILED;
-        return EAI_ERR_SIGNATURE;
-    }
-
-    /* Compute SHA-256 hash of the update file for verification */
-    FILE *f = fopen(upd->pending_path, "rb");
-    if (!f) {
-        EAI_LOG_ERROR(MOD, "cannot open update file: %s", upd->pending_path);
-        upd->state = EAI_UPDATE_FAILED;
-        return EAI_ERR_NOT_FOUND;
-    }
+    /* Compute SHA-256 hash of the file */
+    FILE *f = fopen(path, "rb");
+    if (!f) return EAI_ERR_NOT_FOUND;
 
     /* Simple SHA-256 computation using incremental hashing.
      * We compute a hex digest string for comparison with expected_hash. */
@@ -211,7 +201,28 @@ eai_status_t eai_min_update_verify(eai_min_update_t *upd) {
 
     /* Convert to hex string */
     for (int i = 0; i < 8; i++) {
-        snprintf(&upd->computed_hash[i*8], 9, "%08x", hash[i]);
+        snprintf(&out_hex[i*8], 9, "%08x", hash[i]);
+    }
+    return EAI_OK;
+}
+
+eai_status_t eai_min_update_verify(eai_min_update_t *upd) {
+    if (!upd) return EAI_ERR_INVALID;
+
+    upd->state = EAI_UPDATE_VERIFYING;
+    EAI_LOG_INFO(MOD, "verifying update: %s", upd->pending_path);
+
+    if (strlen(upd->expected_hash) == 0) {
+        EAI_LOG_ERROR(MOD, "no hash provided, verification failed (mandatory)");
+        upd->state = EAI_UPDATE_FAILED;
+        return EAI_ERR_SIGNATURE;
+    }
+
+    /* Compute SHA-256 hash of the update file for verification */
+    if (eai_min_sha256_file_hex(upd->pending_path, upd->computed_hash) != EAI_OK) {
+        EAI_LOG_ERROR(MOD, "cannot open update file: %s", upd->pending_path);
+        upd->state = EAI_UPDATE_FAILED;
+        return EAI_ERR_NOT_FOUND;
     }
 
     if (strcmp(upd->expected_hash, upd->computed_hash) == 0) {
