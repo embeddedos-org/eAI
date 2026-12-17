@@ -153,6 +153,69 @@ static void test_fed_aggregate_skips_removed_participant(void)
     PASS();
 }
 
+static void test_fed_aggregate_sample_total_does_not_wrap(void)
+{
+    TEST(fed_aggregate_sample_total_does_not_wrap);
+    eai_fw_federated_t fed;
+    eai_fw_fed_init(&fed, EAI_FED_COORDINATOR, NULL);
+    eai_fw_fed_add_participant(&fed, "dev-a");
+    eai_fw_fed_add_participant(&fed, "dev-b");
+    if (eai_fw_fed_start_round(&fed) != EAI_OK) { FAIL("round did not start"); return; }
+
+    /* 2 * 2^31 wraps a uint32_t total to exactly 0. */
+    eai_fw_fed_submit_update(&fed, "dev-a", 0.2f, 0x80000000u);
+    eai_fw_fed_submit_update(&fed, "dev-b", 0.4f, 0x80000000u);
+    if (eai_fw_fed_aggregate(&fed) != EAI_OK) { FAIL("aggregate rejected valid updates"); return; }
+    if (fed.global_loss < 0.299f || fed.global_loss > 0.301f) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "global_loss %.4f, expected 0.3000", fed.global_loss);
+        FAIL(msg);
+        return;
+    }
+    PASS();
+}
+
+static void test_fed_removed_participant_can_rejoin(void)
+{
+    TEST(fed_removed_participant_can_rejoin);
+    eai_fw_federated_t fed;
+    eai_fw_fed_init(&fed, EAI_FED_COORDINATOR, NULL);
+    eai_fw_fed_add_participant(&fed, "dev-a");
+    eai_fw_fed_add_participant(&fed, "dev-b");
+    if (eai_fw_fed_start_round(&fed) != EAI_OK) { FAIL("round 1 did not start"); return; }
+    eai_fw_fed_submit_update(&fed, "dev-b", 5.0f, 100);
+
+    eai_fw_fed_remove_participant(&fed, "dev-b");
+    if (eai_fw_fed_add_participant(&fed, "dev-a") != EAI_ERR_INVALID) {
+        FAIL("active duplicate must still be rejected"); return;
+    }
+    if (eai_fw_fed_add_participant(&fed, "dev-b") != EAI_OK) {
+        FAIL("removed participant could not rejoin"); return;
+    }
+    if (fed.participant_count != 2) { FAIL("rejoin used a new slot"); return; }
+    if (fed.participants[1].submitted) { FAIL("rejoin kept a stale submission"); return; }
+    if (eai_fw_fed_start_round(&fed) != EAI_OK) { FAIL("round 2 did not start"); return; }
+
+    /* A full table frees a slot when a participant leaves. */
+    eai_fw_fed_init(&fed, EAI_FED_COORDINATOR, NULL);
+    char id[16];
+    for (int i = 0; i < EAI_FED_MAX_PARTICIPANTS; i++) {
+        snprintf(id, sizeof(id), "dev-%d", i);
+        if (eai_fw_fed_add_participant(&fed, id) != EAI_OK) { FAIL("fill failed"); return; }
+    }
+    if (eai_fw_fed_add_participant(&fed, "dev-new") != EAI_ERR_NOMEM) {
+        FAIL("full table must report NOMEM"); return;
+    }
+    eai_fw_fed_remove_participant(&fed, "dev-5");
+    if (eai_fw_fed_add_participant(&fed, "dev-new") != EAI_OK) {
+        FAIL("slot of removed participant was not reused"); return;
+    }
+    if (strcmp(fed.participants[5].device_id, "dev-new") != 0 || !fed.participants[5].active) {
+        FAIL("new participant not in the freed slot"); return;
+    }
+    PASS();
+}
+
 /* eai_fw_memory_t holds 1024 entries (~2.2 MB): keep it off the stack. */
 static eai_fw_memory_t g_mem;
 static eai_fw_memory_t g_mem_reloaded;
@@ -1985,6 +2048,8 @@ int main(void)
     test_observability_long_span_name();
     test_observability_short_names_stay_distinct();
     test_fed_aggregate_skips_removed_participant();
+    test_fed_aggregate_sample_total_does_not_wrap();
+    test_fed_removed_participant_can_rejoin();
     test_fw_mem_update_to_no_ttl_is_saved();
     test_fw_mem_update_to_ttl_is_not_saved();
     test_fw_mem_long_namespace_and_key();

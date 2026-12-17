@@ -49,21 +49,34 @@ eai_status_t eai_fw_fed_set_runtime(eai_fw_federated_t *fed, eai_runtime_t *rt) 
 
 eai_status_t eai_fw_fed_add_participant(eai_fw_federated_t *fed, const char *device_id) {
     if (!fed || !device_id) return EAI_ERR_INVALID;
-    if (fed->participant_count >= EAI_FED_MAX_PARTICIPANTS) return EAI_ERR_NOMEM;
 
+    /* Removal only marks a slot inactive. A removed device that rejoins
+     * takes its old slot back; a new device may take any free slot. */
+    eai_fed_participant_t *p = NULL;
     for (int i = 0; i < fed->participant_count; i++) {
         if (strcmp(fed->participants[i].device_id, device_id) == 0) {
-            EAI_LOG_WARN(MOD, "participant '%s' already registered", device_id);
-            return EAI_ERR_INVALID;
+            if (fed->participants[i].active) {
+                EAI_LOG_WARN(MOD, "participant '%s' already registered", device_id);
+                return EAI_ERR_INVALID;
+            }
+            p = &fed->participants[i];
+            break;
         }
     }
+    if (!p && fed->participant_count < EAI_FED_MAX_PARTICIPANTS) {
+        p = &fed->participants[fed->participant_count++];
+    }
+    for (int i = 0; !p && i < fed->participant_count; i++) {
+        if (!fed->participants[i].active) p = &fed->participants[i];
+    }
+    if (!p) return EAI_ERR_NOMEM;
 
-    eai_fed_participant_t *p = &fed->participants[fed->participant_count];
+    /* Fresh state: a rejoining device must not bring back a stale
+     * submission from before it was removed. */
     memset(p, 0, sizeof(*p));
     strncpy(p->device_id, device_id, EAI_FED_DEVICE_ID_MAX - 1);
     p->device_id[EAI_FED_DEVICE_ID_MAX - 1] = '\0';
     p->active = true;
-    fed->participant_count++;
 
     EAI_LOG_INFO(MOD, "added participant: %s (total: %d)", device_id, fed->participant_count);
     return EAI_OK;
@@ -135,15 +148,18 @@ eai_status_t eai_fw_fed_aggregate(eai_fw_federated_t *fed) {
 
     fed->state = EAI_FED_AGGREGATING;
 
-    float total_loss = 0.0f;
-    uint32_t total_samples = 0;
+    /* Sample counts are reported by participants; summing up to 32 of them
+     * in uint32_t can wrap (to 0, or to a small wrong divisor). */
+    double total_loss = 0.0;
+    uint64_t total_samples = 0;
     int submitted = 0;
 
     for (int i = 0; i < fed->participant_count; i++) {
         /* A removed participant keeps its last submission; it is not part
          * of this round, so its update must not be averaged in. */
         if (fed->participants[i].active && fed->participants[i].submitted) {
-            total_loss += fed->participants[i].local_loss * fed->participants[i].samples_trained;
+            total_loss += (double)fed->participants[i].local_loss *
+                          fed->participants[i].samples_trained;
             total_samples += fed->participants[i].samples_trained;
             submitted++;
         }
@@ -155,7 +171,7 @@ eai_status_t eai_fw_fed_aggregate(eai_fw_federated_t *fed) {
         return EAI_ERR_INVALID;
     }
 
-    fed->global_loss = total_loss / (float)total_samples;
+    fed->global_loss = (float)(total_loss / (double)total_samples);
 
     if (fed->config.privacy.enabled) {
         fed->cumulative_epsilon += fed->config.privacy.epsilon;
@@ -164,8 +180,9 @@ eai_status_t eai_fw_fed_aggregate(eai_fw_federated_t *fed) {
     }
 
     fed->state = EAI_FED_COMPLETE;
-    EAI_LOG_INFO(MOD, "round %u aggregated: global_loss=%.4f (%d participants, %u samples)",
-                 fed->current_round, fed->global_loss, submitted, total_samples);
+    EAI_LOG_INFO(MOD, "round %u aggregated: global_loss=%.4f (%d participants, %llu samples)",
+                 fed->current_round, fed->global_loss, submitted,
+                 (unsigned long long)total_samples);
     return EAI_OK;
 }
 
