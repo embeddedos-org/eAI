@@ -10,10 +10,13 @@
 
 #define LOG_MOD "plat-container"
 
-/* cgroup v1 reports "no limit" as LONG_MAX rounded down to the page size
- * (9223372036854771712 with 4 KiB pages). Anything at or above INT64_MAX
- * rounded down to 64 KiB covers 4/16/64 KiB page kernels and is treated as
- * unlimited rather than as an ~8 EiB container. */
+/* cgroup v1 reports "no limit" as its page-counter maximum. On 64-bit
+ * kernels that is LONG_MAX rounded down to the page size
+ * (9223372036854771712 with 4 KiB pages); anything at or above INT64_MAX
+ * rounded down to 64 KiB covers 4/16/64 KiB page kernels. On 32-bit kernels
+ * it is LONG_MAX pages (~8 TiB with 4 KiB pages), far below that sentinel,
+ * so a limit at or above the host's physical RAM is also treated as
+ * unlimited (see cgroup_v1_unlimited). */
 #define CGROUP_V1_UNLIMITED_MIN 0x7FFFFFFFFFFF0000ULL
 
 #if !defined(_WIN32)
@@ -79,6 +82,24 @@ static eai_status_t container_write_gpio(eai_platform_t *plat, int pin, int valu
     return EAI_ERR_UNSUPPORTED;
 }
 
+/* True when a cgroup v1 memory limit means "no limit": the 64-bit sentinel,
+ * or (covering 32-bit kernels' ~8 TiB sentinel) any limit at or above the
+ * host's physical RAM, which could never be enforced anyway. */
+static int cgroup_v1_unlimited(uint64_t limit)
+{
+    if (limit >= CGROUP_V1_UNLIMITED_MIN) return 1;
+#ifdef __linux__
+    {
+        struct sysinfo si;
+        if (sysinfo(&si) == 0) {
+            uint64_t host = (uint64_t)si.totalram * si.mem_unit;
+            if (host > 0 && limit >= host) return 1;
+        }
+    }
+#endif
+    return 0;
+}
+
 static eai_status_t container_get_memory_info(eai_platform_t *plat,
                                                uint64_t *total, uint64_t *available)
 {
@@ -123,7 +144,7 @@ static eai_status_t container_get_memory_info(eai_platform_t *plat,
         if (!parsed) return EAI_ERR_IO;
 
         /* No cgroup limit: fall through and report the host's memory. */
-        if (limit < CGROUP_V1_UNLIMITED_MIN) {
+        if (!cgroup_v1_unlimited(limit)) {
             uint64_t used = 0;
             fp = fopen("/sys/fs/cgroup/memory/memory.usage_in_bytes", "r");
             if (!fp) return EAI_ERR_IO;
