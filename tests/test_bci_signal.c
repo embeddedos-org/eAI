@@ -259,6 +259,37 @@ static void test_signal_and_preprocess_guards(void)
     PASS();
 }
 
+#ifdef EAI_EIPC_ENABLED
+// payload_len is a uint16_t built from count * sizeof(sample). count = -1
+// wrapped to ~64 KB and sent that much from past the caller's buffer; a
+// count too large for uint16_t was silently truncated. Both must be refused,
+// whether or not the link is up.
+static void test_eipc_stream_signal_rejects_bad_count(void)
+{
+    TEST(eipc_stream_signal_rejects_bad_count);
+    eai_bci_eipc_t eipc;
+    memset(&eipc, 0, sizeof(eipc));
+    eipc.socket_fd = -1;
+    eipc.connected = false;
+
+    eai_bci_sample_t samples[2];
+    memset(samples, 0, sizeof(samples));
+    int too_many = (int)(UINT16_MAX / sizeof(eai_bci_sample_t)) + 1;
+
+    if (eai_bci_eipc_stream_signal(&eipc, samples, 0) != EAI_ERR_INVALID ||
+        eai_bci_eipc_stream_signal(&eipc, samples, -1) != EAI_ERR_INVALID ||
+        eai_bci_eipc_stream_signal(&eipc, samples, too_many) != EAI_ERR_INVALID) {
+        FAIL("invalid sample count accepted");
+        return;
+    }
+    if (eai_bci_eipc_stream_signal(&eipc, samples, 2) != EAI_OK) {
+        FAIL("valid sample count rejected");
+        return;
+    }
+    PASS();
+}
+#endif
+
 int main(void)
 {
     printf("=== EAI BCI Signal Tests ===\n");
@@ -273,6 +304,9 @@ int main(void)
     test_preprocess_sample();
     test_signal_clear();
     test_signal_and_preprocess_guards();
+#ifdef EAI_EIPC_ENABLED
+    test_eipc_stream_signal_rejects_bad_count();
+#endif
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
