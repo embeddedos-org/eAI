@@ -163,6 +163,28 @@ static void test_fs_close_null(void)
     PASS();
 }
 
+static void test_fs_file_read_zero_and_invalid(void)
+{
+    TEST(fs_file_read_zero_and_invalid);
+    eai_file_t file = NULL;
+    eai_status_t st = FS_OPS.file_open(&file, TEST_FILE_PATH, EAI_FILE_READ);
+    if (st != EAI_OK || !file) { FAIL("open for read failed"); return; }
+
+    char buf[4];
+    size_t bytes_read = 99;
+    st = FS_OPS.file_read(file, buf, 0, &bytes_read);
+    if (st != EAI_OK || bytes_read != 0) { FAIL("zero-size read should be OK with 0 bytes"); FS_OPS.file_close(file); return; }
+
+    bytes_read = 99;
+    st = FS_OPS.file_read(file, NULL, sizeof(buf), &bytes_read);
+    if (st != EAI_ERR_INVALID || bytes_read != 0) { FAIL("NULL buf should be EAI_ERR_INVALID"); FS_OPS.file_close(file); return; }
+    FS_OPS.file_close(file);
+
+    st = FS_OPS.file_read(NULL, buf, sizeof(buf), &bytes_read);
+    if (st != EAI_ERR_INVALID) { FAIL("NULL file should be EAI_ERR_INVALID"); return; }
+    PASS();
+}
+
 /* ========== Thread Tests ========== */
 
 static volatile int thread_counter = 0;
@@ -186,6 +208,20 @@ static void test_thread_create_join(void)
     if (st != EAI_OK) { FAIL("thread_join failed"); return; }
 
     if (value != 1) { FAIL("thread did not execute"); return; }
+    PASS();
+}
+
+static void test_thread_create_invalid(void)
+{
+    TEST(thread_create_invalid);
+    int value = 0;
+    eai_thread_t thread = NULL;
+
+    eai_status_t st = THREAD_OPS.thread_create(NULL, thread_increment, &value);
+    if (st != EAI_ERR_INVALID) { FAIL("NULL thread should be EAI_ERR_INVALID"); return; }
+    st = THREAD_OPS.thread_create(&thread, NULL, &value);
+    if (st != EAI_ERR_INVALID) { FAIL("NULL fn should be EAI_ERR_INVALID"); return; }
+    if (thread != NULL) { FAIL("thread handle written on failure"); return; }
     PASS();
 }
 
@@ -427,9 +463,11 @@ int main(void)
     test_fs_file_append();
     test_fs_dir_create();
     test_fs_close_null();
+    test_fs_file_read_zero_and_invalid();
 
     printf("\n--- Threading ---\n");
     test_thread_create_join();
+    test_thread_create_invalid();
     test_mutex_lock_unlock();
     test_semaphore_post_wait();
     test_semaphore_initial_value();

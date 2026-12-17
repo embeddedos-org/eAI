@@ -23,6 +23,7 @@ static DWORD WINAPI win_thread_trampoline(LPVOID ctx)
 
 static eai_status_t win_thread_create(eai_thread_t *thread, eai_thread_fn_t fn, void *arg)
 {
+    if (!thread || !fn) return EAI_ERR_INVALID;
     win_thread_ctx_t *t = (win_thread_ctx_t *)malloc(sizeof(*t));
     if (!t) return EAI_ERR_NOMEM;
     t->fn = fn;
