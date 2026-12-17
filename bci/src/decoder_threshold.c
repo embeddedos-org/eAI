@@ -92,6 +92,11 @@ static eai_status_t threshold_decode(eai_bci_decoder_t *dec, const eai_bci_signa
     if (ctx->num_classes <= 0)
         return EAI_ERR_INVALID;
 
+    /* The primary channel must exist in this signal: band power of a missing
+     * channel is 0, which would still be averaged in and skew the class. */
+    if (ctx->primary_channel < 0 || ctx->primary_channel >= signal->num_channels)
+        return EAI_ERR_INVALID;
+
     if (signal->count < 4)
         return EAI_ERR_BCI_SIGNAL;
 
