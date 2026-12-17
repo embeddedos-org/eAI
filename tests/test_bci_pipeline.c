@@ -273,6 +273,53 @@ static void test_threshold_decoder_isolation_and_validation(void)
     PASS();
 }
 
+// "channel" is accepted at init up to EAI_BCI_MAX_CHANNELS - 1 because the
+// signal's channel count is not known yet. Decoding a signal that lacks that
+// channel used to count a 0-power phantom channel in the average and return a
+// wrong class with EAI_OK; it must be refused instead.
+static void test_threshold_decoder_rejects_missing_channel(void)
+{
+    TEST(threshold_decoder_missing_channel);
+    eai_kv_t params[] = { { "channel", "5" } };
+    eai_bci_decoder_t dec;
+    if (eai_bci_decoder_init(&dec, &eai_bci_decoder_threshold_ops, params, 1) != EAI_OK) {
+        FAIL("threshold init failed");
+        return;
+    }
+
+    eai_bci_signal_t sig;
+    eai_bci_signal_init(&sig, 2, 250);
+    eai_bci_sample_t sample = {0};
+    for (int i = 0; i < 64; i++) {
+        sample.channels[0] = 10.0f;
+        sample.channels[1] = 10.0f;
+        eai_bci_signal_push(&sig, &sample);
+    }
+
+    eai_bci_intent_t intent;
+    eai_status_t st_missing = eai_bci_decoder_decode(&dec, &sig, &intent);
+
+    /* Same decoder on a signal that does have channel 5 still decodes. */
+    eai_bci_signal_t sig6;
+    eai_bci_signal_init(&sig6, 6, 250);
+    for (int i = 0; i < 64; i++) {
+        for (int c = 0; c < 6; c++) sample.channels[c] = 10.0f;
+        eai_bci_signal_push(&sig6, &sample);
+    }
+    eai_status_t st_present = eai_bci_decoder_decode(&dec, &sig6, &intent);
+    eai_bci_decoder_shutdown(&dec);
+
+    if (st_missing != EAI_ERR_INVALID) {
+        FAIL("primary channel beyond signal->num_channels was not rejected");
+        return;
+    }
+    if (st_present != EAI_OK) {
+        FAIL("primary channel within signal->num_channels failed to decode");
+        return;
+    }
+    PASS();
+}
+
 static void test_snn_decoder_isolation_and_validation(void)
 {
     TEST(snn_decoder_isolation);
@@ -457,6 +504,7 @@ int main(void)
     test_pipeline_end_to_end();
     test_threshold_decoder();
     test_threshold_decoder_isolation_and_validation();
+    test_threshold_decoder_rejects_missing_channel();
     test_snn_decoder_isolation_and_validation();
     test_gpio_output_isolation_and_validation();
     test_pipeline_step_rejects_bad_batch_count();
