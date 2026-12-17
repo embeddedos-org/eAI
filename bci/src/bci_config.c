@@ -4,6 +4,9 @@
 
 #include "eai_bci/config.h"
 #include "eai/log.h"
+#include "bci_internal.h"
+#include <limits.h>
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +70,18 @@ static int parse_config_line(const char *line, char *key, size_t key_size,
     return 0;
 }
 
+/* Parse a whole-string float; trailing garbage or an empty value is rejected.
+ * Range checks belong to eai_bci_config_validate. */
+static bool parse_config_float(const char *s, float *out)
+{
+    if (!s || *s == '\0') return false;
+    char *end = NULL;
+    float v = strtof(s, &end);
+    if (!end || end == s || *end != '\0') return false;
+    *out = v;
+    return true;
+}
+
 eai_status_t eai_bci_config_load(eai_bci_config_t *cfg, const char *path)
 {
     if (!cfg || !path) return EAI_ERR_INVALID;
@@ -96,17 +111,23 @@ eai_status_t eai_bci_config_load(eai_bci_config_t *cfg, const char *path)
         } else if (strcmp(key, "output") == 0 || strcmp(key, "output_name") == 0) {
             strncpy(cfg->output_name, value, sizeof(cfg->output_name) - 1);
         } else if (strcmp(key, "channels") == 0 || strcmp(key, "num_channels") == 0) {
-            cfg->num_channels = (uint32_t)atoi(value);
+            /* num_channels is a uint8_t: an unchecked atoi wrapped 260 to 4. */
+            int v = 0;
+            if (!bci_parse_int_range(value, 0, UINT8_MAX, &v)) goto bad_value;
+            cfg->num_channels = (uint8_t)v;
         } else if (strcmp(key, "sample_rate") == 0 || strcmp(key, "sample_rate_hz") == 0) {
-            cfg->sample_rate_hz = (uint32_t)atoi(value);
+            int v = 0;
+            if (!bci_parse_int_range(value, 0, INT_MAX, &v)) goto bad_value;
+            cfg->sample_rate_hz = (uint32_t)v;
         } else if (strcmp(key, "filter_low") == 0 || strcmp(key, "filter_low_hz") == 0) {
-            cfg->filter_low_hz = (float)atof(value);
+            if (!parse_config_float(value, &cfg->filter_low_hz)) goto bad_value;
         } else if (strcmp(key, "filter_high") == 0 || strcmp(key, "filter_high_hz") == 0) {
-            cfg->filter_high_hz = (float)atof(value);
+            if (!parse_config_float(value, &cfg->filter_high_hz)) goto bad_value;
         } else if (strcmp(key, "notch") == 0 || strcmp(key, "notch_hz") == 0) {
-            cfg->notch_hz = (float)atof(value);
+            if (!parse_config_float(value, &cfg->notch_hz)) goto bad_value;
         } else if (strcmp(key, "window_size") == 0 || strcmp(key, "decoder_window_size") == 0) {
-            cfg->decoder_window_size = (uint32_t)atoi(value);
+            if (!bci_parse_int_range(value, 0, INT_MAX, &cfg->decoder_window_size))
+                goto bad_value;
         } else if (strcmp(key, "simulator") == 0 || strcmp(key, "simulator_mode") == 0) {
             cfg->simulator_mode = (strcmp(value, "true") == 0 ||
                                    strcmp(value, "1") == 0 ||
@@ -121,6 +142,12 @@ eai_status_t eai_bci_config_load(eai_bci_config_t *cfg, const char *path)
     fclose(f);
     EAI_LOG_INFO("bci", "BCI config: loaded from '%s' (%d lines parsed)", path, line_num);
     return EAI_OK;
+
+bad_value:
+    fclose(f);
+    EAI_LOG_ERROR("bci", "BCI config: invalid value '%s' for '%s' at line %d",
+                  value, key, line_num);
+    return EAI_ERR_CONFIG;
 }
 
 eai_status_t eai_bci_config_validate(const eai_bci_config_t *cfg)
@@ -133,10 +160,24 @@ eai_status_t eai_bci_config_validate(const eai_bci_config_t *cfg)
     if (cfg->sample_rate_hz == 0 || cfg->sample_rate_hz > 10000)
         return EAI_ERR_CONFIG;
 
-    if (cfg->filter_low_hz >= cfg->filter_high_hz)
+    /* Same constraints eai_bci_preprocess_init enforces. NaN compares false
+     * against everything, so the finiteness checks must come first. */
+    if (!isfinite(cfg->filter_low_hz) || !isfinite(cfg->filter_high_hz) ||
+        !isfinite(cfg->notch_hz))
         return EAI_ERR_CONFIG;
 
-    if (cfg->filter_high_hz > (float)cfg->sample_rate_hz / 2.0f)
+    float nyquist = (float)cfg->sample_rate_hz / 2.0f;
+
+    if (cfg->filter_low_hz <= 0.0f || cfg->filter_low_hz >= cfg->filter_high_hz)
+        return EAI_ERR_CONFIG;
+
+    if (cfg->filter_high_hz >= nyquist)
+        return EAI_ERR_CONFIG;
+
+    if (cfg->notch_hz <= 0.0f || cfg->notch_hz >= nyquist)
+        return EAI_ERR_CONFIG;
+
+    if (cfg->decoder_window_size < 1 || cfg->decoder_window_size > EAI_BCI_RING_SIZE)
         return EAI_ERR_CONFIG;
 
     return EAI_OK;
