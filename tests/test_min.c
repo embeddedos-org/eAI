@@ -2,6 +2,7 @@
 // Copyright (c) 2026 EoS Project
 // ISO/IEC 25000 | ISO/IEC/IEEE 15288:2023
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -172,6 +173,56 @@ static void test_sensor_long_name(void)
     }
     if (eai_sensor_find(&reg, SENSOR_NAME_70) != NULL) {
         FAIL("find of a 70-character name found something"); return;
+    }
+    PASS();
+}
+
+/* NaN passes min/max clamps and threshold comparisons. A NaN sensor reading
+ * must be a fault, not a valid value averaged into the filter; NaN battery
+ * or temperature must not select FULL power or disable throttling. */
+static void test_sensor_power_reject_nonfinite(void)
+{
+    TEST(sensor_power_reject_nonfinite);
+    static eai_sensor_registry_t reg;
+    static float reading = 10.0f;
+    float v = 0.0f;
+    eai_sensor_registry_init(&reg);
+    eai_sensor_register(&reg, "temp", EAI_SENSOR_TEMPERATURE, fixed_sensor_read, &reading);
+
+    if (eai_sensor_read(&reg, "temp", &v) != EAI_OK || v != 10.0f) {
+        FAIL("finite reading failed"); return;
+    }
+    reading = NAN;
+    v = 1.0f;
+    if (eai_sensor_read(&reg, "temp", &v) == EAI_OK) { FAIL("NaN reading returned OK"); return; }
+    eai_sensor_t *s = eai_sensor_find(&reg, "temp");
+    if (!s || s->status != EAI_SENSOR_FAULT) { FAIL("NaN reading not marked as fault"); return; }
+    if (s->filter_count != 1 || v != 1.0f) { FAIL("NaN reading reached filter or caller"); return; }
+    if (eai_sensor_read_filtered(&reg, "temp", &v) != EAI_OK || v != 10.0f) {
+        FAIL("filtered value poisoned by NaN"); return;
+    }
+    reading = INFINITY;
+    if (eai_sensor_read(&reg, "temp", &v) == EAI_OK) { FAIL("infinite reading returned OK"); return; }
+    reading = 20.0f;
+    if (eai_sensor_read(&reg, "temp", &v) != EAI_OK || s->status != EAI_SENSOR_OK) {
+        FAIL("sensor did not recover after a finite reading"); return;
+    }
+
+    eai_min_power_t pwr;
+    eai_min_power_init(&pwr, NULL);
+    if (eai_min_power_set_battery(&pwr, 10.0f, EAI_POWER_BATTERY) != EAI_OK ||
+        eai_min_power_state(&pwr) != EAI_POWER_LOW) {
+        FAIL("10% battery did not select LOW"); return;
+    }
+    if (eai_min_power_set_battery(&pwr, NAN, EAI_POWER_BATTERY) != EAI_ERR_INVALID ||
+        eai_min_power_state(&pwr) != EAI_POWER_LOW || pwr.battery_pct != 10.0f) {
+        FAIL("NaN battery accepted or changed state"); return;
+    }
+    if (eai_min_power_set_cpu_temp(&pwr, NAN) != EAI_ERR_INVALID || pwr.cpu_temp_c != 40.0f) {
+        FAIL("NaN CPU temperature accepted"); return;
+    }
+    if (eai_min_power_set_cpu_temp(&pwr, 90.0f) != EAI_OK || !pwr.throttled) {
+        FAIL("over-limit temperature did not throttle"); return;
     }
     PASS();
 }
@@ -928,6 +979,7 @@ int main(void)
     test_memory_lite_long_key();
     test_obs_lite_long_counter_name();
     test_sensor_long_name();
+    test_sensor_power_reject_nonfinite();
     test_router_mode();
     test_cloud_https_not_downgraded();
     test_load_unparseable_model_falls_back();

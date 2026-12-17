@@ -5,6 +5,7 @@
 #include "eai_min/power.h"
 #include "eai/log.h"
 
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -130,7 +131,9 @@ eai_power_state_t eai_min_power_state(const eai_min_power_t *pwr) {
 
 eai_status_t eai_min_power_set_battery(eai_min_power_t *pwr, float pct,
                                         eai_power_source_t source) {
-    if (!pwr) return EAI_ERR_INVALID;
+    /* NaN passes the clamp below and fails every threshold comparison in
+     * eai_min_power_update(), selecting FULL power with unlimited budget. */
+    if (!pwr || !isfinite(pct)) return EAI_ERR_INVALID;
     pwr->battery_pct = pct < 0.0f ? 0.0f : (pct > 100.0f ? 100.0f : pct);
     pwr->source = source;
     return eai_min_power_update(pwr);
@@ -156,7 +159,9 @@ bool eai_min_power_should_infer(const eai_min_power_t *pwr) {
 }
 
 eai_status_t eai_min_power_set_cpu_temp(eai_min_power_t *pwr, float temp_c) {
-    if (!pwr) return EAI_ERR_INVALID;
+    /* A NaN temperature never compares >= thermal_limit_c, so it would
+     * silently disable thermal throttling. */
+    if (!pwr || !isfinite(temp_c)) return EAI_ERR_INVALID;
     pwr->cpu_temp_c = temp_c;
     return eai_min_power_update(pwr);
 }

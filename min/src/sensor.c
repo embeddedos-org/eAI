@@ -5,6 +5,7 @@
 #include "eai_min/sensor.h"
 #include "eai/log.h"
 
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
@@ -129,6 +130,15 @@ eai_status_t eai_sensor_read(eai_sensor_registry_t *reg, const char *name, float
     }
 
     float calibrated = apply_calibration(&s->calibration, raw);
+    /* NaN fails both clamp comparisons in apply_calibration(), so it was
+     * returned as a valid reading and averaged into the moving-average
+     * filter, poisoning read_filtered() for a whole window. Treat a
+     * non-finite reading as a sensor fault and leave the filter alone. */
+    if (!isfinite(raw) || !isfinite(calibrated)) {
+        s->status = EAI_SENSOR_FAULT;
+        EAI_LOG_WARN(MOD, "sensor '%s' returned a non-finite reading", s->name);
+        return EAI_ERR_IO;
+    }
     s->last_value = calibrated;
     s->last_read_ts = sensor_now_ms();
     s->status = EAI_SENSOR_OK;
