@@ -38,8 +38,12 @@ eai_status_t eai_fw_policy_add_rule(eai_fw_policy_t *policy, const eai_policy_ru
 
 static bool matches(const char *pattern, const char *value)
 {
-    if (!pattern || !value) return false;
+    if (!pattern) return false;
+    /* "*" must also cover an absent value: the orchestrator passes a NULL
+     * target for INFER/LEARN/FEEDBACK steps, and a catch-all DENY rule
+     * that silently skipped them would fail open. */
     if (strcmp(pattern, "*") == 0) return true;
+    if (!value) return false;
     return strcmp(pattern, value) == 0;
 }
 
@@ -56,7 +60,9 @@ eai_policy_action_t eai_fw_policy_check(const eai_fw_policy_t *policy,
             matches(r->resource, resource) &&
             matches(r->operation, operation)) {
             if (r->action == EAI_POLICY_AUDIT) {
-                EAI_LOG_INFO(LOG_MOD, "AUDIT: %s -> %s [%s]", subject, resource, operation);
+                EAI_LOG_INFO(LOG_MOD, "AUDIT: %s -> %s [%s]",
+                             subject ? subject : "(none)", resource ? resource : "(none)",
+                             operation ? operation : "(none)");
             }
             return r->action;
         }

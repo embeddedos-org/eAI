@@ -48,6 +48,37 @@ static void test_policy_check(void)
     PASS();
 }
 
+static void test_policy_wildcard_matches_null_resource(void)
+{
+    TEST(policy_wildcard_matches_null_resource);
+    eai_fw_policy_t pol;
+    eai_fw_policy_init(&pol);
+
+    /* A specific resource pattern must not match an absent resource. */
+    eai_policy_rule_t specific = {
+        .subject = "orchestrator", .resource = "tool1",
+        .operation = "exec", .action = EAI_POLICY_DENY,
+    };
+    eai_fw_policy_add_rule(&pol, &specific);
+    if (eai_fw_policy_check(&pol, "orchestrator", NULL, "exec") != EAI_POLICY_ALLOW) {
+        FAIL("specific pattern must not match NULL resource"); return;
+    }
+
+    /* A catch-all DENY must cover steps that carry no target (NULL). */
+    eai_policy_rule_t deny_all = {
+        .subject = "*", .resource = "*", .operation = "*",
+        .action = EAI_POLICY_DENY,
+    };
+    eai_fw_policy_add_rule(&pol, &deny_all);
+    if (eai_fw_policy_check(&pol, "orchestrator", NULL, "exec") != EAI_POLICY_DENY) {
+        FAIL("'*' rule must match NULL resource (fail closed)"); return;
+    }
+    if (eai_fw_policy_check(&pol, "orchestrator", "tool2", "exec") != EAI_POLICY_DENY) {
+        FAIL("'*' rule must still match a named resource"); return;
+    }
+    PASS();
+}
+
 static void test_observability_counters(void)
 {
     TEST(observability_counters);
@@ -1980,6 +2011,7 @@ int main(void)
 
     test_policy_init();
     test_policy_check();
+    test_policy_wildcard_matches_null_resource();
     test_observability_counters();
     test_observability_long_metric_name();
     test_observability_long_span_name();
