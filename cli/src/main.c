@@ -326,10 +326,16 @@ int main(int argc, char *argv[])
         const char *hmac_key = NULL;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = argv[++i];
-            if (strcmp(argv[i], "--hmac-key") == 0 && i + 1 < argc) hmac_key = argv[++i];
+            else if (strcmp(argv[i], "--hmac-key") == 0 && i + 1 < argc) hmac_key = argv[++i];
         }
         if (!hmac_key) {
             fprintf(stderr, "Usage: eai serve --port PORT --hmac-key KEY\n");
+            return 1;
+        }
+        char *port_end = NULL;
+        long port_num = strtol(port, &port_end, 10);
+        if (port_end == port || *port_end != '\0' || port_num < 1 || port_num > 65535) {
+            fprintf(stderr, "Error: invalid port '%s' (expected 1-65535)\n", port);
             return 1;
         }
 
@@ -347,11 +353,18 @@ int main(int argc, char *argv[])
         eai_min_agent_init(&agent, &runtime, &tools, &memory);
 
         eai_eipc_listener_t listener;
-        eai_eipc_listener_init(&listener);
-        eai_eipc_listener_start(&listener, addr, hmac_key);
-        printf("EAI server listening on %s...\n", addr);
-
-        eai_eipc_listener_accept(&listener);
+        eai_status_t ls = eai_eipc_listener_init(&listener);
+        if (ls == EAI_OK) ls = eai_eipc_listener_start(&listener, addr, hmac_key);
+        if (ls == EAI_OK) {
+            printf("EAI server listening on %s...\n", addr);
+            ls = eai_eipc_listener_accept(&listener);
+        }
+        if (ls != EAI_OK) {
+            fprintf(stderr, "Error: EIPC server on %s failed: %s\n", addr, eai_status_str(ls));
+            eai_eipc_listener_close(&listener);
+            eai_min_runtime_destroy(&runtime);
+            return 1;
+        }
         printf("Client connected.\n");
 
         while (1) {
@@ -359,6 +372,8 @@ int main(int argc, char *argv[])
             float confidence;
             eai_status_t st = eai_eipc_listener_receive_intent(
                 &listener, intent, sizeof(intent), &confidence);
+            /* A malformed message is dropped; only I/O errors end the session. */
+            if (st == EAI_ERR_PROTOCOL) continue;
             if (st != EAI_OK) break;
 
             printf("Received intent: %s (%.2f)\n", intent, confidence);
@@ -370,13 +385,16 @@ int main(int argc, char *argv[])
             eai_agent_task_t task = {
                 .goal = goal, .offline_only = true, .max_iterations = 3
             };
-            eai_min_agent_run(&agent, &task);
+            eai_status_t run_st = eai_min_agent_run(&agent, &task);
+            if (run_st != EAI_OK)
+                fprintf(stderr, "Agent run failed: %s\n", eai_status_str(run_st));
 
-            eai_eipc_listener_send_ack(&listener, "", "ok");
+            eai_eipc_listener_send_ack(&listener, "", run_st == EAI_OK ? "ok" : "error");
             eai_min_agent_reset(&agent);
         }
 
         eai_eipc_listener_close(&listener);
+        eai_min_runtime_destroy(&runtime);
         return 0;
 #else
         printf("EIPC not enabled. Rebuild with -DEAI_EIPC_ENABLED=ON\n");
