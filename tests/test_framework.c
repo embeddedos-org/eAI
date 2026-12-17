@@ -1974,6 +1974,82 @@ static void test_fw_record_feedback_reports_rejected_sample(void)
     PASS();
 }
 
+static eai_status_t g_train_step_status;
+static int g_train_step_calls;
+
+static eai_status_t fake_train_step(eai_runtime_t *rt, const eai_training_input_t *in,
+                                    eai_training_output_t *out)
+{
+    (void)rt; (void)in;
+    g_train_step_calls++;
+    out->loss = 0.25f;
+    return g_train_step_status;
+}
+
+/* run_training_cycle() is reached from the orchestrator LEARN step without
+ * should_train(), so it must enforce the learning gates itself and must not
+ * report a failed train_step as success. */
+static void test_fw_training_cycle_enforces_gates_and_errors(void)
+{
+    TEST(fw_training_cycle_enforces_gates_and_errors);
+
+    static eai_feedback_buffer_t feedback;
+    static eai_training_buffer_t training;
+    eai_runtime_ops_t ops;
+    eai_runtime_t rt;
+    eai_fw_policy_t pol;
+    eai_fw_adaptive_t adaptive;
+
+    memset(&ops, 0, sizeof(ops));
+    ops.train_step = fake_train_step;
+    memset(&rt, 0, sizeof(rt));
+    rt.ops = &ops;
+    eai_fw_policy_init(&pol);
+    if (eai_feedback_init(&feedback) != EAI_OK || eai_training_buf_init(&training) != EAI_OK ||
+        eai_training_buf_add(&training, "in", "out", 0.9f) != EAI_OK) {
+        FAIL("buffer init"); return;
+    }
+    memset(&adaptive, 0, sizeof(adaptive));
+    adaptive.runtime = &rt;
+    adaptive.policy = &pol;
+    adaptive.feedback = &feedback;
+    adaptive.training = &training;
+    eai_adaptive_config_defaults(&adaptive.config);
+
+    /* Sanity: everything allowed and train_step succeeds. */
+    g_train_step_status = EAI_OK;
+    g_train_step_calls = 0;
+    if (eai_fw_adaptive_run_training_cycle(&adaptive) != EAI_OK ||
+        g_train_step_calls != 1 || adaptive.cycles_run != 1) {
+        FAIL("allowed cycle should train once and succeed"); return;
+    }
+
+    /* Policy forbids on-device learning. */
+    pol.allow_on_device_learning = false;
+    g_train_step_calls = 0;
+    if (eai_fw_adaptive_run_training_cycle(&adaptive) != EAI_ERR_PERMISSION ||
+        g_train_step_calls != 0) {
+        FAIL("policy allow_on_device_learning=false must refuse training"); return;
+    }
+    pol.allow_on_device_learning = true;
+
+    /* Config disables learning. */
+    adaptive.config.enable_learning = false;
+    if (eai_fw_adaptive_run_training_cycle(&adaptive) != EAI_ERR_PERMISSION ||
+        g_train_step_calls != 0) {
+        FAIL("config enable_learning=false must refuse training"); return;
+    }
+    adaptive.config.enable_learning = true;
+
+    /* A failing train_step is reported, not swallowed. */
+    g_train_step_status = EAI_ERR_RUNTIME;
+    if (eai_fw_adaptive_run_training_cycle(&adaptive) != EAI_ERR_RUNTIME) {
+        FAIL("train_step failure must be propagated"); return;
+    }
+    if (adaptive.cycles_run != 1) { FAIL("failed cycle was counted as run"); return; }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -2014,6 +2090,7 @@ int main(void)
     test_sc_validation_bounds_and_license();
     test_fw_modbus_ops_linkage();
     test_fw_record_feedback_reports_rejected_sample();
+    test_fw_training_cycle_enforces_gates_and_errors();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
