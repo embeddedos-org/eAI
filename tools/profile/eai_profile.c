@@ -50,9 +50,19 @@ int eai_profile_main(int argc, const char **argv)
     /* Demo: profile a simple graph */
     int64_t shape[] = {64, 64};
     eai_tensor_t a, b, c;
-    eai_tensor_create(&a, EAI_DTYPE_F32, shape, 2);
-    eai_tensor_create(&b, EAI_DTYPE_F32, shape, 2);
-    eai_tensor_create(&c, EAI_DTYPE_F32, shape, 2);
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    memset(&c, 0, sizeof(c));
+    eai_status_t st = eai_tensor_create(&a, EAI_DTYPE_F32, shape, 2);
+    if (st == EAI_OK) st = eai_tensor_create(&b, EAI_DTYPE_F32, shape, 2);
+    if (st == EAI_OK) st = eai_tensor_create(&c, EAI_DTYPE_F32, shape, 2);
+    if (st != EAI_OK) {
+        fprintf(stderr, "Error: cannot create profiling tensors: %s\n", eai_status_str(st));
+        eai_tensor_destroy(&a);
+        eai_tensor_destroy(&b);
+        eai_tensor_destroy(&c);
+        return 1;
+    }
 
     int in_idx[] = {0, 1};
     int out_idx[] = {2};
@@ -78,8 +88,15 @@ int eai_profile_main(int argc, const char **argv)
 
     for (int i = 0; i < graph.op_count; i++) {
         double t0 = time_us();
-        eai_accel_dispatch(&graph);
+        st = eai_accel_dispatch(&graph);
         double t1 = time_us();
+        if (st != EAI_OK) {
+            fprintf(stderr, "Error: dispatch failed: %s\n", eai_status_str(st));
+            eai_tensor_destroy(&a);
+            eai_tensor_destroy(&b);
+            eai_tensor_destroy(&c);
+            return 1;
+        }
         printf("%-20s %12.1f\n", op_type_name(graph.ops[i].type), t1 - t0);
     }
 

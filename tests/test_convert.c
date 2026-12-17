@@ -98,12 +98,37 @@ static void test_input_only(void)
 static void test_input_with_output(void)
 {
     TEST(input_with_output);
+    /* Conversion is not implemented: --output must fail, not claim success. */
     const char *argv[] = { gguf_path, "--output", "out.gguf", NULL };
     int rc = 0;
     if (run_capture(3, argv, &rc) != 0)   FAIL("stdout capture failed");
-    else if (rc != 0)                     FAIL("input model with --output was rejected");
-    else if (!strstr(out, "Output:"))     FAIL("--output was accepted but never recorded");
+    else if (rc != 1)                     FAIL("--output reported success but writes nothing");
     else if (!strstr(out, "out.gguf"))    FAIL("--output path was not the one requested");
+    else if (!strstr(out, "not implemented")) FAIL("the missing conversion was not reported");
+    else if (strstr(out, "Conversion complete")) FAIL("claimed a conversion that never ran");
+    else PASS();
+}
+
+static void test_input_with_quantize(void)
+{
+    TEST(input_with_quantize);
+    const char *argv[] = { gguf_path, "--quantize", "q4_0", NULL };
+    int rc = 0;
+    if (run_capture(3, argv, &rc) != 0)   FAIL("stdout capture failed");
+    else if (rc != 1)                     FAIL("--quantize reported success but writes nothing");
+    else if (!strstr(out, "not implemented")) FAIL("the missing conversion was not reported");
+    else if (strstr(out, "Conversion complete")) FAIL("claimed a conversion that never ran");
+    else PASS();
+}
+
+static void test_bad_quantize_value(void)
+{
+    TEST(bad_quantize_value);
+    const char *argv[] = { gguf_path, "--quantize", "q3_x", NULL };
+    int rc = 0;
+    if (run_capture(3, argv, &rc) != 0)   FAIL("stdout capture failed");
+    else if (rc != 1)                     FAIL("expected exit 1 for an unknown quantization");
+    else if (!strstr(out, "unsupported quantization 'q3_x'")) FAIL("the bad value was not reported");
     else PASS();
 }
 
@@ -160,6 +185,8 @@ int main(void)
     test_no_args_prints_usage();
     test_input_only();
     test_input_with_output();
+    test_input_with_quantize();
+    test_bad_quantize_value();
     test_flag_missing_value();
     test_unknown_extension();
 

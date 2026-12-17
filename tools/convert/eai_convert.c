@@ -31,6 +31,17 @@ int eai_convert_main(int argc, const char **argv)
     if (output)   printf("Output:   %s\n", output);
     if (quantize) printf("Quantize: %s\n", quantize);
 
+    if (quantize && strcmp(quantize, "q4_0") != 0 && strcmp(quantize, "q8_0") != 0) {
+        printf("Error: unsupported quantization '%s' (expected q4_0 or q8_0)\n", quantize);
+        return 1;
+    }
+    /* Only loading/inspecting the input is implemented; refuse to report a
+     * conversion that never wrote anything. */
+    if (output || quantize) {
+        printf("Error: model conversion is not implemented yet; nothing was written\n");
+        return 1;
+    }
+
     /* Detect format */
     const char *ext = strrchr(input, '.');
     if (ext && strcmp(ext, ".gguf") == 0) {
