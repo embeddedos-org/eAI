@@ -237,6 +237,14 @@ eai_status_t eai_fw_secboot_verify_chain(eai_fw_secure_boot_t *sb) {
 
     EAI_LOG_INFO(MOD, "verifying boot chain (%d stages)...", sb->chain_length);
 
+    /* An empty chain proves nothing: without this check the loop below
+     * never runs and the chain (and any attestation) reports verified. */
+    if (sb->chain_length <= 0) {
+        sb->chain_verified = false;
+        EAI_LOG_ERROR(MOD, "boot chain verification: FAILED (no chain entries)");
+        return EAI_ERR_NOT_FOUND;
+    }
+
     sb->chain_verified = true;
 
     for (int i = 0; i < sb->chain_length; i++) {

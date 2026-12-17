@@ -1935,6 +1935,23 @@ static void test_fw_modbus_ops_linkage(void)
 }
 
 
+static void test_fw_secboot_empty_chain_not_verified(void)
+{
+    TEST(fw_secboot_empty_chain_not_verified);
+    static eai_fw_secure_boot_t sb;
+    if (eai_fw_secboot_init(&sb) != EAI_OK) { FAIL("init"); return; }
+
+    if (eai_fw_secboot_verify_chain(&sb) != EAI_ERR_NOT_FOUND) {
+        FAIL("empty chain must not verify"); return;
+    }
+    if (sb.chain_verified) { FAIL("chain_verified set for an empty chain"); return; }
+    if (eai_fw_secboot_generate_attestation(&sb, "dev", "1.0") != EAI_OK) {
+        FAIL("attestation generation failed"); return;
+    }
+    if (sb.attestation.valid) { FAIL("attestation valid for an empty chain"); return; }
+    PASS();
+}
+
 /* QUALITY.md: never fail silently. A rejected training sample must not be
  * reported to the caller as a successful record_feedback(). */
 static void test_fw_record_feedback_reports_rejected_sample(void)
@@ -2013,6 +2030,7 @@ int main(void)
     test_sc_trust_downgrade_and_add_invalidate_verification();
     test_sc_validation_bounds_and_license();
     test_fw_modbus_ops_linkage();
+    test_fw_secboot_empty_chain_not_verified();
     test_fw_record_feedback_reports_rejected_sample();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
