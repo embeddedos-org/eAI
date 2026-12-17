@@ -1935,6 +1935,63 @@ static void test_fw_modbus_ops_linkage(void)
 }
 
 
+static void test_fw_can_refuses_fake_io_and_bad_args(void)
+{
+    TEST(fw_can_refuses_fake_io_and_bad_args);
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.ops = &eai_connector_can_ops;
+
+    /* NULL params with a positive count must not be dereferenced. */
+    if (conn.ops->connect(&conn, NULL, 1) != EAI_ERR_INVALID || conn.state != EAI_CONN_ERROR) {
+        FAIL("NULL params accepted"); return;
+    }
+    eai_kv_t null_val[1] = { { "interface", NULL } };
+    if (conn.ops->connect(&conn, null_val, 1) != EAI_ERR_INVALID) {
+        FAIL("NULL param value accepted"); return;
+    }
+
+    const uint8_t data[2] = { 0xAB, 0xCD };
+#ifdef __linux__
+    /* Ids are validated before anything is sent; the orchestrator passes a
+     * NULL id when a step has no "address" param. */
+    memset(&conn, 0, sizeof(conn));
+    conn.ops = &eai_connector_can_ops;
+    const char *bad_ids[] = { NULL, "", "0x800", "12z", "-1" };
+    for (size_t i = 0; i < sizeof(bad_ids) / sizeof(bad_ids[0]); i++) {
+        if (conn.ops->write(&conn, bad_ids[i], data, sizeof(data)) != EAI_ERR_INVALID) {
+            FAIL("invalid CAN id accepted by write"); return;
+        }
+    }
+    if (conn.ops->write(&conn, "0x123", data, sizeof(data)) != EAI_ERR_CONNECT) {
+        FAIL("valid id on unconnected CAN should report EAI_ERR_CONNECT"); return;
+    }
+    eai_kv_t missing_if[1] = { { "interface", "eai-none-can9" } };
+    if (conn.ops->connect(&conn, missing_if, 1) != EAI_ERR_CONNECT ||
+        conn.state != EAI_CONN_ERROR) {
+        FAIL("failed CAN connect did not set EAI_CONN_ERROR"); return;
+    }
+#else
+    /* No SocketCAN: read and write must not pretend to work. */
+    if (conn.ops->connect(&conn, NULL, 0) != EAI_OK) { FAIL("connect failed"); return; }
+    uint8_t buf[8];
+    memset(buf, 0x5A, sizeof(buf));
+    size_t nread = 99;
+    if (conn.ops->read(&conn, "0x123", buf, sizeof(buf), &nread) != EAI_ERR_UNSUPPORTED) {
+        FAIL("read returned fabricated data instead of EAI_ERR_UNSUPPORTED"); return;
+    }
+    if (nread != 0 || buf[0] != 0x5A) { FAIL("unsupported read touched the buffer"); return; }
+    if (conn.ops->write(&conn, "0x123", data, sizeof(data)) != EAI_ERR_UNSUPPORTED) {
+        FAIL("write reported success without sending"); return;
+    }
+    if (conn.ops->write(&conn, NULL, data, sizeof(data)) != EAI_ERR_UNSUPPORTED) {
+        FAIL("write with NULL id did not report EAI_ERR_UNSUPPORTED"); return;
+    }
+    conn.ops->disconnect(&conn);
+#endif
+    PASS();
+}
+
 /* QUALITY.md: never fail silently. A rejected training sample must not be
  * reported to the caller as a successful record_feedback(). */
 static void test_fw_record_feedback_reports_rejected_sample(void)
@@ -2013,6 +2070,7 @@ int main(void)
     test_sc_trust_downgrade_and_add_invalidate_verification();
     test_sc_validation_bounds_and_license();
     test_fw_modbus_ops_linkage();
+    test_fw_can_refuses_fake_io_and_bad_args();
     test_fw_record_feedback_reports_rejected_sample();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
