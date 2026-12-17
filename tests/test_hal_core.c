@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "eai/platform.h"
+#include "../platform/src/hal/windows/qpc_scale.h"
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
@@ -139,6 +140,30 @@ static void test_legacy_backward_compat(void)
     PASS();
 }
 
+static void test_hal_qpc_scale_no_overflow(void)
+{
+    TEST(hal_qpc_scale_no_overflow);
+    /* 9e18 ticks at 10 MHz = 9e11 s of uptime; count * 1e6 would overflow
+     * int64 by many orders of magnitude, the split form must not. */
+    const uint64_t freq = 10000000ULL;
+    const uint64_t count = 9000000000000000000ULL;
+    if (eai_hal_qpc_scale(count, freq, 1000000ULL) != 900000000000000000ULL) {
+        FAIL("us conversion wrong past overflow threshold"); return;
+    }
+    /* Remainder path: +5e6 ticks = +0.5 s = +500000 us. */
+    if (eai_hal_qpc_scale(count + 5000000ULL, freq, 1000000ULL) != 900000000000500000ULL) {
+        FAIL("us remainder conversion wrong"); return;
+    }
+    if (eai_hal_qpc_scale(count, freq, 1000ULL) != 900000000000000ULL) {
+        FAIL("ms conversion wrong"); return;
+    }
+    /* Non-divisor frequency (e.g. 3.579545 MHz ACPI PM timer). */
+    if (eai_hal_qpc_scale(3579545ULL * 7ULL + 1ULL, 3579545ULL, 1000000ULL) != 7000000ULL) {
+        FAIL("odd-frequency conversion wrong"); return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI HAL Tests ===\n\n");
@@ -149,6 +174,7 @@ int main(void)
     test_hal_memory_info();
     test_hal_memory_aligned_alloc();
     test_hal_timer_monotonic();
+    test_hal_qpc_scale_no_overflow();
     test_hal_platform_init_hal();
     test_legacy_backward_compat();
 

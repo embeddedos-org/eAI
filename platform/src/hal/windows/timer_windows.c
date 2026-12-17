@@ -6,25 +6,14 @@
 #ifdef _WIN32
 
 #include <windows.h>
-
-/* Convert a performance-counter reading to `scale` units per second without
- * overflowing: `count * scale` overflows int64 once the counter passes
- * INT64_MAX / scale (about 10.7 days of uptime at 10 MHz for microseconds).
- * Splitting into whole seconds and remainder keeps every product below
- * freq * scale, which fits for any realistic counter frequency. */
-static uint64_t qpc_scale(LARGE_INTEGER count, LARGE_INTEGER freq, uint64_t scale)
-{
-    uint64_t c = (uint64_t)count.QuadPart;
-    uint64_t f = (uint64_t)freq.QuadPart;
-    return (c / f) * scale + (c % f) * scale / f;
-}
+#include "qpc_scale.h"
 
 static uint64_t win_get_time_ms(void)
 {
     LARGE_INTEGER freq, count;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&count);
-    return qpc_scale(count, freq, 1000);
+    return eai_hal_qpc_scale((uint64_t)count.QuadPart, (uint64_t)freq.QuadPart, 1000);
 }
 
 static uint64_t win_get_time_us(void)
@@ -32,7 +21,7 @@ static uint64_t win_get_time_us(void)
     LARGE_INTEGER freq, count;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&count);
-    return qpc_scale(count, freq, 1000000);
+    return eai_hal_qpc_scale((uint64_t)count.QuadPart, (uint64_t)freq.QuadPart, 1000000);
 }
 
 static void win_sleep_ms(uint32_t ms)
