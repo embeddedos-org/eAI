@@ -6,8 +6,18 @@
 #include "eai/log.h"
 #include <string.h>
 #include <stdio.h>
+#include <inttypes.h>
 
 #define LOG_MOD "plat-container"
+
+/* cgroup v1 reports "no limit" as its page-counter maximum. On 64-bit
+ * kernels that is LONG_MAX rounded down to the page size
+ * (9223372036854771712 with 4 KiB pages); anything at or above INT64_MAX
+ * rounded down to 64 KiB covers 4/16/64 KiB page kernels. On 32-bit kernels
+ * it is LONG_MAX pages (~8 TiB with 4 KiB pages), far below that sentinel,
+ * so a limit at or above the host's physical RAM is also treated as
+ * unlimited (see cgroup_v1_unlimited). */
+#define CGROUP_V1_UNLIMITED_MIN 0x7FFFFFFFFFFF0000ULL
 
 #if !defined(_WIN32)
 
@@ -72,6 +82,24 @@ static eai_status_t container_write_gpio(eai_platform_t *plat, int pin, int valu
     return EAI_ERR_UNSUPPORTED;
 }
 
+/* True when a cgroup v1 memory limit means "no limit": the 64-bit sentinel,
+ * or (covering 32-bit kernels' ~8 TiB sentinel) any limit at or above the
+ * host's physical RAM, which could never be enforced anyway. */
+static int cgroup_v1_unlimited(uint64_t limit)
+{
+    if (limit >= CGROUP_V1_UNLIMITED_MIN) return 1;
+#ifdef __linux__
+    {
+        struct sysinfo si;
+        if (sysinfo(&si) == 0) {
+            uint64_t host = (uint64_t)si.totalram * si.mem_unit;
+            if (host > 0 && limit >= host) return 1;
+        }
+    }
+#endif
+    return 0;
+}
+
 static eai_status_t container_get_memory_info(eai_platform_t *plat,
                                                uint64_t *total, uint64_t *available)
 {
@@ -82,14 +110,14 @@ static eai_status_t container_get_memory_info(eai_platform_t *plat,
         if (fgets(buf, sizeof(buf), fp)) {
             if (strncmp(buf, "max", 3) != 0) {
                 uint64_t limit = 0;
-                if (sscanf(buf, "%lu", (unsigned long *)&limit) == 1) {
+                if (sscanf(buf, "%" SCNu64, &limit) == 1) {
                     if (total) *total = limit;
                     fclose(fp);
                     /* Try to get current usage for "available" */
                     fp = fopen("/sys/fs/cgroup/memory.current", "r");
                     if (fp && fgets(buf, sizeof(buf), fp)) {
                         uint64_t used = 0;
-                        if (sscanf(buf, "%lu", (unsigned long *)&used) == 1) {
+                        if (sscanf(buf, "%" SCNu64, &used) == 1) {
                             if (available) *available = (limit > used) ? limit - used : 0;
                         }
                         fclose(fp);
@@ -108,20 +136,26 @@ static eai_status_t container_get_memory_info(eai_platform_t *plat,
     fp = fopen("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r");
     if (fp) {
         uint64_t limit = 0;
-        if (fscanf(fp, "%lu", (unsigned long *)&limit) == 1) {
-            if (total) *total = limit;
-        }
+        int parsed = (fscanf(fp, "%" SCNu64, &limit) == 1);
         fclose(fp);
 
-        fp = fopen("/sys/fs/cgroup/memory/memory.usage_in_bytes", "r");
-        if (fp) {
+        if (total)     *total     = 0;
+        if (available) *available = 0;
+        if (!parsed) return EAI_ERR_IO;
+
+        /* No cgroup limit: fall through and report the host's memory. */
+        if (!cgroup_v1_unlimited(limit)) {
             uint64_t used = 0;
-            if (fscanf(fp, "%lu", (unsigned long *)&used) == 1) {
-                if (available) *available = (limit > used) ? limit - used : 0;
-            }
+            fp = fopen("/sys/fs/cgroup/memory/memory.usage_in_bytes", "r");
+            if (!fp) return EAI_ERR_IO;
+            parsed = (fscanf(fp, "%" SCNu64, &used) == 1);
             fclose(fp);
+            if (!parsed) return EAI_ERR_IO;
+
+            if (total)     *total     = limit;
+            if (available) *available = (limit > used) ? limit - used : 0;
+            return EAI_OK;
         }
-        return EAI_OK;
     }
 
     /* Last resort: use host sysinfo */
