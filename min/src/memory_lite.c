@@ -29,6 +29,12 @@ eai_status_t eai_mem_lite_set(eai_mem_lite_t *mem, const char *key, const char *
      * so refuse it instead of storing an entry nobody can reach. */
     if (strlen(key) >= EAI_MEM_KEY_MAX) return EAI_ERR_INVALID;
 
+    /* save() writes each entry as "key=value\n" and load() splits a line at
+     * the first '='. A key holding '=', '\r' or '\n', or a value holding
+     * '\r' or '\n', would reload as a different or extra entry: the value
+     * "x\nadmin=1" injects key "admin". Refuse such input. */
+    if (strpbrk(key, "=\r\n") || strpbrk(value, "\r\n")) return EAI_ERR_INVALID;
+
     /* update existing entry */
     for (int i = 0; i < mem->count; i++) {
         if (strcmp(mem->entries[i].key, key) == 0) {
@@ -133,7 +139,9 @@ eai_status_t eai_mem_lite_load(eai_mem_lite_t *mem)
         char *val = eq + 1;
         /* strip newline */
         size_t vlen = strlen(val);
-        if (vlen > 0 && val[vlen - 1] == '\n') val[vlen - 1] = '\0';
+        if (vlen > 0 && val[vlen - 1] == '\n') val[--vlen] = '\0';
+        /* CRLF files still load now that set() rejects '\r'. */
+        if (vlen > 0 && val[vlen - 1] == '\r') val[vlen - 1] = '\0';
 
         eai_mem_lite_set(mem, line, val, true);
     }

@@ -45,6 +45,54 @@ static void test_memory_lite(void)
     PASS();
 }
 
+/* save() writes "key=value\n": separators in a key or value must be refused,
+ * or a crafted value injects an extra entry when the file is reloaded. */
+static void test_memory_lite_rejects_separators(void)
+{
+    TEST(memory_lite_rejects_separators);
+    const char *path = "test_min_mem_lite.txt";
+    const char *fail_msg = NULL;
+    static eai_mem_lite_t mem;
+    static eai_mem_lite_t reloaded;
+    eai_mem_lite_init(&mem, path);
+
+    if (eai_mem_lite_set(&mem, "user", "x\nadmin=1", true) != EAI_ERR_INVALID ||
+        eai_mem_lite_set(&mem, "user", "x\radmin=1", true) != EAI_ERR_INVALID ||
+        eai_mem_lite_set(&mem, "a=b", "v", true) != EAI_ERR_INVALID ||
+        eai_mem_lite_set(&mem, "a\nb", "v", true) != EAI_ERR_INVALID ||
+        eai_mem_lite_set(&mem, "a\rb", "v", true) != EAI_ERR_INVALID) {
+        FAIL("separator in key or value accepted"); return;
+    }
+    if (eai_mem_lite_count(&mem) != 0) { FAIL("rejected set stored an entry"); return; }
+
+    if (eai_mem_lite_set(&mem, "user", "x=y", true) != EAI_OK) {
+        FAIL("'=' in value rejected"); return;
+    }
+    if (eai_mem_lite_save(&mem) != EAI_OK) { fail_msg = "save failed"; goto cleanup; }
+    eai_mem_lite_init(&reloaded, path);
+    if (eai_mem_lite_load(&reloaded) != EAI_OK || eai_mem_lite_count(&reloaded) != 1 ||
+        !eai_mem_lite_get(&reloaded, "user") ||
+        strcmp(eai_mem_lite_get(&reloaded, "user"), "x=y") != 0) {
+        fail_msg = "round trip changed the stored entries"; goto cleanup;
+    }
+
+    /* A CRLF-terminated file still loads (binary write keeps the '\r'). */
+    FILE *f = fopen(path, "wb");
+    if (!f) { fail_msg = "cannot write CRLF file"; goto cleanup; }
+    fputs("k=v\r\n", f);
+    fclose(f);
+    eai_mem_lite_init(&reloaded, path);
+    if (eai_mem_lite_load(&reloaded) != EAI_OK || !eai_mem_lite_get(&reloaded, "k") ||
+        strcmp(eai_mem_lite_get(&reloaded, "k"), "v") != 0) {
+        fail_msg = "CRLF line did not load"; goto cleanup;
+    }
+
+cleanup:
+    remove(path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
 /* A memory key longer than the stored 63 characters must not be stored as
  * an entry that get() can never find and every set() duplicates. */
 #define MEM_KEY_63 "sensor.calibration.thermistor_ntc_10k_beta_3950.channel_0_offse"
@@ -926,6 +974,7 @@ int main(void)
 
     test_memory_lite();
     test_memory_lite_long_key();
+    test_memory_lite_rejects_separators();
     test_obs_lite_long_counter_name();
     test_sensor_long_name();
     test_router_mode();
