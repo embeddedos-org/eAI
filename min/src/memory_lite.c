@@ -32,8 +32,12 @@ eai_status_t eai_mem_lite_set(eai_mem_lite_t *mem, const char *key, const char *
     /* save() writes each entry as "key=value\n" and load() splits a line at
      * the first '='. A key holding '=', '\r' or '\n', or a value holding
      * '\r' or '\n', would reload as a different or extra entry: the value
-     * "x\nadmin=1" injects key "admin". Refuse such input. */
-    if (strpbrk(key, "=\r\n") || strpbrk(value, "\r\n")) return EAI_ERR_INVALID;
+     * "x\nadmin=1" injects key "admin". Refuse such input. Only persistent
+     * values are ever written, so non-persistent ones may hold newlines
+     * (the agent stores multi-line model output as "last_context"); making
+     * an entry persistent goes through this check again. */
+    if (strpbrk(key, "=\r\n") || (persistent && strpbrk(value, "\r\n")))
+        return EAI_ERR_INVALID;
 
     /* update existing entry */
     for (int i = 0; i < mem->count; i++) {

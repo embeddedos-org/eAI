@@ -65,6 +65,15 @@ static void test_memory_lite_rejects_separators(void)
     }
     if (eai_mem_lite_count(&mem) != 0) { FAIL("rejected set stored an entry"); return; }
 
+    /* Non-persistent values are never saved, so multi-line text (e.g. the
+     * agent's "last_context") must still be accepted -- but not promoted. */
+    if (eai_mem_lite_set(&mem, "ctx", "line1\nline2", false) != EAI_OK) {
+        FAIL("multi-line non-persistent value rejected"); return;
+    }
+    if (eai_mem_lite_set(&mem, "ctx", "line1\nline2", true) != EAI_ERR_INVALID) {
+        FAIL("multi-line value promoted to persistent"); return;
+    }
+
     if (eai_mem_lite_set(&mem, "user", "x=y", true) != EAI_OK) {
         FAIL("'=' in value rejected"); return;
     }
