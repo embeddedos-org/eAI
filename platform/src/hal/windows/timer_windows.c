@@ -6,13 +6,14 @@
 #ifdef _WIN32
 
 #include <windows.h>
+#include "qpc_scale.h"
 
 static uint64_t win_get_time_ms(void)
 {
     LARGE_INTEGER freq, count;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&count);
-    return (uint64_t)(count.QuadPart * 1000 / freq.QuadPart);
+    return eai_hal_qpc_scale((uint64_t)count.QuadPart, (uint64_t)freq.QuadPart, 1000);
 }
 
 static uint64_t win_get_time_us(void)
@@ -20,7 +21,7 @@ static uint64_t win_get_time_us(void)
     LARGE_INTEGER freq, count;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&count);
-    return (uint64_t)(count.QuadPart * 1000000 / freq.QuadPart);
+    return eai_hal_qpc_scale((uint64_t)count.QuadPart, (uint64_t)freq.QuadPart, 1000000);
 }
 
 static void win_sleep_ms(uint32_t ms)
