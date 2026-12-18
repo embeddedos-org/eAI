@@ -443,9 +443,20 @@ static eai_status_t mqtt_write(eai_fw_connector_t *conn, const char *topic,
     memcpy(&pkt[pos], topic, topic_len);
     pos += topic_len;
 
-    /* Send header + payload */
+    /* Send header + payload. When the payload fits behind the header in pkt,
+     * send the whole packet in one call: sending the header alone first
+     * leaves a small segment in flight, and with Nagle (TCP_NODELAY is not
+     * set) the payload then waits for the broker's delayed ACK, ~40 ms on
+     * Linux and up to 200 ms on Windows. The bytes on the wire are the same;
+     * a payload that does not fit keeps the two-call path. */
+    size_t tail_len = data_len;
+    if (tail_len > 0 && tail_len <= sizeof(pkt) - (size_t)pos) {
+        memcpy(&pkt[pos], data, tail_len);
+        pos += (int)tail_len;
+        tail_len = 0;
+    }
     if (mqtt_send_raw(ctx, pkt, (size_t)pos) != 0 ||
-        (data_len > 0 && mqtt_send_raw(ctx, (const uint8_t *)data, data_len) != 0)) {
+        (tail_len > 0 && mqtt_send_raw(ctx, (const uint8_t *)data, tail_len) != 0)) {
         mqtt_drop_connection(conn, ctx);
         return EAI_ERR_CONNECT;
     }

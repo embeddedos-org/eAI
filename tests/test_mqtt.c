@@ -147,6 +147,7 @@ typedef enum {
     MOCK_BROKER_TRUNCATED_PUBLISH,
     MOCK_BROKER_SHORT_PUBLISH_HDR,
     MOCK_BROKER_OVERSIZED_PUBLISH,
+    MOCK_BROKER_CAPTURE,
 } mock_broker_mode_t;
 
 typedef struct {
@@ -155,6 +156,8 @@ typedef struct {
     mock_broker_mode_t mode;
     int                saw_publish;
     int                saw_disconnect;
+    uint8_t            cap[4096];   /* MOCK_BROKER_CAPTURE: raw bytes after CONNACK */
+    size_t             cap_len;
 } mock_broker_t;
 
 #ifdef _WIN32
@@ -176,7 +179,15 @@ static void *mock_broker_thread(void *arg)
                 const uint8_t connack[4] = { 0x20, 0x02, 0x00, 0x00 };
                 send(cli, (const char *)connack, sizeof(connack), 0);
 
-                if (srv->mode == MOCK_BROKER_BAD_VARINT) {
+                if (srv->mode == MOCK_BROKER_CAPTURE) {
+                    /* Record every byte the client sends until it closes. */
+                    while (!srv->stop && srv->cap_len < sizeof(srv->cap)) {
+                        int n = recv(cli, (char *)(srv->cap + srv->cap_len),
+                                     (int)(sizeof(srv->cap) - srv->cap_len), 0);
+                        if (n <= 0) break;
+                        srv->cap_len += (size_t)n;
+                    }
+                } else if (srv->mode == MOCK_BROKER_BAD_VARINT) {
                     const uint8_t bad[6] = { 0x30, 0x80, 0x80, 0x80, 0x80, 0x01 };
                     send(cli, (const char *)bad, sizeof(bad), 0);
                 } else if (srv->mode == MOCK_BROKER_TRUNCATED_PUBLISH) {
@@ -564,6 +575,75 @@ static void test_mqtt_baremetal_stubs(void)
 }
 #endif
 
+/* Encode one QoS 0 PUBLISH exactly as MQTT 3.1.1 lays it out. */
+static size_t encode_publish(uint8_t *out, const char *topic,
+                             const uint8_t *payload, size_t plen)
+{
+    size_t tlen = strlen(topic), pos = 0;
+    uint32_t rem = (uint32_t)(2 + tlen + plen);
+    out[pos++] = 0x30;
+    do {
+        uint8_t b = (uint8_t)(rem % 128);
+        rem /= 128;
+        if (rem > 0) b |= 0x80;
+        out[pos++] = b;
+    } while (rem > 0);
+    out[pos++] = (uint8_t)(tlen >> 8);
+    out[pos++] = (uint8_t)tlen;
+    memcpy(out + pos, topic, tlen);
+    pos += tlen;
+    memcpy(out + pos, payload, plen);
+    return pos + plen;
+}
+
+/* A publish must put the same bytes on the wire whether its payload fits in
+ * the packet buffer (sent with the header in one call) or not (header and
+ * payload sent separately). The broker records the raw stream and the test
+ * compares it with an independent encoding of both packets. */
+static void test_mqtt_write_wire_bytes(void)
+{
+    TEST(mqtt_write_wire_bytes);
+    mock_broker_t *srv = (mock_broker_t *)calloc(1, sizeof(*srv));
+    static uint8_t big[1200], expect[4096];
+    mqtt_thread_t th;
+    int port = 0;
+    if (!srv) { FAIL("alloc"); return; }
+    for (size_t i = 0; i < sizeof(big); i++) big[i] = (uint8_t)(i * 7 + 3);
+    if (start_broker(srv, MOCK_BROKER_CAPTURE, &port, &th) != 0) {
+        free(srv); FAIL("start broker"); return;
+    }
+
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", port);
+    eai_kv_t params[3] = {
+        { "broker", "127.0.0.1" }, { "port", port_str }, { "timeout_ms", "1000" },
+    };
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+    int ok = eai_connector_mqtt_ops.connect(&conn, params, 3) == EAI_OK &&
+             eai_connector_mqtt_ops.write(&conn, "t/a", "hello", 5) == EAI_OK &&
+             eai_connector_mqtt_ops.write(&conn, "t/a", big, sizeof(big)) == EAI_OK;
+    eai_connector_mqtt_ops.disconnect(&conn);
+    /* The broker thread stops on its own when the client closes. */
+#ifdef _WIN32
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+#else
+    pthread_join(th, NULL);
+#endif
+
+    size_t n = encode_publish(expect, "t/a", (const uint8_t *)"hello", 5);
+    n += encode_publish(expect + n, "t/a", big, sizeof(big));
+    expect[n++] = 0xE0;  /* DISCONNECT */
+    expect[n++] = 0x00;
+
+    if (!ok) FAIL("connect or write failed");
+    else if (srv->cap_len != n || memcmp(srv->cap, expect, n) != 0)
+        FAIL("bytes on the wire differ from the MQTT encoding");
+    else PASS();
+    free(srv);
+}
+
 int main(void)
 {
     printf("=== EAI MQTT Connector Tests ===\n\n");
@@ -571,6 +651,7 @@ int main(void)
 #ifdef EAI_HAS_HOST_SOCKETS
     test_mqtt_connect_validation_errors();
     test_mqtt_connect_sub_write_read_roundtrip();
+    test_mqtt_write_wire_bytes();
     test_mqtt_rejects_oversized_topics_and_suback_fail();
     test_mqtt_read_rejects_bad_varint();
     test_mqtt_read_rejects_truncated_publish_underflow();
