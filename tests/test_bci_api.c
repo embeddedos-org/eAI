@@ -9,6 +9,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include "eai/common.h"
 #include "eai_bci/api.h"
 #include "eai_bci/eai_bci.h"
@@ -155,6 +156,55 @@ static void test_a_created_handle_still_runs(void)
     PASS();
 }
 
+static void test_bci_config_validate_matches_preprocess(void)
+{
+    TEST(bci_config_validate_matches_preprocess);
+    eai_bci_config_t cfg;
+    eai_bci_config_defaults(&cfg);
+    if (eai_bci_config_validate(&cfg) != EAI_OK) {
+        FAIL("default config failed validation");
+        return;
+    }
+
+    eai_bci_config_t bad = cfg;
+    bad.filter_low_hz = -5.0f;
+    if (eai_bci_config_validate(&bad) != EAI_ERR_CONFIG) {
+        FAIL("negative filter_low_hz accepted");
+        return;
+    }
+
+    bad = cfg;
+    bad.filter_high_hz = (float)bad.sample_rate_hz * 0.5f;
+    if (eai_bci_config_validate(&bad) != EAI_ERR_CONFIG) {
+        FAIL("Nyquist filter_high_hz accepted");
+        return;
+    }
+
+    bad = cfg;
+    bad.notch_hz = 0.0f;
+    if (eai_bci_config_validate(&bad) != EAI_ERR_CONFIG) {
+        FAIL("zero notch_hz accepted");
+        return;
+    }
+
+    bad = cfg;
+    bad.notch_hz = (float)bad.sample_rate_hz * 0.5f;
+    if (eai_bci_config_validate(&bad) != EAI_ERR_CONFIG) {
+        FAIL("Nyquist notch_hz accepted");
+        return;
+    }
+
+    bad = cfg;
+    bad.filter_low_hz = NAN;
+    bad.filter_high_hz = NAN;
+    bad.notch_hz = NAN;
+    if (eai_bci_config_validate(&bad) != EAI_ERR_CONFIG) {
+        FAIL("NaN filter frequencies accepted");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI BCI C API Tests ===\n");
@@ -169,6 +219,7 @@ int main(void)
     test_acquisition_stubs_are_not_selectable();
     test_tinyml_decoder_is_unavailable();
     test_a_created_handle_still_runs();
+    test_bci_config_validate_matches_preprocess();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
