@@ -46,6 +46,7 @@ eai_status_t       eai_min_obs_counter_inc(eai_min_obs_lite_t *obs, const char *
 uint64_t           eai_min_obs_counter_get(const eai_min_obs_lite_t *obs, const char *name);
 eai_status_t       eai_min_obs_record_latency(eai_min_obs_lite_t *obs, uint64_t latency_us);
 eai_status_t       eai_min_obs_update_system(eai_min_obs_lite_t *obs);
+/* Returns EAI_HEALTH_UNKNOWN if uninitialized or cpu_temp_c is non-finite. */
 eai_health_status_t eai_min_obs_health_check(const eai_min_obs_lite_t *obs);
 uint64_t           eai_min_obs_uptime_ms(const eai_min_obs_lite_t *obs);
 void               eai_min_obs_dump(const eai_min_obs_lite_t *obs);
