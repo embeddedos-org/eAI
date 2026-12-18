@@ -27,6 +27,8 @@ typedef struct {
 } eai_bci_plugin_registry_t;
 
 eai_status_t eai_bci_plugin_registry_init(eai_bci_plugin_registry_t *reg);
+/* plugin->name must be non-empty and NUL-terminated within
+ * EAI_BCI_PLUGIN_NAME_MAX bytes; returns EAI_ERR_INVALID otherwise. */
 eai_status_t eai_bci_plugin_register(eai_bci_plugin_registry_t *reg,
                                       const eai_bci_plugin_t *plugin);
 eai_bci_plugin_t *eai_bci_plugin_find(eai_bci_plugin_registry_t *reg, const char *name);
