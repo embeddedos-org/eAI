@@ -160,9 +160,23 @@ eai_status_t eai_pref_decay(eai_preference_store_t *store, float elapsed_days)
     if (!pref_store_valid(store) || !isfinite(elapsed_days)) return EAI_ERR_INVALID;
     if (elapsed_days <= 0.0f) return EAI_OK;
 
+    /* Entries almost always share one decay_rate (eai_pref_set uses 0.98f),
+     * so reuse the previous powf result while the rate's bit pattern is
+     * unchanged. powf is a pure function of its inputs and elapsed_days is
+     * fixed for the call, so every weight stays bit-identical. Comparing
+     * bits (not values) keeps -0.0f vs 0.0f and NaN payloads apart. */
+    uint32_t last_bits = 0;
+    float last_factor = 0.0f;
+    bool have_last = false;
     for (int i = 0; i < store->count; i++) {
-        float factor = powf(store->entries[i].decay_rate, elapsed_days);
-        store->entries[i].weight *= factor;
+        uint32_t bits;
+        memcpy(&bits, &store->entries[i].decay_rate, sizeof(bits));
+        if (!have_last || bits != last_bits) {
+            last_factor = powf(store->entries[i].decay_rate, elapsed_days);
+            last_bits = bits;
+            have_last = true;
+        }
+        store->entries[i].weight *= last_factor;
     }
 
     /* remove entries with negligible weight */
