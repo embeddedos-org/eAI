@@ -69,8 +69,16 @@ jobs:
           cmake -S eAI -B build-eipc -G Ninja \
             -DCMAKE_C_COMPILER=gcc-12 \
             -DCMAKE_CXX_COMPILER=g++-12 \
-            -DEAI_EIPC_ENABLED=ON
+            -DEAI_EIPC_ENABLED=ON \
+            -DEAI_BUILD_TESTS=ON
           cmake --build build-eipc --parallel $(nproc)
+      # EAI_EIPC_ENABLED gates real test cases (e.g. eipc_listener_zero_size in
+      # tests/test_common.c), and no other job defines it -- so without this
+      # step those tests are compiled and never executed, and a regression in
+      # the eIPC listener cannot turn CI red. --no-tests=error catches an empty
+      # test set, which ctest otherwise reports as success.
+      - name: Test
+        run: ctest --test-dir build-eipc --output-on-failure --no-tests=error
 
   # ── Python Tests ──────────────────────────────────────────────────────────
   test-python:
