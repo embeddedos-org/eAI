@@ -643,6 +643,76 @@ TEST(test_pref_load_read_error_keeps_existing)
     return 0;
 }
 
+/* Reference: eai_pref_decay as it was before the powf result cache. */
+static void pref_decay_reference(eai_preference_store_t *store, float elapsed_days)
+{
+    for (int i = 0; i < store->count; i++) {
+        float factor = powf(store->entries[i].decay_rate, elapsed_days);
+        store->entries[i].weight *= factor;
+    }
+    int write = 0;
+    for (int read = 0; read < store->count; read++) {
+        if (store->entries[read].weight >= 0.01f) {
+            if (write != read) {
+                memcpy(&store->entries[write], &store->entries[read], sizeof(eai_preference_t));
+            }
+            write++;
+        }
+    }
+    store->count = write;
+}
+
+static float pref_bits_to_float(uint32_t b)
+{
+    float f;
+    memcpy(&f, &b, sizeof(f));
+    return f;
+}
+
+TEST(test_pref_decay_bit_identical_mixed_rates)
+{
+    static eai_preference_store_t a, b;
+    static const uint32_t special[] = {
+        0x00000000u, 0x80000000u, 0x00000001u, 0x007FFFFFu, 0x80000001u,
+        0x7FC00000u, 0xFFC00000u, 0x7FC00001u, 0x7F800001u, 0x7F800000u,
+        0xFF800000u, 0x3F800000u, 0xBF800000u, 0x3F7AE148u, 0x3F7D70A4u,
+        0x3F000000u, 0xBF000000u, 0x40000000u
+    };
+    static const float elapsed[] = { 1.0f, 0.5f, 30.0f, 1e-30f, 1.5e-45f, 365.25f, 1e30f };
+    const int nspecial = (int)(sizeof(special) / sizeof(special[0]));
+    unsigned int seed = 12345u;
+
+    for (int round = 0; round < 64; round++) {
+        float el = elapsed[round % (int)(sizeof(elapsed) / sizeof(elapsed[0]))];
+        memset(&a, 0, sizeof(a));
+        a.count = EAI_PREF_MAX_ENTRIES;
+        for (int i = 0; i < a.count; i++) {
+            seed = seed * 1103515245u + 12345u;
+            uint32_t r = seed >> 8;
+            snprintf(a.entries[i].key, sizeof(a.entries[i].key), "k%d", i);
+            a.entries[i].weight = (r & 1) ? 1e30f : 0.5f;
+            if (round % 4 == 0) {
+                /* runs of a shared rate, broken by occasional specials */
+                a.entries[i].decay_rate = (r % 16 == 0)
+                    ? pref_bits_to_float(special[r % (uint32_t)nspecial]) : 0.98f;
+            } else if (round % 4 == 1) {
+                a.entries[i].decay_rate = pref_bits_to_float(special[r % (uint32_t)nspecial]);
+            } else if (round % 4 == 2) {
+                seed = seed * 1103515245u + 12345u;
+                a.entries[i].decay_rate = pref_bits_to_float(seed); /* any bit pattern */
+            } else {
+                a.entries[i].decay_rate = (i / 8 % 2) ? -0.0f : 0.0f;
+            }
+        }
+        memcpy(&b, &a, sizeof(a));
+        if (eai_pref_decay(&a, el) != EAI_OK) return 1;
+        pref_decay_reference(&b, el);
+        if (a.count != b.count) return 1;
+        if (memcmp(a.entries, b.entries, sizeof(a.entries)) != 0) return 1;
+    }
+    return 0;
+}
+
 /* ========== Main ========== */
 
 int main(void)
@@ -657,6 +727,7 @@ int main(void)
     RUN(test_pref_delete);
     RUN(test_pref_not_found);
     RUN(test_pref_decay);
+    RUN(test_pref_decay_bit_identical_mixed_rates);
     RUN(test_pref_save_load);
     RUN(test_pref_save_load_any_value);
     RUN(test_pref_clear);
