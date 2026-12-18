@@ -1974,6 +1974,68 @@ static void test_fw_record_feedback_reports_rejected_sample(void)
     PASS();
 }
 
+static int g_batch_train_calls;
+static char g_batch_train_seen[4][32];
+
+static eai_status_t batch_train_step(eai_runtime_t *rt, const eai_training_input_t *in,
+                                     eai_training_output_t *out)
+{
+    (void)rt;
+    if (g_batch_train_calls < 4)
+        snprintf(g_batch_train_seen[g_batch_train_calls], sizeof(g_batch_train_seen[0]),
+                 "%s>%s", in->input_text, in->target_text);
+    g_batch_train_calls++;
+    out->loss = 0.5f;
+    return EAI_OK;
+}
+
+/* run_training_cycle() must hand train_step the newest samples first, and a
+ * max_training_steps_per_cycle above INT_MAX (negative batch size) must fail
+ * with EAI_ERR_NOMEM without training. */
+static void test_fw_training_cycle_batch_contents(void)
+{
+    TEST(fw_training_cycle_batch_contents);
+
+    static eai_training_buffer_t training;
+    eai_runtime_ops_t ops;
+    eai_runtime_t rt;
+    eai_fw_adaptive_t adaptive;
+
+    memset(&ops, 0, sizeof(ops));
+    ops.train_step = batch_train_step;
+    memset(&rt, 0, sizeof(rt));
+    rt.ops = &ops;
+    if (eai_training_buf_init(&training) != EAI_OK ||
+        eai_training_buf_add(&training, "in0", "out0", 0.9f) != EAI_OK ||
+        eai_training_buf_add(&training, "in1", "out1", 0.9f) != EAI_OK ||
+        eai_training_buf_add(&training, "in2", "out2", 0.9f) != EAI_OK) {
+        FAIL("buffer init"); return;
+    }
+    memset(&adaptive, 0, sizeof(adaptive));
+    adaptive.runtime = &rt;
+    adaptive.training = &training;
+    eai_adaptive_config_defaults(&adaptive.config);
+
+    g_batch_train_calls = 0;
+    if (eai_fw_adaptive_run_training_cycle(&adaptive) != EAI_OK ||
+        g_batch_train_calls != 3 || adaptive.cycles_run != 1) {
+        FAIL("cycle should train on all 3 samples"); return;
+    }
+    if (strcmp(g_batch_train_seen[0], "in2>out2") != 0 ||
+        strcmp(g_batch_train_seen[1], "in1>out1") != 0 ||
+        strcmp(g_batch_train_seen[2], "in0>out0") != 0) {
+        FAIL("train_step saw wrong samples or order"); return;
+    }
+
+    adaptive.config.max_training_steps_per_cycle = UINT32_MAX;
+    g_batch_train_calls = 0;
+    if (eai_fw_adaptive_run_training_cycle(&adaptive) != EAI_ERR_NOMEM ||
+        g_batch_train_calls != 0 || adaptive.cycles_run != 1) {
+        FAIL("negative batch size must return EAI_ERR_NOMEM without training"); return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -2014,6 +2076,7 @@ int main(void)
     test_sc_validation_bounds_and_license();
     test_fw_modbus_ops_linkage();
     test_fw_record_feedback_reports_rejected_sample();
+    test_fw_training_cycle_batch_contents();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
