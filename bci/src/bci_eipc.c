@@ -42,6 +42,10 @@ typedef struct {
     uint16_t payload_len;
 } eipc_bci_header_t;
 
+/* Largest signal frame (header + samples) assembled on the stack so it goes
+ * out in a single send(); bigger frames keep the two-send path. */
+#define EIPC_BCI_FRAME_MAX    1024
+
 static int eipc_send_raw(sock_t sock, const void *data, size_t len)
 {
     size_t sent = 0;
@@ -132,9 +136,12 @@ eai_status_t eai_bci_eipc_send_intent(eai_bci_eipc_t *eipc, const eai_bci_intent
 {
     if (!eipc || !intent) return EAI_ERR_INVALID;
 
-    /* Format intent as JSON */
-    char payload[512];
-    int plen = snprintf(payload, sizeof(payload),
+    /* Format intent as JSON, directly after room for the wire header so
+     * header and payload can go out in one send(). */
+    char frame[sizeof(eipc_bci_header_t) + 512];
+    char *payload = frame + sizeof(eipc_bci_header_t);
+    const size_t payload_cap = sizeof(frame) - sizeof(eipc_bci_header_t);
+    int plen = snprintf(payload, payload_cap,
         "{\"class\":%u,\"label\":\"%s\",\"confidence\":%.3f}",
         intent->class_id, intent->label, intent->confidence);
 
@@ -144,8 +151,15 @@ eai_status_t eai_bci_eipc_send_intent(eai_bci_eipc_t *eipc, const eai_bci_intent
         hdr.version = 1;
         hdr.payload_len = (uint16_t)plen;
 
-        if (eipc_send_raw((sock_t)eipc->socket_fd, &hdr, sizeof(hdr)) != 0 ||
-            eipc_send_raw((sock_t)eipc->socket_fd, payload, (size_t)plen) != 0) {
+        int rc;
+        if (plen >= 0 && (size_t)plen < payload_cap) {
+            memcpy(frame, &hdr, sizeof(hdr));
+            rc = eipc_send_raw((sock_t)eipc->socket_fd, frame, sizeof(hdr) + (size_t)plen);
+        } else {
+            rc = (eipc_send_raw((sock_t)eipc->socket_fd, &hdr, sizeof(hdr)) != 0 ||
+                  eipc_send_raw((sock_t)eipc->socket_fd, payload, (size_t)plen) != 0) ? -1 : 0;
+        }
+        if (rc != 0) {
             EAI_LOG_WARN("bci", "BCI EIPC: send intent failed, connection lost");
             eipc->connected = false;
             return EAI_ERR_CONNECT;
@@ -173,8 +187,17 @@ eai_status_t eai_bci_eipc_stream_signal(eai_bci_eipc_t *eipc, const eai_bci_samp
         hdr.version = 1;
         hdr.payload_len = payload_len;
 
-        if (eipc_send_raw((sock_t)eipc->socket_fd, &hdr, sizeof(hdr)) != 0 ||
-            eipc_send_raw((sock_t)eipc->socket_fd, samples, payload_len) != 0) {
+        int rc;
+        if ((size_t)payload_len <= EIPC_BCI_FRAME_MAX - sizeof(hdr)) {
+            uint8_t frame[EIPC_BCI_FRAME_MAX];
+            memcpy(frame, &hdr, sizeof(hdr));
+            memcpy(frame + sizeof(hdr), samples, payload_len);
+            rc = eipc_send_raw((sock_t)eipc->socket_fd, frame, sizeof(hdr) + payload_len);
+        } else {
+            rc = (eipc_send_raw((sock_t)eipc->socket_fd, &hdr, sizeof(hdr)) != 0 ||
+                  eipc_send_raw((sock_t)eipc->socket_fd, samples, payload_len) != 0) ? -1 : 0;
+        }
+        if (rc != 0) {
             EAI_LOG_WARN("bci", "BCI EIPC: stream signal failed");
             eipc->connected = false;
             return EAI_ERR_CONNECT;

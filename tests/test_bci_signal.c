@@ -7,6 +7,12 @@
 #include <math.h>
 #include "eai/common.h"
 #include "eai_bci/eai_bci.h"
+#if defined(EAI_EIPC_ENABLED) && defined(EAI_HAS_HOST_SOCKETS)
+#include <stdint.h>
+#include <stdlib.h>
+#include "eai_bci/eipc.h"
+#include "test_net_util.h"
+#endif
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
@@ -259,6 +265,78 @@ static void test_signal_and_preprocess_guards(void)
     PASS();
 }
 
+#if defined(EAI_EIPC_ENABLED) && defined(EAI_HAS_HOST_SOCKETS)
+/* Append one EIPC BCI frame: type, version 1, host-order uint16 length, payload. */
+static size_t eipc_encode_frame(uint8_t *out, uint8_t type, const void *payload, uint16_t len)
+{
+    out[0] = type;
+    out[1] = 1;
+    memcpy(out + 2, &len, sizeof(len));
+    memcpy(out + 4, payload, len);
+    return 4u + len;
+}
+
+/* The bytes a loopback peer receives must be exactly header + payload for an
+ * intent, a small signal frame and one too big for the single-send buffer. */
+static void test_eipc_wire_bytes(void)
+{
+    TEST(eipc_wire_bytes);
+    int port = 0;
+    eai_test_sock_t lfd = eai_test_start_loopback_listener(&port, 2000);
+    if (lfd == EAI_TEST_SOCK_INVALID) { FAIL("listener"); return; }
+
+    char endpoint[64];
+    snprintf(endpoint, sizeof(endpoint), "127.0.0.1:%d", port);
+    eai_bci_eipc_t eipc;
+    if (eai_bci_eipc_init(&eipc, endpoint) != EAI_OK || !eipc.connected) {
+        eai_test_sock_close(lfd);
+        FAIL("eipc connect");
+        return;
+    }
+    eai_test_sock_t peer = eai_test_wait_accept(lfd, 2000, NULL);
+    if (peer == EAI_TEST_SOCK_INVALID) {
+        eai_bci_eipc_shutdown(&eipc);
+        eai_test_sock_close(lfd);
+        FAIL("accept");
+        return;
+    }
+
+    static eai_bci_sample_t small[4], big[40];
+    for (size_t i = 0; i < sizeof(small); i++) ((uint8_t *)small)[i] = (uint8_t)(i * 13 + 1);
+    for (size_t i = 0; i < sizeof(big); i++) ((uint8_t *)big)[i] = (uint8_t)(i * 7 + 3);
+    eai_bci_intent_t intent;
+    memset(&intent, 0, sizeof(intent));
+    intent.class_id = 3;
+    intent.confidence = 0.5f;
+    strcpy(intent.label, "left");
+
+    int ok = eai_bci_eipc_send_intent(&eipc, &intent) == EAI_OK &&
+             eai_bci_eipc_stream_signal(&eipc, small, 4) == EAI_OK &&
+             eai_bci_eipc_stream_signal(&eipc, big, 40) == EAI_OK;
+    eai_bci_eipc_shutdown(&eipc);
+
+    static uint8_t got[4096], want[4096];
+    size_t got_len = 0;
+    for (;;) {
+        int n = recv(peer, (char *)got + got_len, (int)(sizeof(got) - got_len), 0);
+        if (n <= 0) break;
+        got_len += (size_t)n;
+        if (got_len == sizeof(got)) break;
+    }
+    eai_test_sock_close(peer);
+    eai_test_sock_close(lfd);
+
+    static const char json[] = "{\"class\":3,\"label\":\"left\",\"confidence\":0.500}";
+    size_t n = eipc_encode_frame(want, 0x01, json, (uint16_t)(sizeof(json) - 1));
+    n += eipc_encode_frame(want + n, 0x02, small, (uint16_t)sizeof(small));
+    n += eipc_encode_frame(want + n, 0x02, big, (uint16_t)sizeof(big));
+
+    if (!ok) FAIL("send failed");
+    else if (got_len != n || memcmp(got, want, n) != 0) FAIL("bytes on the wire differ");
+    else PASS();
+}
+#endif
+
 int main(void)
 {
     printf("=== EAI BCI Signal Tests ===\n");
@@ -273,6 +351,9 @@ int main(void)
     test_preprocess_sample();
     test_signal_clear();
     test_signal_and_preprocess_guards();
+#if defined(EAI_EIPC_ENABLED) && defined(EAI_HAS_HOST_SOCKETS)
+    test_eipc_wire_bytes();
+#endif
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
