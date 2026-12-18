@@ -15,6 +15,23 @@
 
 typedef NTSTATUS (WINAPI *RtlGetVersionPtr)(PRTL_OSVERSIONINFOW);
 
+/* ntdll.dll is mapped into every process and never unloaded, so the address
+ * of RtlGetVersion is fixed for the process lifetime: look it up once.
+ * Concurrent first calls race benignly (each stores the same value). */
+static RtlGetVersionPtr win_rtl_get_version(void)
+{
+    static RtlGetVersionPtr cached;
+    RtlGetVersionPtr fn = cached;
+    if (!fn) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll) {
+            fn = (RtlGetVersionPtr)GetProcAddress(ntdll, "RtlGetVersion");
+            cached = fn;
+        }
+    }
+    return fn;
+}
+
 static eai_status_t win_hal_init(eai_platform_t *plat)
 {
     EAI_LOG_INFO(LOG_MOD, "Windows HAL core initialized");
@@ -32,16 +49,13 @@ static eai_status_t win_hal_get_device_info(eai_platform_t *plat, char *buf, siz
     memset(&vi, 0, sizeof(vi));
     vi.dwOSVersionInfoSize = sizeof(vi);
 
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (ntdll) {
-        RtlGetVersionPtr fn = (RtlGetVersionPtr)GetProcAddress(ntdll, "RtlGetVersion");
-        if (fn && fn(&vi) == 0) {
-            snprintf(buf, buf_size, "Windows %lu.%lu (Build %lu)",
-                     (unsigned long)vi.dwMajorVersion,
-                     (unsigned long)vi.dwMinorVersion,
-                     (unsigned long)vi.dwBuildNumber);
-            return EAI_OK;
-        }
+    RtlGetVersionPtr fn = win_rtl_get_version();
+    if (fn && fn(&vi) == 0) {
+        snprintf(buf, buf_size, "Windows %lu.%lu (Build %lu)",
+                 (unsigned long)vi.dwMajorVersion,
+                 (unsigned long)vi.dwMinorVersion,
+                 (unsigned long)vi.dwBuildNumber);
+        return EAI_OK;
     }
     snprintf(buf, buf_size, "Windows (version unknown)");
     return EAI_OK;
@@ -61,9 +75,17 @@ static eai_status_t win_hal_get_cpu_temp(eai_platform_t *plat, float *temp_c)
 
 static int win_hal_get_cpu_count(eai_platform_t *plat)
 {
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    return (int)si.dwNumberOfProcessors;
+    /* The processor count is fixed for the process; query it once.
+     * dwNumberOfProcessors is never 0, so 0 means "not queried yet". */
+    static int cached;
+    int n = cached;
+    if (n == 0) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        n = (int)si.dwNumberOfProcessors;
+        cached = n;
+    }
+    return n;
 }
 
 const eai_hal_core_ops_t eai_hal_windows_core_ops = {

@@ -66,6 +66,60 @@ static void test_hal_core_cpu_count(void)
     PASS();
 }
 
+#ifdef _WIN32
+#include <windows.h>
+#include <winternl.h>
+
+/* Repeated device-info / cpu-count calls must keep matching what the OS
+ * reports directly, for both the HAL core and the legacy platform ops. */
+static void test_hal_windows_queries_repeat_match_os(void)
+{
+    TEST(hal_windows_queries_repeat_match_os);
+    typedef NTSTATUS (WINAPI *rtl_get_version_fn)(PRTL_OSVERSIONINFOW);
+    char expect[256], expect_small[8];
+    RTL_OSVERSIONINFOW vi;
+    memset(&vi, 0, sizeof(vi));
+    vi.dwOSVersionInfoSize = sizeof(vi);
+    rtl_get_version_fn fn = (rtl_get_version_fn)GetProcAddress(
+        GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    if (fn && fn(&vi) == 0) {
+        snprintf(expect, sizeof(expect), "Windows %lu.%lu (Build %lu)",
+                 (unsigned long)vi.dwMajorVersion, (unsigned long)vi.dwMinorVersion,
+                 (unsigned long)vi.dwBuildNumber);
+    } else {
+        snprintf(expect, sizeof(expect), "Windows (version unknown)");
+    }
+    snprintf(expect_small, sizeof(expect_small), "%s", expect);
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+
+    eai_platform_t plat;
+    memset(&plat, 0, sizeof(plat));
+    for (int i = 0; i < 3; i++) {
+        char core[256], legacy[256], small[8];
+        memset(core, 0x7F, sizeof(core));
+        memset(legacy, 0x7F, sizeof(legacy));
+        memset(small, 0x7F, sizeof(small));
+        if (CORE_OPS.get_device_info(&plat, core, sizeof(core)) != EAI_OK ||
+            eai_platform_windows_ops.get_device_info(&plat, legacy, sizeof(legacy)) != EAI_OK ||
+            CORE_OPS.get_device_info(&plat, small, sizeof(small)) != EAI_OK) {
+            FAIL("get_device_info failed");
+            return;
+        }
+        if (strcmp(core, expect) != 0 || strcmp(legacy, expect) != 0 ||
+            strcmp(small, expect_small) != 0) {
+            FAIL("device info differs from RtlGetVersion");
+            return;
+        }
+        if (CORE_OPS.get_cpu_count(&plat) != (int)si.dwNumberOfProcessors) {
+            FAIL("cpu count differs from GetSystemInfo");
+            return;
+        }
+    }
+    PASS();
+}
+#endif
+
 static void test_hal_memory_info(void)
 {
     TEST(hal_memory_info);
@@ -146,6 +200,9 @@ int main(void)
     test_hal_core_init();
     test_hal_core_device_info();
     test_hal_core_cpu_count();
+#ifdef _WIN32
+    test_hal_windows_queries_repeat_match_os();
+#endif
     test_hal_memory_info();
     test_hal_memory_aligned_alloc();
     test_hal_timer_monotonic();
