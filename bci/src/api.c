@@ -132,13 +132,23 @@ EAI_BCI_EXPORT int eai_bci_get_signal(eai_bci_handle_t *h, float *buffer,
 {
     if (!h || !buffer) return -1;
 
-    eai_bci_sample_t window[256];
-    int got = eai_bci_signal_get_window(&h->pipeline.signal_buf, window, max_samples);
+    /* Copy the requested channel floats straight out of the ring instead of
+     * staging whole samples through a window copy. The state check, sample
+     * count and start index are those of eai_bci_signal_get_window(). */
+    const eai_bci_signal_t *sig = &h->pipeline.signal_buf;
+    int got = 0;
+    if (sig->num_channels > 0 && sig->num_channels <= EAI_BCI_MAX_CHANNELS &&
+        sig->head >= 0 && sig->head < EAI_BCI_RING_SIZE &&
+        sig->count >= 0 && sig->count <= EAI_BCI_RING_SIZE && max_samples > 0) {
+        got = (max_samples < sig->count) ? max_samples : sig->count;
+    }
+    int start = (sig->head - got + EAI_BCI_RING_SIZE) % EAI_BCI_RING_SIZE;
 
     int ch = max_channels < h->device.num_channels ? max_channels : h->device.num_channels;
     for (int s = 0; s < got; s++) {
+        const eai_bci_sample_t *src = &sig->samples[(start + s) % EAI_BCI_RING_SIZE];
         for (int c = 0; c < ch; c++) {
-            buffer[s * ch + c] = window[s].channels[c];
+            buffer[s * ch + c] = src->channels[c];
         }
     }
     if (samples_out) *samples_out = got;

@@ -155,6 +155,86 @@ static void test_a_created_handle_still_runs(void)
     PASS();
 }
 
+/* Run a handle for `steps` pipeline steps, then rebuild the same ring with a
+ * separately driven pipeline (the simulator restarts from the same seed) and
+ * check that eai_bci_get_signal returns the newest samples, oldest first,
+ * channel-major per sample, for a range of sizes. */
+static int get_signal_matches_ring(int steps)
+{
+    static const int sizes[][2] = {
+        {256, 4}, {300, 4}, {100, 4}, {100, 2}, {1, 3}, {17, 8},
+        {40, 1}, {0, 4}, {-3, 4}, {50, 0}, {50, -2},
+    };
+    enum { NSIZES = sizeof(sizes) / sizeof(sizes[0]),
+           BUF_LEN = EAI_BCI_RING_SIZE * EAI_BCI_MAX_CHANNELS + 8 };
+    const float sentinel = -12345.0f;
+    int results[NSIZES];
+    static float results_buf[NSIZES][BUF_LEN];
+
+    eai_bci_handle_t *h = eai_bci_create("simulator", "threshold", NULL);
+    if (!h || eai_bci_start(h) != 0) { if (h) eai_bci_destroy(h); return 0; }
+    for (int i = 0; i < steps; i++) {
+        if (eai_bci_poll(h) != 0) { eai_bci_destroy(h); return 0; }
+    }
+    int nch = eai_bci_get_channel_count(h);
+    for (int k = 0; k < NSIZES; k++) {
+        for (int i = 0; i < BUF_LEN; i++) results_buf[k][i] = sentinel;
+        results[k] = -99;
+        if (eai_bci_get_signal(h, results_buf[k], sizes[k][0], sizes[k][1], &results[k]) != 0) {
+            eai_bci_destroy(h);
+            return 0;
+        }
+    }
+    eai_bci_stop(h);
+    eai_bci_destroy(h);
+
+    eai_bci_device_t dev;
+    eai_bci_decoder_t dec;
+    eai_bci_pipeline_t pipe;
+    if (eai_bci_device_init(&dev, &eai_bci_device_simulator_ops, NULL, 0) != EAI_OK ||
+        eai_bci_decoder_init(&dec, &eai_bci_decoder_threshold_ops, NULL, 0) != EAI_OK ||
+        eai_bci_pipeline_init(&pipe, &dev, &dec, NULL, 1.0f, 50.0f, 50.0f) != EAI_OK ||
+        eai_bci_pipeline_start(&pipe) != EAI_OK)
+        return 0;
+    for (int i = 0; i < steps; i++) {
+        if (eai_bci_pipeline_step(&pipe) != EAI_OK) return 0;
+    }
+    static eai_bci_sample_t ring[EAI_BCI_RING_SIZE];
+    int filled = pipe.signal_buf.count;
+    /* Oldest-first copy of the ring, read by index from the public struct. */
+    for (int i = 0; i < filled; i++)
+        ring[i] = pipe.signal_buf.samples[(pipe.signal_buf.head - filled + i + EAI_BCI_RING_SIZE) %
+                                          EAI_BCI_RING_SIZE];
+    eai_bci_pipeline_shutdown(&pipe);
+
+    for (int k = 0; k < NSIZES; k++) {
+        int want_n = sizes[k][0] <= 0 ? 0 : (sizes[k][0] < filled ? sizes[k][0] : filled);
+        int ch = sizes[k][1] < nch ? sizes[k][1] : nch;
+        if (results[k] != want_n) return 0;
+        int written = ch > 0 ? want_n * ch : 0;
+        for (int s = 0; s < want_n && ch > 0; s++) {
+            for (int c = 0; c < ch; c++) {
+                float want = ring[filled - want_n + s].channels[c];
+                if (memcmp(&want, &results_buf[k][s * ch + c], sizeof(float)) != 0) return 0;
+            }
+        }
+        for (int i = written; i < BUF_LEN; i++) {
+            if (results_buf[k][i] != sentinel) return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_get_signal_wrapped_ring(void)
+{
+    TEST(get_signal_wrapped_ring);
+    /* 2 steps = 32 samples (partial ring); 20 steps = 320 samples, so the
+     * ring has wrapped and head sits mid-buffer. */
+    if (!get_signal_matches_ring(2)) { FAIL("partial ring mismatch"); return; }
+    if (!get_signal_matches_ring(20)) { FAIL("wrapped ring mismatch"); return; }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI BCI C API Tests ===\n");
@@ -169,6 +249,7 @@ int main(void)
     test_acquisition_stubs_are_not_selectable();
     test_tinyml_decoder_is_unavailable();
     test_a_created_handle_still_runs();
+    test_get_signal_wrapped_ring();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
