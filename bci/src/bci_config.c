@@ -7,6 +7,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 
 eai_status_t eai_bci_config_defaults(eai_bci_config_t *cfg)
 {
@@ -118,7 +119,11 @@ eai_status_t eai_bci_config_load(eai_bci_config_t *cfg, const char *path)
         }
     }
 
-    fclose(f);
+    if (ferror(f)) {
+        fclose(f);
+        return EAI_ERR_IO;
+    }
+    if (fclose(f) != 0) return EAI_ERR_IO;
     EAI_LOG_INFO("bci", "BCI config: loaded from '%s' (%d lines parsed)", path, line_num);
     return EAI_OK;
 }
@@ -133,10 +138,18 @@ eai_status_t eai_bci_config_validate(const eai_bci_config_t *cfg)
     if (cfg->sample_rate_hz == 0 || cfg->sample_rate_hz > 10000)
         return EAI_ERR_CONFIG;
 
-    if (cfg->filter_low_hz >= cfg->filter_high_hz)
+    if (!isfinite(cfg->filter_low_hz) || !isfinite(cfg->filter_high_hz) ||
+        !isfinite(cfg->notch_hz))
         return EAI_ERR_CONFIG;
 
-    if (cfg->filter_high_hz > (float)cfg->sample_rate_hz / 2.0f)
+    float nyquist = (float)cfg->sample_rate_hz * 0.5f;
+    if (cfg->filter_low_hz <= 0.0f || cfg->filter_low_hz >= cfg->filter_high_hz)
+        return EAI_ERR_CONFIG;
+
+    if (cfg->filter_high_hz >= nyquist)
+        return EAI_ERR_CONFIG;
+
+    if (cfg->notch_hz <= 0.0f || cfg->notch_hz >= nyquist)
         return EAI_ERR_CONFIG;
 
     return EAI_OK;
