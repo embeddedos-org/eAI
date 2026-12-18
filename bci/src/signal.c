@@ -62,10 +62,11 @@ int eai_bci_signal_get_window(const eai_bci_signal_t *sig, eai_bci_sample_t *out
     int available = (window_size < sig->count) ? window_size : sig->count;
     int start = (sig->head - available + EAI_BCI_RING_SIZE) % EAI_BCI_RING_SIZE;
 
-    for (int i = 0; i < available; i++) {
-        int idx = (start + i) % EAI_BCI_RING_SIZE;
-        out[i] = sig->samples[idx];
-    }
+    /* The window is at most two contiguous runs of the ring. */
+    int first = EAI_BCI_RING_SIZE - start;
+    if (first > available) first = available;
+    memcpy(out, &sig->samples[start], (size_t)first * sizeof(*out));
+    memcpy(out + first, &sig->samples[0], (size_t)(available - first) * sizeof(*out));
     return available;
 }
 
@@ -218,10 +219,16 @@ float eai_bci_band_power(const eai_bci_signal_t *sig, int channel, int window_si
     int n = (window_size < sig->count) ? window_size : sig->count;
     int start = (sig->head - n + EAI_BCI_RING_SIZE) % EAI_BCI_RING_SIZE;
 
+    /* Two contiguous runs of the ring, summed oldest first as before. */
+    int first = EAI_BCI_RING_SIZE - start;
+    if (first > n) first = n;
     float sum_sq = 0.0f;
-    for (int i = 0; i < n; i++) {
-        int idx = (start + i) % EAI_BCI_RING_SIZE;
-        float v = sig->samples[idx].channels[channel];
+    for (int i = start; i < start + first; i++) {
+        float v = sig->samples[i].channels[channel];
+        sum_sq += v * v;
+    }
+    for (int i = 0; i < n - first; i++) {
+        float v = sig->samples[i].channels[channel];
         sum_sq += v * v;
     }
     return sum_sq / (float)n;

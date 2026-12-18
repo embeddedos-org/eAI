@@ -3,6 +3,7 @@
 // ISO/IEC 25000 | ISO/IEC/IEEE 15288:2023
 
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <math.h>
 #include "eai/common.h"
@@ -105,6 +106,65 @@ static void test_band_power(void)
 
     float power = eai_bci_band_power(&sig, 0, 64);
     if (fabsf(power - 9.0f) > 0.01f) { FAIL("expected power ~9.0"); return; }
+    PASS();
+}
+
+/* Window copy and band power over a wrapped ring, for windows that end
+ * before, at and after the physical end of the buffer, must match a plain
+ * oldest-first modulo walk: same samples, and the same float sum (same
+ * summation order) bit for bit. */
+static void test_ring_window_and_power_wrapped(void)
+{
+    TEST(ring_window_and_power_wrapped);
+    static eai_bci_signal_t sig;
+    eai_bci_signal_init(&sig, 3, 250);
+
+    eai_bci_sample_t sample;
+    memset(&sample, 0, sizeof(sample));
+    uint32_t x = 2463534242u;
+    const int pushed = EAI_BCI_RING_SIZE + 44;   /* head ends at 44 */
+    for (int i = 0; i < pushed; i++) {
+        for (int c = 0; c < 3; c++) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            sample.channels[c] = (float)(x & 0xFFFFF) / 1000.0f - 500.0f;
+        }
+        sample.timestamp_us = (uint64_t)i;
+        sample.quality = (uint8_t)i;
+        eai_bci_signal_push(&sig, &sample);
+    }
+
+    static const int sizes[] = {1, 16, 44, 45, 100, EAI_BCI_RING_SIZE - 44,
+                                EAI_BCI_RING_SIZE - 43, EAI_BCI_RING_SIZE,
+                                EAI_BCI_RING_SIZE + 10};
+    static eai_bci_sample_t window[EAI_BCI_RING_SIZE];
+    for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+        int want_n = sizes[k] < EAI_BCI_RING_SIZE ? sizes[k] : EAI_BCI_RING_SIZE;
+        int start = (sig.head - want_n + EAI_BCI_RING_SIZE) % EAI_BCI_RING_SIZE;
+        int got = eai_bci_signal_get_window(&sig, window, sizes[k]);
+        if (got != want_n) { FAIL("window length"); return; }
+        for (int i = 0; i < got; i++) {
+            const eai_bci_sample_t *ref = &sig.samples[(start + i) % EAI_BCI_RING_SIZE];
+            if (memcmp(window[i].channels, ref->channels, sizeof(ref->channels)) != 0 ||
+                window[i].timestamp_us != ref->timestamp_us ||
+                window[i].quality != ref->quality) {
+                FAIL("window sample differs");
+                return;
+            }
+        }
+        for (int c = 0; c < 3; c++) {
+            float sum_sq = 0.0f;
+            for (int i = 0; i < want_n; i++) {
+                float v = sig.samples[(start + i) % EAI_BCI_RING_SIZE].channels[c];
+                sum_sq += v * v;
+            }
+            float want = sum_sq / (float)want_n;
+            float power = eai_bci_band_power(&sig, c, sizes[k]);
+            if (memcmp(&want, &power, sizeof(float)) != 0) {
+                FAIL("band power differs");
+                return;
+            }
+        }
+    }
     PASS();
 }
 
@@ -268,6 +328,7 @@ int main(void)
     test_signal_ring_wrap();
     test_signal_get_window();
     test_band_power();
+    test_ring_window_and_power_wrapped();
     test_preprocess_init();
     test_bandpass_edges();
     test_preprocess_sample();
