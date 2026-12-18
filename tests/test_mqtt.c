@@ -147,6 +147,8 @@ typedef enum {
     MOCK_BROKER_TRUNCATED_PUBLISH,
     MOCK_BROKER_SHORT_PUBLISH_HDR,
     MOCK_BROKER_OVERSIZED_PUBLISH,
+    MOCK_BROKER_HEADER_ONLY,
+    MOCK_BROKER_TWO_BYTE_LENGTH,
 } mock_broker_mode_t;
 
 typedef struct {
@@ -187,6 +189,17 @@ static void *mock_broker_thread(void *arg)
                     /* PUBLISH remaining=1 (< 2) */
                     const uint8_t bad[3] = { 0x30, 0x01, 0x00 };
                     send(cli, (const char *)bad, sizeof(bad), 0);
+                } else if (srv->mode == MOCK_BROKER_HEADER_ONLY) {
+                    /* fixed-header byte, then the stream ends */
+                    const uint8_t bad[1] = { 0x30 };
+                    send(cli, (const char *)bad, sizeof(bad), 0);
+                } else if (srv->mode == MOCK_BROKER_TWO_BYTE_LENGTH) {
+                    /* PUBLISH topic "t/a", 200-byte payload: remaining 205 = 0xCD 0x01 */
+                    uint8_t pub[3 + 2 + 3 + 200];  /* hdr + 2 length bytes, topic len, topic, payload */
+                    pub[0] = 0x30; pub[1] = 0xCD; pub[2] = 0x01;
+                    pub[3] = 0x00; pub[4] = 0x03; pub[5] = 't'; pub[6] = '/'; pub[7] = 'a';
+                    for (int i = 0; i < 200; i++) pub[8 + i] = (uint8_t)('A' + i % 26);
+                    send(cli, (const char *)pub, 8 + 200, 0);
                 } else if (srv->mode == MOCK_BROKER_OVERSIZED_PUBLISH) {
                     /* PUBLISH remaining=2000 (0xD0 0x0F) */
                     const uint8_t bad[3] = { 0x30, 0xD0, 0x0F };
@@ -438,6 +451,61 @@ static void run_malformed_read_case(const char *label, mock_broker_mode_t mode)
     PASS();
 }
 
+/* Connect to a broker in `mode`, read one packet into a 256-byte buffer. */
+static eai_status_t read_one_packet(mock_broker_mode_t mode, char *buf, size_t *nread,
+                                    eai_connector_state_t *state)
+{
+    mock_broker_t srv;
+    mqtt_thread_t th;
+    int port = 0;
+    if (start_broker(&srv, mode, &port, &th) != 0) return EAI_ERR_IO;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", port);
+    eai_kv_t params[3] = {
+        { "broker", "127.0.0.1" }, { "port", port_str }, { "timeout_ms", "1000" },
+    };
+    eai_fw_connector_t conn;
+    memset(&conn, 0, sizeof(conn));
+    eai_status_t st = eai_connector_mqtt_ops.connect(&conn, params, 3);
+    if (st == EAI_OK) {
+        st = eai_connector_mqtt_ops.read(&conn, "t", buf, 256, nread);
+        *state = conn.state;
+        if (conn.state == EAI_CONN_CONNECTED) eai_connector_mqtt_ops.disconnect(&conn);
+    }
+    stop_broker(&srv, th);
+    return st;
+}
+
+/* A stream that ends right after the fixed-header byte is a lost connection,
+ * not a protocol error: it has no remaining-length byte to judge. */
+static void test_mqtt_read_header_then_eof(void)
+{
+    TEST(mqtt_read_header_then_eof);
+    char buf[256];
+    size_t nread = 77;
+    eai_connector_state_t state = EAI_CONN_CONNECTED;
+    eai_status_t st = read_one_packet(MOCK_BROKER_HEADER_ONLY, buf, &nread, &state);
+    if (st != EAI_ERR_CONNECT || nread != 0 || state != EAI_CONN_DISCONNECTED) {
+        FAIL("header-only stream should return EAI_ERR_CONNECT and drop connection");
+        return;
+    }
+    PASS();
+}
+
+/* A remaining length that needs a continuation byte (205 = 0xCD 0x01). */
+static void test_mqtt_read_two_byte_remaining_length(void)
+{
+    TEST(mqtt_read_two_byte_remaining_length);
+    char buf[256];
+    size_t nread = 0;
+    eai_connector_state_t state = EAI_CONN_DISCONNECTED;
+    eai_status_t st = read_one_packet(MOCK_BROKER_TWO_BYTE_LENGTH, buf, &nread, &state);
+    int ok = (st == EAI_OK && nread == 200 && buf[200] == '\0');
+    for (int i = 0; ok && i < 200; i++) ok = (buf[i] == (char)('A' + i % 26));
+    if (!ok) { FAIL("200-byte payload not read intact"); return; }
+    PASS();
+}
+
 static void test_mqtt_read_rejects_bad_varint(void)
 {
     TEST(mqtt_read_rejects_bad_varint);
@@ -572,6 +640,8 @@ int main(void)
     test_mqtt_connect_validation_errors();
     test_mqtt_connect_sub_write_read_roundtrip();
     test_mqtt_rejects_oversized_topics_and_suback_fail();
+    test_mqtt_read_header_then_eof();
+    test_mqtt_read_two_byte_remaining_length();
     test_mqtt_read_rejects_bad_varint();
     test_mqtt_read_rejects_truncated_publish_underflow();
     test_mqtt_read_rejects_short_publish_hdr();

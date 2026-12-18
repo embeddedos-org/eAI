@@ -464,9 +464,12 @@ static eai_status_t mqtt_read(eai_fw_connector_t *conn, const char *topic,
     mqtt_ctx_t *ctx = (mqtt_ctx_t *)conn->ctx;
     if (!ctx || !ctx->connected) return EAI_ERR_CONNECT;
 
-    /* Read one MQTT packet from the socket */
-    uint8_t hdr[1];
-    if (mqtt_recv_raw(ctx, hdr, 1) != 0) {
+    /* Read one MQTT packet from the socket. Every packet has a fixed-header
+     * byte followed by at least one remaining-length byte, so both are read
+     * with one call rather than two; a stream that ends after the first
+     * byte fails exactly as before, with EAI_ERR_CONNECT. */
+    uint8_t hdr[2];
+    if (mqtt_recv_raw(ctx, hdr, 2) != 0) {
         mqtt_drop_connection(conn, ctx);
         return EAI_ERR_CONNECT;
     }
@@ -482,7 +485,9 @@ static eai_status_t mqtt_read(eai_fw_connector_t *conn, const char *topic,
             mqtt_drop_connection(conn, ctx);
             return EAI_ERR_PROTOCOL;
         }
-        if (mqtt_recv_raw(ctx, &byte, 1) != 0) {
+        if (varint_bytes == 0) {
+            byte = hdr[1];
+        } else if (mqtt_recv_raw(ctx, &byte, 1) != 0) {
             mqtt_drop_connection(conn, ctx);
             return EAI_ERR_CONNECT;
         }
