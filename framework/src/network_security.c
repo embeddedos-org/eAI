@@ -251,13 +251,8 @@ eai_status_t eai_fw_netsec_revoke_cert(eai_fw_network_security_t *ns, const char
     return EAI_OK;
 }
 
-eai_status_t eai_fw_netsec_check_cert(eai_fw_network_security_t *ns, const char *cn) {
-    if (!ns || !cn) return EAI_ERR_INVALID;
-    if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
-
-    int idx = find_cert_index(ns, cn);
-    if (idx < 0) return EAI_ERR_NOT_FOUND;
-
+/* Validity check of certs[idx], which the caller has already looked up. */
+static eai_status_t check_cert_at(eai_fw_network_security_t *ns, int idx) {
     uint64_t now = netsec_now();
     eai_certificate_t *c = &ns->certs[idx];
 
@@ -267,6 +262,16 @@ eai_status_t eai_fw_netsec_check_cert(eai_fw_network_security_t *ns, const char 
 
     c->status = EAI_CERT_VALID;
     return EAI_OK;
+}
+
+eai_status_t eai_fw_netsec_check_cert(eai_fw_network_security_t *ns, const char *cn) {
+    if (!ns || !cn) return EAI_ERR_INVALID;
+    if (!netsec_counts_valid(ns)) return EAI_ERR_INVALID;
+
+    int idx = find_cert_index(ns, cn);
+    if (idx < 0) return EAI_ERR_NOT_FOUND;
+
+    return check_cert_at(ns, idx);
 }
 
 eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
@@ -296,7 +301,7 @@ eai_status_t eai_fw_netsec_open_session(eai_fw_network_security_t *ns,
 
     int cert_idx = find_cert_index(ns, endpoint);
     if (cert_idx >= 0) {
-        eai_status_t cst = eai_fw_netsec_check_cert(ns, endpoint);
+        eai_status_t cst = check_cert_at(ns, cert_idx);
         if (cst != EAI_OK) {
             EAI_LOG_ERROR(MOD, "certificate rejected for %s (status=%d)",
                           endpoint, (int)ns->certs[cert_idx].status);

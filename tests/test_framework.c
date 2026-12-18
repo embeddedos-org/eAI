@@ -1772,6 +1772,48 @@ static void test_sc_validation_bounds_and_license(void)
     PASS();
 }
 
+/* open_session() checks the certificate it found for the endpoint, matched
+ * case-insensitively among several: that certificate's status is refreshed
+ * and decides the result, and the other certificates are left alone. */
+static void test_netsec_open_session_checks_matched_cert(void)
+{
+    TEST(netsec_open_session_checks_matched_cert);
+    uint64_t now = (uint64_t)time(NULL);
+    eai_fw_network_security_t ns;
+    if (eai_fw_netsec_init(&ns, NULL) != EAI_OK) {
+        FAIL("netsec init failed");
+        return;
+    }
+    if (eai_fw_netsec_add_cert(&ns, "a.local", "sha256:aa", now - 60, now + 3600, false) != EAI_OK ||
+        eai_fw_netsec_add_cert(&ns, "Old.Local", "sha256:bb", now - 7200, now - 60, false) != EAI_OK ||
+        eai_fw_netsec_add_cert(&ns, "Good.Local", "sha256:cc", now - 60, now + 3600, false) != EAI_OK ||
+        eai_fw_netsec_pin_cert(&ns, "old.local") != EAI_OK ||
+        eai_fw_netsec_pin_cert(&ns, "good.local") != EAI_OK) {
+        FAIL("cert setup failed");
+        return;
+    }
+
+    /* Pretend both statuses are stale so only open_session's check can set them. */
+    ns.certs[1].status = EAI_CERT_VALID;
+    ns.certs[2].status = EAI_CERT_EXPIRED;
+    if (eai_fw_netsec_open_session(&ns, "OLD.local", EAI_TLS_1_3, false) != EAI_ERR_PERMISSION ||
+        ns.certs[1].status != EAI_CERT_EXPIRED) {
+        FAIL("expired cert matched by case-insensitive endpoint was not rejected");
+        return;
+    }
+    if (ns.certs[0].status != EAI_CERT_VALID || ns.certs[2].status != EAI_CERT_EXPIRED) {
+        FAIL("open_session touched a certificate it did not match");
+        return;
+    }
+    if (eai_fw_netsec_open_session(&ns, "good.LOCAL", EAI_TLS_1_3, false) != EAI_OK ||
+        ns.certs[2].status != EAI_CERT_VALID || ns.session_count != 1 ||
+        strcmp(ns.sessions[0].endpoint, "good.LOCAL") != 0) {
+        FAIL("valid pinned cert matched by case-insensitive endpoint did not open a session");
+        return;
+    }
+    PASS();
+}
+
 static void test_netsec_replace_cert_lifecycle(void)
 {
     TEST(netsec_replace_cert_lifecycle);
@@ -2009,6 +2051,7 @@ int main(void)
     test_netsec_duplicate_and_aliased_sessions();
     test_netsec_rejects_out_of_range_counts();
     test_netsec_replace_cert_lifecycle();
+    test_netsec_open_session_checks_matched_cert();
     test_sc_duplicate_name_blocked_vendor_not_shadowed();
     test_sc_trust_downgrade_and_add_invalidate_verification();
     test_sc_validation_bounds_and_license();
