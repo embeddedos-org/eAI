@@ -12,9 +12,34 @@
 
 #define MOD "federated"
 
+static bool fed_role_valid(eai_fed_role_t role) {
+    return role == EAI_FED_COORDINATOR || role == EAI_FED_PARTICIPANT;
+}
+
+static bool fed_config_valid(const eai_fed_config_t *cfg) {
+    if (!cfg) return false;
+    if (!isfinite(cfg->learning_rate) || cfg->learning_rate <= 0.0f) return false;
+    if (cfg->local_epochs == 0 || cfg->min_participants == 0 ||
+        cfg->min_participants > EAI_FED_MAX_PARTICIPANTS || cfg->max_rounds == 0)
+        return false;
+    if (!isfinite(cfg->target_loss) || cfg->target_loss < 0.0f) return false;
+    if (cfg->privacy.enabled) {
+        if (!isfinite(cfg->privacy.epsilon) || cfg->privacy.epsilon <= 0.0f) return false;
+        if (!isfinite(cfg->privacy.delta) || cfg->privacy.delta < 0.0f || cfg->privacy.delta > 1.0f)
+            return false;
+    }
+    return true;
+}
+
+static bool fed_valid_state(const eai_fw_federated_t *fed) {
+    return fed && fed->participant_count >= 0 &&
+           fed->participant_count <= EAI_FED_MAX_PARTICIPANTS;
+}
+
 eai_status_t eai_fw_fed_init(eai_fw_federated_t *fed, eai_fed_role_t role,
                               const eai_fed_config_t *config) {
-    if (!fed) return EAI_ERR_INVALID;
+    if (!fed || !fed_role_valid(role)) return EAI_ERR_INVALID;
+    if (config && !fed_config_valid(config)) return EAI_ERR_INVALID;
     memset(fed, 0, sizeof(*fed));
     fed->role = role;
     fed->state = EAI_FED_IDLE;
@@ -48,7 +73,9 @@ eai_status_t eai_fw_fed_set_runtime(eai_fw_federated_t *fed, eai_runtime_t *rt) 
 }
 
 eai_status_t eai_fw_fed_add_participant(eai_fw_federated_t *fed, const char *device_id) {
-    if (!fed || !device_id) return EAI_ERR_INVALID;
+    if (!fed_valid_state(fed) || !device_id || device_id[0] == '\0' ||
+        strlen(device_id) >= EAI_FED_DEVICE_ID_MAX)
+        return EAI_ERR_INVALID;
     if (fed->participant_count >= EAI_FED_MAX_PARTICIPANTS) return EAI_ERR_NOMEM;
 
     for (int i = 0; i < fed->participant_count; i++) {
@@ -70,7 +97,7 @@ eai_status_t eai_fw_fed_add_participant(eai_fw_federated_t *fed, const char *dev
 }
 
 eai_status_t eai_fw_fed_remove_participant(eai_fw_federated_t *fed, const char *device_id) {
-    if (!fed || !device_id) return EAI_ERR_INVALID;
+    if (!fed_valid_state(fed) || !device_id) return EAI_ERR_INVALID;
 
     for (int i = 0; i < fed->participant_count; i++) {
         if (strcmp(fed->participants[i].device_id, device_id) == 0) {
@@ -83,7 +110,12 @@ eai_status_t eai_fw_fed_remove_participant(eai_fw_federated_t *fed, const char *
 }
 
 eai_status_t eai_fw_fed_start_round(eai_fw_federated_t *fed) {
-    if (!fed) return EAI_ERR_INVALID;
+    if (!fed_valid_state(fed) || !fed_config_valid(&fed->config)) return EAI_ERR_INVALID;
+    if (fed->current_round >= fed->config.max_rounds) {
+        EAI_LOG_WARN(MOD, "max rounds reached (%u / %u)",
+                     fed->current_round, fed->config.max_rounds);
+        return EAI_ERR_INVALID;
+    }
 
     int active = 0;
     for (int i = 0; i < fed->participant_count; i++) {
@@ -114,7 +146,9 @@ eai_status_t eai_fw_fed_start_round(eai_fw_federated_t *fed) {
 
 eai_status_t eai_fw_fed_submit_update(eai_fw_federated_t *fed, const char *device_id,
                                        float loss, uint32_t samples) {
-    if (!fed || !device_id) return EAI_ERR_INVALID;
+    if (!fed_valid_state(fed) || !device_id || !isfinite(loss) ||
+        loss < 0.0f || samples == 0)
+        return EAI_ERR_INVALID;
 
     for (int i = 0; i < fed->participant_count; i++) {
         if (strcmp(fed->participants[i].device_id, device_id) == 0 &&
@@ -131,20 +165,25 @@ eai_status_t eai_fw_fed_submit_update(eai_fw_federated_t *fed, const char *devic
 }
 
 eai_status_t eai_fw_fed_aggregate(eai_fw_federated_t *fed) {
-    if (!fed) return EAI_ERR_INVALID;
+    if (!fed_valid_state(fed)) return EAI_ERR_INVALID;
 
     fed->state = EAI_FED_AGGREGATING;
 
-    float total_loss = 0.0f;
-    uint32_t total_samples = 0;
+    double total_loss = 0.0;
+    uint64_t total_samples = 0;
     int submitted = 0;
 
     for (int i = 0; i < fed->participant_count; i++) {
         /* A removed participant keeps its last submission; it is not part
          * of this round, so its update must not be averaged in. */
         if (fed->participants[i].active && fed->participants[i].submitted) {
-            total_loss += fed->participants[i].local_loss * fed->participants[i].samples_trained;
-            total_samples += fed->participants[i].samples_trained;
+            if (!isfinite(fed->participants[i].local_loss) ||
+                fed->participants[i].local_loss < 0.0f) {
+                continue;
+            }
+            total_loss += (double)fed->participants[i].local_loss *
+                          (double)fed->participants[i].samples_trained;
+            total_samples += (uint64_t)fed->participants[i].samples_trained;
             submitted++;
         }
     }
@@ -155,7 +194,7 @@ eai_status_t eai_fw_fed_aggregate(eai_fw_federated_t *fed) {
         return EAI_ERR_INVALID;
     }
 
-    fed->global_loss = total_loss / (float)total_samples;
+    fed->global_loss = (float)(total_loss / (double)total_samples);
 
     if (fed->config.privacy.enabled) {
         fed->cumulative_epsilon += fed->config.privacy.epsilon;
@@ -164,14 +203,22 @@ eai_status_t eai_fw_fed_aggregate(eai_fw_federated_t *fed) {
     }
 
     fed->state = EAI_FED_COMPLETE;
-    EAI_LOG_INFO(MOD, "round %u aggregated: global_loss=%.4f (%d participants, %u samples)",
-                 fed->current_round, fed->global_loss, submitted, total_samples);
+    EAI_LOG_INFO(MOD, "round %u aggregated: global_loss=%.4f (%d participants, %llu samples)",
+                 fed->current_round, fed->global_loss, submitted,
+                 (unsigned long long)total_samples);
     return EAI_OK;
 }
 
 eai_status_t eai_fw_fed_apply_privacy(eai_fw_federated_t *fed, float *weights, int count) {
     if (!fed || !weights || count <= 0) return EAI_ERR_INVALID;
     if (!fed->config.privacy.enabled) return EAI_OK;
+    if (!isfinite(fed->config.privacy.epsilon) || fed->config.privacy.epsilon <= 0.0f ||
+        !isfinite(fed->privacy_budget) || !isfinite(fed->cumulative_epsilon))
+        return EAI_ERR_INVALID;
+
+    for (int i = 0; i < count; i++) {
+        if (!isfinite(weights[i])) return EAI_ERR_INVALID;
+    }
 
     if (fed->cumulative_epsilon >= fed->privacy_budget) {
         EAI_LOG_ERROR(MOD, "privacy budget exhausted");
@@ -194,7 +241,7 @@ eai_status_t eai_fw_fed_apply_privacy(eai_fw_federated_t *fed, float *weights, i
 }
 
 bool eai_fw_fed_round_complete(const eai_fw_federated_t *fed) {
-    if (!fed) return false;
+    if (!fed_valid_state(fed)) return false;
 
     for (int i = 0; i < fed->participant_count; i++) {
         if (fed->participants[i].active && !fed->participants[i].submitted) {
@@ -213,7 +260,7 @@ bool eai_fw_fed_training_complete(const eai_fw_federated_t *fed) {
 }
 
 void eai_fw_fed_report(const eai_fw_federated_t *fed) {
-    if (!fed) return;
+    if (!fed_valid_state(fed)) return;
 
     const char *state_str;
     switch (fed->state) {

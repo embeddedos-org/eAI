@@ -65,15 +65,24 @@ typedef struct {
     char                  model_id[64];
 } eai_fw_federated_t;
 
+/* Initializes fed; rejects invalid role or invalid/non-finite config fields with
+ * EAI_ERR_INVALID without mutating *fed. */
 eai_status_t eai_fw_fed_init(eai_fw_federated_t *fed, eai_fed_role_t role,
                               const eai_fed_config_t *config);
 eai_status_t eai_fw_fed_set_runtime(eai_fw_federated_t *fed, eai_runtime_t *rt);
+/* device_id must be non-empty and < EAI_FED_DEVICE_ID_MAX bytes. */
 eai_status_t eai_fw_fed_add_participant(eai_fw_federated_t *fed, const char *device_id);
 eai_status_t eai_fw_fed_remove_participant(eai_fw_federated_t *fed, const char *device_id);
+/* Starts the next round if active participants >= min_participants and
+ * current_round < config.max_rounds. */
 eai_status_t eai_fw_fed_start_round(eai_fw_federated_t *fed);
+/* Records a round update; rejects non-finite/negative loss or samples == 0. */
 eai_status_t eai_fw_fed_submit_update(eai_fw_federated_t *fed, const char *device_id,
                                        float loss, uint32_t samples);
+/* Aggregates active submitted updates in 64-bit sample/loss accumulators. */
 eai_status_t eai_fw_fed_aggregate(eai_fw_federated_t *fed);
+/* Applies Gaussian DP noise when privacy is enabled; rejects invalid epsilon or
+ * non-finite weights with EAI_ERR_INVALID and exhausted budget with EAI_ERR_RESOURCE_BUDGET. */
 eai_status_t eai_fw_fed_apply_privacy(eai_fw_federated_t *fed, float *weights, int count);
 bool         eai_fw_fed_round_complete(const eai_fw_federated_t *fed);
 bool         eai_fw_fed_training_complete(const eai_fw_federated_t *fed);
