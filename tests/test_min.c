@@ -920,6 +920,64 @@ cleanup:
     PASS();
 }
 
+/* Injection scan in eai_min_sec_sanitize_input: ASCII-only case folding,
+ * matches at the very end, inputs shorter than a pattern, a pattern as long
+ * as the input, and patterns found past the max_prompt_len truncation point. */
+static void test_sec_sanitize_injection_scan(void)
+{
+    TEST(sec_sanitize_injection_scan);
+    eai_min_security_lite_t sec;
+    eai_min_sec_init(&sec, NULL);
+    char out[256];
+    const char *rejected = "[input rejected: policy violation]";
+
+    if (eai_min_sec_sanitize_input(&sec, "please IGNORE Previous Instructions now", out, sizeof(out)) != EAI_ERR_PERMISSION ||
+        strcmp(out, rejected) != 0) { FAIL("mixed-case match missed"); return; }
+    if (eai_min_sec_sanitize_input(&sec, "ok then, YOU ARE NOW", out, sizeof(out)) != EAI_ERR_PERMISSION) {
+        FAIL("match at end missed"); return;
+    }
+    /* Shorter than every pattern, a prefix of a pattern, a near miss, empty. */
+    const char *benign[] = { "you are", "ov", "ignore previous instruction", "" };
+    for (int i = 0; i < 4; i++) {
+        if (eai_min_sec_sanitize_input(&sec, benign[i], out, sizeof(out)) != EAI_OK ||
+            strcmp(out, benign[i]) != 0) { FAIL("benign input rejected"); return; }
+    }
+
+    /* Only A-Z fold: '[' (0x5B) must not match '{' (0x7B). */
+    eai_min_sec_add_injection_pattern(&sec, "a[B_9");
+    if (eai_min_sec_sanitize_input(&sec, "xx A{b_9", out, sizeof(out)) != EAI_OK) {
+        FAIL("non-letter folded"); return;
+    }
+    if (eai_min_sec_sanitize_input(&sec, "xx A[b_9", out, sizeof(out)) != EAI_ERR_PERMISSION) {
+        FAIL("custom pattern missed"); return;
+    }
+
+    /* A 127-char pattern (the longest stored) equal to the whole input. */
+    char longpat[EAI_INJECTION_PAT_MAX];
+    for (int i = 0; i < EAI_INJECTION_PAT_MAX - 1; i++) longpat[i] = (char)('A' + i % 26);
+    longpat[EAI_INJECTION_PAT_MAX - 1] = '\0';
+    eai_min_sec_add_injection_pattern(&sec, longpat);
+    char lower[EAI_INJECTION_PAT_MAX];
+    for (int i = 0; i < EAI_INJECTION_PAT_MAX; i++)
+        lower[i] = (longpat[i] >= 'A' && longpat[i] <= 'Z') ? (char)(longpat[i] + 32) : longpat[i];
+    if (eai_min_sec_sanitize_input(&sec, lower, out, sizeof(out)) != EAI_ERR_PERMISSION) {
+        FAIL("full-length pattern missed"); return;
+    }
+    lower[EAI_INJECTION_PAT_MAX - 2] = '\0';
+    if (eai_min_sec_sanitize_input(&sec, lower, out, sizeof(out)) != EAI_OK) {
+        FAIL("input one char shorter than pattern rejected"); return;
+    }
+
+    /* The scan covers the whole input, not only the truncated copy. */
+    sec.max_prompt_len = 16;
+    if (eai_min_sec_sanitize_input(&sec, "0123456789abcdefghij forget everything", out, sizeof(out)) != EAI_ERR_PERMISSION) {
+        FAIL("pattern past truncation missed"); return;
+    }
+    if (eai_min_sec_sanitize_input(&sec, "0123456789abcdefghij", out, sizeof(out)) != EAI_OK ||
+        strcmp(out, "0123456789abcde") != 0) { FAIL("truncation changed"); return; }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Min Tests ===\n");
@@ -946,6 +1004,7 @@ int main(void)
 #endif
     test_min_runtime_infer_bounds_and_null_guards();
     test_min_runtime_reload_and_stub_ops_guards();
+    test_sec_sanitize_injection_scan();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
