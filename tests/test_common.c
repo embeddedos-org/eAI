@@ -145,6 +145,44 @@ static void test_security_ctx(void)
     PASS();
 }
 
+/* Spacing variants for every manifest key. Expected values are what the
+ * sscanf-only parser on master produces: "key: %s" formats need the key at
+ * column 0 but accept zero or more whitespace after the ':', and the
+ * " ram_mb: %u" / " storage_mb: %u" formats skip any leading whitespace. */
+static void test_manifest_load_spacing_variants(void)
+{
+    TEST(manifest_load_spacing_variants);
+    const char *path = "eai_test_manifest_spacing.yaml";
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { FAIL("could not create temp manifest"); return; }
+    fputs("name:mymodel\n"
+          "name:   \n"                      /* no value: name kept */
+          "  version: 1.0\n"                /* indented: no match */
+          "version:\t2.1\n"
+          "hash:abc123\n"
+          "kind :llm\n"                     /* space before ':': no match */
+          "kind:vision\n"
+          "runtime:\vonnx\n"
+          "footprint:\n"
+          "  ram_mb: 128\n"
+          "\t\v storage_mb:256\n"
+          "ram_mb :64\n"                    /* space before ':': no match */
+          "  storage_mb:  x\n", fp);        /* not a number: no match */
+    fclose(fp);
+
+    eai_model_manifest_t m;
+    eai_status_t st = eai_manifest_load(&m, path);
+    remove(path);
+    if (st != EAI_OK) { FAIL("load failed"); return; }
+    if (strcmp(m.name, "mymodel") != 0 || strcmp(m.version, "2.1") != 0 ||
+        strcmp(m.hash, "abc123") != 0 || m.kind != EAI_MODEL_VISION ||
+        m.runtime != EAI_RUNTIME_ONNX || m.footprint.ram_mb != 128 ||
+        m.footprint.storage_mb != 256) {
+        FAIL("parsed manifest fields mismatch"); return;
+    }
+    PASS();
+}
+
 static void test_manifest_bounds(void)
 {
     TEST(manifest_bounds);
@@ -393,6 +431,7 @@ int main(void)
     test_tool_exec();
     test_security_ctx();
     test_manifest_bounds();
+    test_manifest_load_spacing_variants();
     test_status_strings();
     test_new_error_codes();
 
