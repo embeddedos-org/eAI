@@ -10,6 +10,11 @@
 
 #define LOG_MOD "mem-lite"
 
+static bool mem_lite_valid(const eai_mem_lite_t *mem)
+{
+    return mem && mem->count >= 0 && mem->count <= EAI_MEM_MAX_ENTRIES;
+}
+
 eai_status_t eai_mem_lite_init(eai_mem_lite_t *mem, const char *storage_path)
 {
     if (!mem) return EAI_ERR_INVALID;
@@ -21,13 +26,17 @@ eai_status_t eai_mem_lite_init(eai_mem_lite_t *mem, const char *storage_path)
 eai_status_t eai_mem_lite_set(eai_mem_lite_t *mem, const char *key, const char *value,
                                bool persistent)
 {
-    if (!mem || !key || !value) return EAI_ERR_INVALID;
+    if (!mem_lite_valid(mem) || !key || !value) return EAI_ERR_INVALID;
 
-    /* A key is stored cut to EAI_MEM_KEY_MAX - 1 characters, and get(),
-     * delete() and the update below compare the whole key. A longer key
-     * could never be found again, and each set() would add another entry,
-     * so refuse it instead of storing an entry nobody can reach. */
-    if (strlen(key) >= EAI_MEM_KEY_MAX) return EAI_ERR_INVALID;
+    /* Keys and values must fit without truncation, and record/field delimiters
+     * ('=' in keys, '\n'/'\r' in keys or values) must not split key=value
+     * lines on save/load. */
+    if (strlen(key) >= EAI_MEM_KEY_MAX || strlen(value) >= EAI_MEM_VALUE_MAX)
+        return EAI_ERR_INVALID;
+    if (strchr(key, '=') || strchr(key, '\n') || strchr(key, '\r'))
+        return EAI_ERR_INVALID;
+    if (strchr(value, '\n') || strchr(value, '\r'))
+        return EAI_ERR_INVALID;
 
     /* update existing entry */
     for (int i = 0; i < mem->count; i++) {
@@ -75,7 +84,7 @@ eai_status_t eai_mem_lite_set(eai_mem_lite_t *mem, const char *key, const char *
 
 const char *eai_mem_lite_get(const eai_mem_lite_t *mem, const char *key)
 {
-    if (!mem || !key) return NULL;
+    if (!mem_lite_valid(mem) || !key) return NULL;
     for (int i = 0; i < mem->count; i++) {
         if (strcmp(mem->entries[i].key, key) == 0) {
             return mem->entries[i].value;
@@ -86,7 +95,7 @@ const char *eai_mem_lite_get(const eai_mem_lite_t *mem, const char *key)
 
 eai_status_t eai_mem_lite_delete(eai_mem_lite_t *mem, const char *key)
 {
-    if (!mem || !key) return EAI_ERR_INVALID;
+    if (!mem_lite_valid(mem) || !key) return EAI_ERR_INVALID;
     for (int i = 0; i < mem->count; i++) {
         if (strcmp(mem->entries[i].key, key) == 0) {
             if (i < mem->count - 1) {
@@ -102,43 +111,59 @@ eai_status_t eai_mem_lite_delete(eai_mem_lite_t *mem, const char *key)
 
 eai_status_t eai_mem_lite_save(const eai_mem_lite_t *mem)
 {
-    if (!mem || !mem->storage_path) return EAI_ERR_INVALID;
+    if (!mem_lite_valid(mem) || !mem->storage_path || mem->storage_path[0] == '\0')
+        return EAI_ERR_INVALID;
 
     FILE *fp = fopen(mem->storage_path, "w");
     if (!fp) return EAI_ERR_IO;
 
     for (int i = 0; i < mem->count; i++) {
         if (mem->entries[i].persistent) {
-            fprintf(fp, "%s=%s\n", mem->entries[i].key, mem->entries[i].value);
+            if (fprintf(fp, "%s=%s\n", mem->entries[i].key, mem->entries[i].value) < 0) {
+                fclose(fp);
+                return EAI_ERR_IO;
+            }
         }
     }
 
-    fclose(fp);
+    if (fclose(fp) != 0) return EAI_ERR_IO;
     EAI_LOG_INFO(LOG_MOD, "saved memory to %s", mem->storage_path);
     return EAI_OK;
 }
 
 eai_status_t eai_mem_lite_load(eai_mem_lite_t *mem)
 {
-    if (!mem || !mem->storage_path) return EAI_ERR_INVALID;
+    if (!mem_lite_valid(mem) || !mem->storage_path || mem->storage_path[0] == '\0')
+        return EAI_ERR_INVALID;
 
     FILE *fp = fopen(mem->storage_path, "r");
     if (!fp) return EAI_ERR_IO;
 
     char line[EAI_MEM_KEY_MAX + EAI_MEM_VALUE_MAX + 2];
     while (fgets(line, sizeof(line), fp)) {
+        size_t len = strlen(line);
+        /* Drain over-long lines without parsing their tail as another record. */
+        if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+            int ch;
+            while ((ch = fgetc(fp)) != '\n' && ch != EOF) {}
+            continue;
+        }
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq = '\0';
         char *val = eq + 1;
-        /* strip newline */
-        size_t vlen = strlen(val);
-        if (vlen > 0 && val[vlen - 1] == '\n') val[vlen - 1] = '\0';
 
-        eai_mem_lite_set(mem, line, val, true);
+        (void)eai_mem_lite_set(mem, line, val, true);
     }
 
-    fclose(fp);
+    if (ferror(fp)) {
+        fclose(fp);
+        return EAI_ERR_IO;
+    }
+    if (fclose(fp) != 0) return EAI_ERR_IO;
     EAI_LOG_INFO(LOG_MOD, "loaded memory from %s", mem->storage_path);
     return EAI_OK;
 }
@@ -152,5 +177,5 @@ void eai_mem_lite_clear(eai_mem_lite_t *mem)
 
 int eai_mem_lite_count(const eai_mem_lite_t *mem)
 {
-    return mem ? mem->count : 0;
+    return mem_lite_valid(mem) ? mem->count : 0;
 }

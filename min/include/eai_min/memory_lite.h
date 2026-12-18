@@ -25,10 +25,17 @@ typedef struct {
 } eai_mem_lite_t;
 
 eai_status_t eai_mem_lite_init(eai_mem_lite_t *mem, const char *storage_path);
+/* Keys must be < EAI_MEM_KEY_MAX bytes and must not contain '=', '\n', or '\r';
+ * values must be < EAI_MEM_VALUE_MAX bytes and must not contain '\n' or '\r'.
+ * Invalid arguments or corrupted store bounds return EAI_ERR_INVALID. */
 eai_status_t eai_mem_lite_set(eai_mem_lite_t *mem, const char *key, const char *value, bool persistent);
 const char  *eai_mem_lite_get(const eai_mem_lite_t *mem, const char *key);
 eai_status_t eai_mem_lite_delete(eai_mem_lite_t *mem, const char *key);
+/* Persists persistent entries; returns EAI_ERR_INVALID on empty path or
+ * EAI_ERR_IO on open/write/close failure. */
 eai_status_t eai_mem_lite_save(const eai_mem_lite_t *mem);
+/* Loads key=value entries from storage_path, draining over-long lines,
+ * stripping CRLF endings, and returning EAI_ERR_IO on open/read/close error. */
 eai_status_t eai_mem_lite_load(eai_mem_lite_t *mem);
 void         eai_mem_lite_clear(eai_mem_lite_t *mem);
 int          eai_mem_lite_count(const eai_mem_lite_t *mem);
