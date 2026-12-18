@@ -76,8 +76,11 @@ eai_status_t eai_sensor_registry_init(eai_sensor_registry_t *reg);
 eai_status_t eai_sensor_register(eai_sensor_registry_t *reg, const char *name,
                                   eai_sensor_type_t type, eai_sensor_read_fn read_fn,
                                   void *user_data);
+/* Calibration fields must be finite with min_valid <= max_valid. */
 eai_status_t eai_sensor_calibrate(eai_sensor_registry_t *reg, const char *name,
                                    const eai_sensor_calibration_t *cal);
+/* Reads and calibrates sensor value; non-finite raw readings mark the sensor
+ * EAI_SENSOR_FAULT and return EAI_ERR_INVALID without poisoning the filter. */
 eai_status_t eai_sensor_read(eai_sensor_registry_t *reg, const char *name, float *value);
 eai_status_t eai_sensor_read_filtered(eai_sensor_registry_t *reg, const char *name, float *value);
 eai_status_t eai_sensor_set_stale_timeout(eai_sensor_registry_t *reg, const char *name,

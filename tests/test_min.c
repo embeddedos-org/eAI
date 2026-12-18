@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <stdint.h>
 #include "eai/common.h"
 #include "eai_min/eai_min.h"
 
@@ -920,6 +922,70 @@ cleanup:
     PASS();
 }
 
+static eai_status_t sensor_read_nan_cb(int id, float *value, void *user_data)
+{
+    (void)id; (void)user_data;
+    *value = NAN;
+    return EAI_OK;
+}
+
+static void test_obs_lite_and_sensor_guards(void)
+{
+    TEST(obs_lite_and_sensor_guards);
+
+    /* Non-finite CPU temperature must report UNKNOWN instead of OK. */
+    eai_min_obs_lite_t obs;
+    eai_min_obs_init(&obs);
+    obs.cpu_temp_c = NAN;
+    if (eai_min_obs_health_check(&obs) != EAI_HEALTH_UNKNOWN) {
+        FAIL("health_check failed open on NaN cpu_temp_c");
+        return;
+    }
+
+    /* High error_count must not wrap uint64_t multiplication back to HEALTH_OK. */
+    eai_min_obs_init(&obs);
+    eai_min_obs_counter_inc(&obs, "inference_count", 100);
+    eai_min_obs_counter_inc(&obs, "error_count", (UINT64_MAX / 10ULL) + 1ULL);
+    if (eai_min_obs_health_check(&obs) != EAI_HEALTH_DEGRADED) {
+        FAIL("health_check missed degraded error rate due to uint64 overflow");
+        return;
+    }
+
+    /* Latency tracker sample_count at UINT32_MAX must not wrap to 0. */
+    obs.inference_latency.sample_count = UINT32_MAX;
+    obs.inference_latency.total_us = UINT64_MAX - 5ULL;
+    if (eai_min_obs_record_latency(&obs, 100) != EAI_OK ||
+        obs.inference_latency.sample_count != UINT32_MAX ||
+        obs.inference_latency.total_us != UINT64_MAX) {
+        FAIL("latency tracker wrapped sample_count or total_us");
+        return;
+    }
+
+    /* Sensor calibration rejects NaN and inverted bounds; NaN read marks FAULT. */
+    eai_sensor_registry_t reg;
+    eai_sensor_registry_init(&reg);
+    if (eai_sensor_register(&reg, "", EAI_SENSOR_TEMPERATURE, sensor_read_nan_cb, NULL) != EAI_ERR_INVALID ||
+        eai_sensor_register(&reg, "s1", EAI_SENSOR_TEMPERATURE, sensor_read_nan_cb, NULL) != EAI_OK) {
+        FAIL("sensor register validation failed");
+        return;
+    }
+    eai_sensor_calibration_t bad_nan = { NAN, 1.0f, 0.0f, 10.0f };
+    eai_sensor_calibration_t bad_rng = { 0.0f, 1.0f, 10.0f, 0.0f };
+    if (eai_sensor_calibrate(&reg, "s1", &bad_nan) != EAI_ERR_INVALID ||
+        eai_sensor_calibrate(&reg, "s1", &bad_rng) != EAI_ERR_INVALID) {
+        FAIL("sensor calibrate accepted invalid calibration");
+        return;
+    }
+    float reading = 12.3f;
+    if (eai_sensor_read(&reg, "s1", &reading) != EAI_ERR_INVALID ||
+        reg.sensors[0].status != EAI_SENSOR_FAULT ||
+        reg.sensors[0].filter_count != 0) {
+        FAIL("sensor read failed to reject NaN reading cleanly");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Min Tests ===\n");
@@ -946,6 +1012,7 @@ int main(void)
 #endif
     test_min_runtime_infer_bounds_and_null_guards();
     test_min_runtime_reload_and_stub_ops_guards();
+    test_obs_lite_and_sensor_guards();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
