@@ -192,8 +192,15 @@ static void *mock_broker_thread(void *arg)
                     const uint8_t bad[3] = { 0x30, 0xD0, 0x0F };
                     send(cli, (const char *)bad, sizeof(bad), 0);
                 } else {
-                    while (!srv->stop &&
-                           mqtt_read_packet_srv(cli, &ptype, buf, sizeof(buf), &plen) == 0) {
+                    /* Serve until the client sends DISCONNECT or closes the
+                     * socket. Not gated on srv->stop: stop_broker() sets it
+                     * right after the client's disconnect() returns, and if
+                     * this thread had not yet read the DISCONNECT the loop
+                     * exited without it, failing the round-trip test about
+                     * one run in five. The read blocks either way, so the
+                     * flag never bounded this loop; every test that uses it
+                     * disconnects or drops the connection before stopping. */
+                    while (mqtt_read_packet_srv(cli, &ptype, buf, sizeof(buf), &plen) == 0) {
                         uint8_t top = ptype & 0xF0u;
                         if (top == 0x80u && plen >= 2) {
                             uint8_t suback[5] = {
