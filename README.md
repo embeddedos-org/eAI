@@ -122,6 +122,7 @@ cmake --build --preset linux-x64-release
 | `EAI_BUILD_CLI` | `ON` | Build the `eai` CLI (forced off for bare-metal targets) |
 | `EAI_BUILD_TOOLS` | `OFF` | Add `bench`, `convert` and `profiler` to the CLI |
 | `EAI_BUILD_TESTS` | `OFF` | Build the C unit tests |
+| `EAI_BUILD_PERF_BENCH` | `OFF` | Build the `eai_microbench` timing tool (not run by CTest) |
 | `EAI_LLAMA_CPP` | `OFF` | Use the llama.cpp runtime (needs llama.cpp; set `llama_DIR`) |
 | `EAI_EIPC_ENABLED` | `OFF` | EIPC integration; expects the eIPC C SDK at `../eipc/sdk/c` |
 | `EAI_ACCEL_VULKAN` / `EAI_ACCEL_COREML` / `EAI_ACCEL_QNN` | `OFF` | Compile the (currently stub) accelerator backends |
@@ -142,6 +143,31 @@ CTest suites covering common, platform/HAL, accel/tensor, formats, EAI-Min,
 EAI-Framework (including EKF, sensor fusion, Modbus and MQTT), models,
 adaptive, BCI and the CLI `run` options; all 31 passed when this README was
 last updated. The exact count depends on which modules are enabled.
+
+### Micro-benchmarks
+
+`tools/bench/eai_microbench.c` times hot paths through the public APIs: CPU
+matmul at several shapes (via `eai_accel_dispatch`), framework memory GC,
+guardrails `check_input`, EAI-Min inference on a generated two-layer `.eaim`
+model, and MQTT publish/read against an in-process loopback broker (only in
+builds with host sockets). It is built only with `-DEAI_BUILD_PERF_BENCH=ON`
+(this needs `EAI_BUILD_ACCEL`, `EAI_BUILD_FRAMEWORK` and `EAI_BUILD_MIN`, all
+on by default) and is not registered with CTest, because timings depend on
+the host and its load.
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DEAI_BUILD_PERF_BENCH=ON
+cmake --build build --parallel --target eai_microbench
+./build/tools/bench/eai_microbench            # median of 15 repetitions
+./build/tools/bench/eai_microbench --reps 31
+```
+
+Each line gives the median, minimum and maximum nanoseconds per operation,
+followed by a checksum of that operation's output. The checksums do not
+depend on timing or `--reps`. To compare two builds, run both on the same
+machine, interleaved a few times, and check that their checksums match. The
+EAI-Min benchmark writes and then deletes a small `.eaim` file in the current
+directory.
 
 Python suites live under `tests/unit`, `tests/functional`, `tests/performance`
 and `tests/simulation` and are run with pytest (CI installs `pytest` and
