@@ -173,8 +173,10 @@ static void sha256_hex(const void *data, size_t len, char *out_hex) {
     sha256_init(&ctx);
     sha256_update(&ctx, (const uint8_t *)data, len);
     sha256_final(&ctx, hash);
+    static const char hex_digits[] = "0123456789abcdef";
     for (int i = 0; i < 32; i++) {
-        sprintf(out_hex + i * 2, "%02x", hash[i]);
+        out_hex[i * 2]     = hex_digits[hash[i] >> 4];
+        out_hex[i * 2 + 1] = hex_digits[hash[i] & 0x0f];
     }
     out_hex[64] = '\0';
 }

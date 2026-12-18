@@ -1974,6 +1974,50 @@ static void test_fw_record_feedback_reports_rejected_sample(void)
     PASS();
 }
 
+/* verify_chain hashes each component name with SHA-256 and compares the
+ * lowercase hex digest. Names are limited to 63 chars, so the vectors cover
+ * "", "abc", the 448-bit NIST message (56 bytes: padding needs an extra
+ * block), 55 bytes (padding fits) and the 63-byte maximum. */
+static void test_secboot_verify_chain_sha256_hex(void)
+{
+    TEST(secboot_verify_chain_sha256_hex);
+    static const struct { const char *name, *hex; } v[] = {
+        { "", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+        { "abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+        { "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+          "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" },
+        { "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnop",
+          "aa353e009edbaebfc6e494c8d847696896cb8b398e0173a4b5c1b636292d87c7" },
+        { "eai-secure-boot-component-name-of-exactly-sixty-three-chars-xyz",
+          "15bd75836ecd2e51a148199e29da5ea31a7e5f87baf3d7dd219fceabb373ad25" },
+    };
+    const int n = (int)(sizeof(v) / sizeof(v[0]));
+    eai_fw_secure_boot_t sb;
+    for (int start = 0; start < n; start += EAI_BOOT_CHAIN_MAX) {
+        eai_fw_secboot_init(&sb);
+        for (int i = start; i < n && i < start + EAI_BOOT_CHAIN_MAX; i++)
+            eai_fw_secboot_add_chain_entry(&sb, EAI_BOOT_STAGE_BOOTLOADER, v[i].name, v[i].hex);
+        if (eai_fw_secboot_verify_chain(&sb) != EAI_OK) { FAIL("chain not verified"); return; }
+        for (int i = 0; i < sb.chain_length; i++) {
+            if (strcmp(sb.chain[i].hash, v[start + i].hex) != 0 ||
+                sb.chain[i].status != EAI_BOOT_VERIFIED) {
+                FAIL("digest mismatch"); return;
+            }
+        }
+    }
+
+    /* A wrong expected hash fails, and the computed digest is still stored. */
+    eai_fw_secboot_init(&sb);
+    eai_fw_secboot_add_chain_entry(&sb, EAI_BOOT_STAGE_KERNEL, "abc",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae");
+    if (eai_fw_secboot_verify_chain(&sb) != EAI_ERR_PERMISSION ||
+        sb.chain[0].status != EAI_BOOT_FAILED ||
+        strcmp(sb.chain[0].hash, v[1].hex) != 0) {
+        FAIL("mismatch not reported"); return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -2014,6 +2058,7 @@ int main(void)
     test_sc_validation_bounds_and_license();
     test_fw_modbus_ops_linkage();
     test_fw_record_feedback_reports_rejected_sample();
+    test_secboot_verify_chain_sha256_hex();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
