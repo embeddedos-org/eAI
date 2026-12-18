@@ -329,6 +329,54 @@ static void test_snn_decoder_isolation_and_validation(void)
     PASS();
 }
 
+static void test_snn_decoder_reference_outputs(void)
+{
+    TEST(snn_decoder_reference_outputs);
+    /* Pins the decode outputs for a varied input sequence. With the built-in
+     * weights the output layer does not reach threshold within one decode
+     * window, so every intent is "rest" with confidence 0; the label,
+     * class, confidence bits and timestamp must stay exactly that. */
+    static const char *hidden[] = { "1", "4", "16", "32" };
+    uint32_t seed = 1u;
+    for (int hi = 0; hi < 4; hi++) {
+        eai_kv_t params[] = { { "hidden", hidden[hi] }, { "classes", "8" } };
+        eai_bci_decoder_t dec;
+        if (eai_bci_decoder_init(&dec, &eai_bci_decoder_snn_ops, params, 2) != EAI_OK) {
+            FAIL("snn init failed");
+            return;
+        }
+        for (int k = 0; k < 200; k++) {
+            int nch = 1 + k % 8;
+            int n = 4 + k % 60;
+            eai_bci_signal_t sig;
+            eai_bci_signal_init(&sig, (uint8_t)nch, 250);
+            eai_bci_sample_t sample = {0};
+            for (int i = 0; i < n; i++) {
+                for (int ch = 0; ch < nch; ch++) {
+                    seed = seed * 1664525u + 1013904223u;
+                    sample.channels[ch] = (float)(seed >> 8) / 16777216.0f * 2000.0f - 1000.0f;
+                }
+                sample.timestamp_us = (uint64_t)(k * 1000 + i);
+                eai_bci_signal_push(&sig, &sample);
+            }
+            eai_bci_intent_t intent;
+            memset(&intent, 0xAA, sizeof(intent));
+            float zero = 0.0f;
+            if (eai_bci_decoder_decode(&dec, &sig, &intent) != EAI_OK ||
+                strcmp(intent.label, "rest") != 0 || intent.class_id != 0 ||
+                memcmp(&intent.confidence, &zero, sizeof(zero)) != 0 ||
+                intent.timestamp_us != (uint64_t)(k * 1000 + n - 1)) {
+                eai_bci_decoder_shutdown(&dec);
+                FAIL("snn decode output differs from reference");
+                return;
+            }
+            if (k % 50 == 49) eai_bci_decoder_reset(&dec);
+        }
+        eai_bci_decoder_shutdown(&dec);
+    }
+    PASS();
+}
+
 static void test_gpio_output_isolation_and_validation(void)
 {
     TEST(gpio_output_isolation);
@@ -458,6 +506,7 @@ int main(void)
     test_threshold_decoder();
     test_threshold_decoder_isolation_and_validation();
     test_snn_decoder_isolation_and_validation();
+    test_snn_decoder_reference_outputs();
     test_gpio_output_isolation_and_validation();
     test_pipeline_step_rejects_bad_batch_count();
 

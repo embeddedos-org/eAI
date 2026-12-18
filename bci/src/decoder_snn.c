@@ -126,16 +126,22 @@ static eai_status_t snn_decode(eai_bci_decoder_t *dec, const eai_bci_signal_t *s
         inputs[ch] = sqrtf(inputs[ch]) * 0.1f;
     }
 
+    /* Hidden-layer input current: inputs and weights are constant for the
+     * whole decode, so compute it once (same summation order as before). */
+    float hidden_I[SNN_MAX_HIDDEN];
+    for (int h = 0; h < ctx->num_hidden; h++) {
+        float I = 0.0f;
+        for (int i = 0; i < nch; i++)
+            I += inputs[i] * ctx->w_in[i][h];
+        hidden_I[h] = I;
+    }
+
     /* Run SNN for spike_window timesteps */
     for (int t = 0; t < ctx->spike_window; t++) {
         /* Hidden layer */
         for (int h = 0; h < ctx->num_hidden; h++) {
-            float I = 0.0f;
-            for (int i = 0; i < nch; i++)
-                I += inputs[i] * ctx->w_in[i][h];
-
             int spiked;
-            ctx->hidden_v[h] = lif_step(ctx->hidden_v[h], I, ctx->tau_mem,
+            ctx->hidden_v[h] = lif_step(ctx->hidden_v[h], hidden_I[h], ctx->tau_mem,
                                          ctx->v_threshold, ctx->v_reset,
                                          ctx->dt, &spiked);
             ctx->hidden_spikes[h] = spiked;
