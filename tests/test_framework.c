@@ -185,6 +185,37 @@ static void test_fw_mem_update_to_no_ttl_is_saved(void)
     PASS();
 }
 
+/* GC removes exactly the expired entries and keeps the survivors in their
+ * original order. Expired and live entries alternate, which is the layout
+ * that made the old shift-per-removal GC do the most copying. */
+static void test_fw_mem_gc_keeps_survivor_order(void)
+{
+    TEST(fw_mem_gc_keeps_survivor_order);
+    eai_fw_mem_init(&g_mem, ".");
+    char key[16];
+    for (int i = 0; i < 10; i++) {
+        snprintf(key, sizeof(key), "k%d", i);
+        /* odd keys get a TTL and are then aged past it; even keys never expire */
+        if (eai_fw_mem_set(&g_mem, "ns", key, key, (i % 2) ? 5 : 0) != EAI_OK) {
+            FAIL("set failed"); return;
+        }
+    }
+    for (int i = 1; i < 10; i += 2) g_mem.entries[i].timestamp = 0;
+
+    int removed = eai_fw_mem_gc(&g_mem);
+    if (removed != 5 || g_mem.count != 5) { FAIL("wrong removed count"); return; }
+    for (int i = 0; i < 5; i++) {
+        snprintf(key, sizeof(key), "k%d", i * 2);
+        if (strcmp(g_mem.entries[i].key, key) != 0 ||
+            strcmp(g_mem.entries[i].value, key) != 0) {
+            FAIL("survivors out of order"); return;
+        }
+    }
+    if (eai_fw_mem_get(&g_mem, "ns", "k3") != NULL) { FAIL("expired entry survived"); return; }
+    if (eai_fw_mem_gc(&g_mem) != 0) { FAIL("second GC removed entries"); return; }
+    PASS();
+}
+
 static void test_fw_mem_update_to_ttl_is_not_saved(void)
 {
     TEST(fw_mem_update_to_ttl_is_not_saved);
@@ -1987,6 +2018,7 @@ int main(void)
     test_fed_aggregate_skips_removed_participant();
     test_fw_mem_update_to_no_ttl_is_saved();
     test_fw_mem_update_to_ttl_is_not_saved();
+    test_fw_mem_gc_keeps_survivor_order();
     test_fw_mem_long_namespace_and_key();
     test_fw_mem_value_bounds_and_nul_terminated();
     test_fw_mem_delimiters_and_roundtrip();
