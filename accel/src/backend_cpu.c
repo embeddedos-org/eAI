@@ -51,16 +51,25 @@ static eai_status_t cpu_prepare(eai_accel_backend_t *backend, const eai_compute_
 
 /* ---- Kernel implementations ---- */
 
-static void cpu_matmul_f32(const float *a, const float *b, float *c,
-                           int M, int N, int K)
+/* i-k-j order: the inner loop walks a row of b and a row of c contiguously
+ * instead of striding down a column of b (N floats apart), which is what
+ * made the i-j-k form cache-bound for any N past a few hundred. Each c[i][j]
+ * still accumulates a[i][k] * b[k][j] starting from 0.0f in ascending k, so
+ * the result is bit-identical to the i-j-k form. `restrict` is sound because
+ * cpu_check_op_shapes() refuses an output that overlaps either input. */
+static void cpu_matmul_f32(const float *restrict a, const float *restrict b,
+                           float *restrict c, int M, int N, int K)
 {
     for (int i = 0; i < M; i++) {
-        for (int j = 0; j < N; j++) {
-            float sum = 0.0f;
-            for (int k = 0; k < K; k++) {
-                sum += a[i * K + k] * b[k * N + j];
+        float *crow = c + (size_t)i * N;
+        const float *arow = a + (size_t)i * K;
+        for (int j = 0; j < N; j++) crow[j] = 0.0f;
+        for (int k = 0; k < K; k++) {
+            const float aik = arow[k];
+            const float *brow = b + (size_t)k * N;
+            for (int j = 0; j < N; j++) {
+                crow[j] += aik * brow[j];
             }
-            c[i * N + j] = sum;
         }
     }
 }

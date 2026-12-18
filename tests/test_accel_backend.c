@@ -1297,6 +1297,48 @@ cleanup:
     eai_tensor_destroy(&out);
 }
 
+/* The i-k-j kernel must give exactly what the textbook i-j-k loop gives:
+ * each output accumulates a[i][k] * b[k][j] from 0.0f in ascending k. The
+ * shapes are non-square and the values non-trivial so that a transposed
+ * index, a wrong stride or a reordered sum would change at least one bit. */
+static void test_cpu_matmul_matches_reference_bitwise(void)
+{
+    TEST(cpu_matmul_matches_reference_bitwise);
+    ensure_cpu_registered();
+
+    const int M = 7, K = 13, N = 5;
+    int64_t sa[2] = {M, K}, sb[2] = {K, N}, sc[2] = {M, N};
+    eai_tensor_t t[3];
+    if (eai_tensor_create(&t[0], EAI_DTYPE_F32, sa, 2) != EAI_OK ||
+        eai_tensor_create(&t[1], EAI_DTYPE_F32, sb, 2) != EAI_OK ||
+        eai_tensor_create(&t[2], EAI_DTYPE_F32, sc, 2) != EAI_OK) {
+        FAIL("tensor create failed"); return;
+    }
+    float *a = (float *)t[0].data, *b = (float *)t[1].data, *c = (float *)t[2].data;
+    unsigned int seed = 12345u;
+    for (int i = 0; i < M * K; i++) {
+        seed = seed * 1103515245u + 12345u;
+        a[i] = (float)((seed >> 8) & 0xFFFF) / 4096.0f - 8.0f;
+    }
+    for (int i = 0; i < K * N; i++) {
+        seed = seed * 1103515245u + 12345u;
+        b[i] = (float)((seed >> 8) & 0xFFFF) / 8192.0f - 4.0f;
+    }
+
+    eai_status_t st = dispatch_binary(EAI_OP_MATMUL, t, 3, 0, 1, 2);
+    int ok = (st == EAI_OK);
+    for (int i = 0; ok && i < M; i++) {
+        for (int j = 0; ok && j < N; j++) {
+            float sum = 0.0f;
+            for (int k = 0; k < K; k++) sum += a[i * K + k] * b[k * N + j];
+            if (memcmp(&sum, &c[i * N + j], sizeof(float)) != 0) ok = 0;
+        }
+    }
+    for (int i = 0; i < 3; i++) eai_tensor_destroy(&t[i]);
+    if (!ok) { FAIL("matmul differs from i-j-k reference"); return; }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Accel Backend Tests (Comprehensive) ===\n\n");
@@ -1324,6 +1366,7 @@ int main(void)
     test_cpu_layernorm_nonconstant();
     test_cpu_softmax_large_values();
     test_cpu_matmul_identity();
+    test_cpu_matmul_matches_reference_bitwise();
     test_cpu_can_handle_only_implemented_ops();
     test_cpu_refuses_unimplemented_op();
     test_cpu_refuses_non_f32_tensor();
