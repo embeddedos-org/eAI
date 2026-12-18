@@ -207,19 +207,31 @@ eai_status_t eai_min_sec_verify_model(eai_min_security_lite_t *sec,
     return EAI_ERR_PERMISSION;
 }
 
-static bool str_contains_ci(const char *haystack, const char *needle) {
+static char fold_ascii(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+/* ASCII case-insensitive substring search. `hlen` is strlen(haystack),
+ * which the caller computes once: recomputing it here cost a full pass over
+ * the input for every injection pattern checked. The needle is case-folded
+ * once per call rather than once per comparison when it fits the pattern
+ * buffer, which every stored injection pattern does. */
+static bool str_contains_ci(const char *haystack, size_t hlen, const char *needle) {
     if (!haystack || !needle) return false;
-    size_t hlen = strlen(haystack);
     size_t nlen = strlen(needle);
     if (nlen > hlen) return false;
+
+    char folded[EAI_INJECTION_PAT_MAX];
+    const bool prefolded = nlen < sizeof(folded);
+    if (prefolded) {
+        for (size_t j = 0; j < nlen; j++) folded[j] = fold_ascii(needle[j]);
+    }
 
     for (size_t i = 0; i <= hlen - nlen; i++) {
         bool match = true;
         for (size_t j = 0; j < nlen; j++) {
-            char h = haystack[i + j];
-            char n = needle[j];
-            if (h >= 'A' && h <= 'Z') h += 32;
-            if (n >= 'A' && n <= 'Z') n += 32;
+            char h = fold_ascii(haystack[i + j]);
+            char n = prefolded ? folded[j] : fold_ascii(needle[j]);
             if (h != n) { match = false; break; }
         }
         if (match) return true;
@@ -231,7 +243,9 @@ eai_status_t eai_min_sec_sanitize_input(eai_min_security_lite_t *sec,
                                          const char *input, char *output, size_t output_size) {
     if (!sec || !input || !output || output_size == 0) return EAI_ERR_INVALID;
 
-    size_t input_len = strlen(input);
+    /* The injection scan covers the whole input, not the truncated copy. */
+    const size_t full_len = strlen(input);
+    size_t input_len = full_len;
     if (input_len >= sec->max_prompt_len) {
         EAI_LOG_WARN(MOD, "input exceeds max prompt length (%u), truncating",
                      sec->max_prompt_len);
@@ -239,7 +253,7 @@ eai_status_t eai_min_sec_sanitize_input(eai_min_security_lite_t *sec,
     }
 
     for (int i = 0; i < sec->injection_rules.count; i++) {
-        if (str_contains_ci(input, sec->injection_rules.patterns[i])) {
+        if (str_contains_ci(input, full_len, sec->injection_rules.patterns[i])) {
             EAI_LOG_WARN(MOD, "injection pattern detected: '%s'",
                          sec->injection_rules.patterns[i]);
             eai_min_sec_audit(sec, EAI_AUDIT_INPUT_SANITIZED,
