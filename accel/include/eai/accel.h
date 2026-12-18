@@ -46,6 +46,9 @@ eai_status_t eai_tensor_create_view(eai_tensor_t *t, eai_tensor_t *src,
                                      const int64_t *offset, const int64_t *shape, int ndim);
 void         eai_tensor_destroy(eai_tensor_t *t);
 size_t       eai_dtype_size(eai_dtype_t dtype);
+/* Returns the total number of elements for a valid tensor, or 0 if t is NULL,
+ * ndim is outside [1, EAI_TENSOR_MAX_DIMS], any shape dimension is <= 0, or
+ * the product would overflow int64_t. */
 int64_t      eai_tensor_numel(const eai_tensor_t *t);
 
 /* ========== Operations ========== */
@@ -127,9 +130,12 @@ struct eai_accel_backend_s {
 
 #define EAI_MAX_ACCEL_BACKENDS 8
 
+/* Registers ops; requires non-empty ops->name, valid ops->type, and non-NULL
+ * init and execute callbacks (returns EAI_ERR_INVALID otherwise). */
 eai_status_t eai_accel_register(const eai_accel_backend_ops_t *ops);
 const eai_accel_backend_ops_t *eai_accel_find(const char *name);
 const eai_accel_backend_ops_t *eai_accel_find_by_type(eai_backend_type_t type);
+/* Writes up to max registered backends into out; returns 0 if out is NULL or max <= 0. */
 int          eai_accel_list(const eai_accel_backend_ops_t **out, int max);
 eai_status_t eai_accel_dispatch(eai_compute_graph_t *graph);
 
