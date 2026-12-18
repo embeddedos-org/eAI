@@ -63,7 +63,7 @@ static eai_status_t exec_step(eai_fw_orchestrator_t *orch, const eai_workflow_st
                 in.text_len = strlen(step->params[i].value);
             }
         }
-        eai_inference_output_t out = {0};
+        eai_inference_output_t out;  /* written by the runtime; never read here */
         return eai_fw_rtmgr_infer(orch->rt_mgr, -1, &in, &out);
     }
 

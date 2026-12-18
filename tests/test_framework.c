@@ -1974,6 +1974,101 @@ static void test_fw_record_feedback_reports_rejected_sample(void)
     PASS();
 }
 
+/* Orchestrator INFER steps: the runtime receives the step's "text" param and
+ * its status alone decides the routing; the output buffer is the runtime's. */
+static int  orch_infer_calls;
+static char orch_infer_seen[64];
+static eai_status_t orch_infer_status;
+
+static eai_status_t orch_rt_load(eai_runtime_t *rt, const eai_model_manifest_t *m,
+                                 const char *path)
+{
+    (void)rt; (void)m; (void)path;
+    return EAI_OK;
+}
+
+static eai_status_t orch_rt_infer(eai_runtime_t *rt, const eai_inference_input_t *in,
+                                  eai_inference_output_t *out)
+{
+    (void)rt;
+    orch_infer_calls++;
+    snprintf(orch_infer_seen, sizeof(orch_infer_seen), "%.*s",
+             (int)in->text_len, in->text ? in->text : "");
+    memset(out, 0x5A, sizeof(*out));
+    return orch_infer_status;
+}
+
+static void test_orch_infer_step_routing(void)
+{
+    TEST(orch_infer_step_routing);
+    static const eai_runtime_ops_t ops = { .name = "orch-test", .load_model = orch_rt_load,
+                                           .infer = orch_rt_infer };
+    static eai_fw_runtime_manager_t mgr;
+    static eai_workflow_t wf;
+    static eai_fw_orchestrator_t orch;
+    eai_model_manifest_t man;
+    memset(&man, 0, sizeof(man));
+    eai_fw_rtmgr_init(&mgr);
+    if (eai_fw_rtmgr_add(&mgr, &ops) != EAI_OK ||
+        eai_fw_rtmgr_load_model(&mgr, 0, &man, "unused") != EAI_OK ||
+        eai_fw_rtmgr_select(&mgr, 0) != EAI_OK) {
+        FAIL("runtime setup failed");
+        return;
+    }
+
+    memset(&wf, 0, sizeof(wf));
+    wf.name = "infer";
+    wf.step_count = 3;
+    for (int i = 0; i < 3; i++) {
+        wf.steps[i].type = EAI_STEP_INFER;
+        wf.steps[i].name = "infer";
+        wf.steps[i].target = "rt";
+        wf.steps[i].next_on_success = -1;
+        wf.steps[i].next_on_failure = -1;
+    }
+    wf.steps[0].params[0].key = "text";
+    wf.steps[0].params[0].value = "hello orchestrator";
+    wf.steps[0].param_count = 1;
+    wf.steps[0].next_on_failure = 2;
+
+    eai_fw_orch_init(&orch, &mgr, NULL, NULL, NULL);
+    eai_fw_orch_load_workflow(&orch, &wf);
+
+    orch_infer_calls = 0;
+    orch_infer_status = EAI_OK;
+    if (eai_fw_orch_step(&orch) != EAI_OK || orch.current_step != 1 ||
+        orch_infer_calls != 1 || strcmp(orch_infer_seen, "hello orchestrator") != 0) {
+        FAIL("successful INFER step did not advance with the step's text");
+        return;
+    }
+
+    /* Failure with a failure route: step 0 jumps to step 2. */
+    orch.current_step = 0;
+    orch_infer_status = EAI_ERR_RUNTIME;
+    if (eai_fw_orch_step(&orch) != EAI_OK || orch.current_step != 2 ||
+        orch.state == EAI_ORCH_ERROR) {
+        FAIL("failed INFER step did not take next_on_failure");
+        return;
+    }
+
+    /* Failure without a route: the runtime's status is returned. */
+    if (eai_fw_orch_step(&orch) != EAI_ERR_RUNTIME || orch.state != EAI_ORCH_ERROR ||
+        orch.current_step != 2 || strcmp(orch_infer_seen, "") != 0) {
+        FAIL("unrouted INFER failure did not return the runtime status");
+        return;
+    }
+
+    /* No runtime manager at all. */
+    eai_fw_orch_init(&orch, NULL, NULL, NULL, NULL);
+    eai_fw_orch_load_workflow(&orch, &wf);
+    orch_infer_calls = 0;
+    if (eai_fw_orch_step(&orch) != EAI_OK || orch.current_step != 2 || orch_infer_calls != 0) {
+        FAIL("INFER without a runtime manager did not take next_on_failure");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -2014,6 +2109,7 @@ int main(void)
     test_sc_validation_bounds_and_license();
     test_fw_modbus_ops_linkage();
     test_fw_record_feedback_reports_rejected_sample();
+    test_orch_infer_step_routing();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
