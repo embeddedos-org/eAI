@@ -920,6 +920,72 @@ cleanup:
     PASS();
 }
 
+/* Runtime backend that records the exact prompt the agent sends. */
+static char g_captured_prompt[EAI_AGENT_PROMPT_MAX * 2];
+static eai_status_t capture_infer(eai_runtime_t *rt, const eai_inference_input_t *in,
+                                  eai_inference_output_t *out)
+{
+    (void)rt;
+    size_t n = in->text_len < sizeof(g_captured_prompt) - 1
+             ? in->text_len : sizeof(g_captured_prompt) - 1;
+    memcpy(g_captured_prompt, in->text, n);
+    g_captured_prompt[n] = '\0';
+    memset(out, 0, sizeof(*out));
+    memcpy(out->text, "done", 5);
+    out->text_len = 4;
+    return EAI_OK;
+}
+static const eai_runtime_ops_t capture_ops = { .name = "capture", .infer = capture_infer };
+
+/* The tool list in the prompt is "Available tools: a, b, c" and is cut at
+ * EAI_AGENT_PROMPT_MAX - 1 characters when the names do not fit. Checked
+ * against an independently built reference for a short list and for one
+ * that overflows the prompt buffer. */
+static void check_agent_tool_prompt(int ntools, int namelen, const char **fail)
+{
+    static eai_tool_registry_t reg;
+    static eai_min_agent_t agent;
+    static char expect[EAI_AGENT_PROMPT_MAX * 4];
+    const char *goal = "keep the greenhouse between 20 and 24 degrees";
+
+    eai_tool_registry_init(&reg);
+    snprintf(expect, sizeof(expect),
+             "You are an embedded AI agent. Goal: %s\nAvailable tools: ", goal);
+    for (int i = 0; i < ntools; i++) {
+        eai_tool_t t;
+        memset(&t, 0, sizeof(t));
+        snprintf(t.name, sizeof(t.name), "tool_%02d_", i);
+        size_t l = strlen(t.name);
+        while ((int)l < namelen) { t.name[l] = (char)('a' + (l % 26)); l++; }
+        t.name[l] = '\0';
+        if (eai_tool_register(&reg, &t) != EAI_OK) { *fail = "tool register failed"; return; }
+        if (i > 0) strcat(expect, ", ");
+        strcat(expect, t.name);
+    }
+    expect[EAI_AGENT_PROMPT_MAX - 1] = '\0';  /* the agent's buffer holds this much */
+
+    eai_min_runtime_t rt;
+    memset(&rt, 0, sizeof(rt));
+    rt.base.ops = &capture_ops;
+    rt.base.loaded = true;
+    rt.initialized = true;
+    eai_agent_task_t task = { .goal = goal, .offline_only = true, .max_iterations = 1 };
+    g_captured_prompt[0] = '\0';
+    if (eai_min_agent_init(&agent, &rt, &reg, NULL) != EAI_OK ||
+        eai_min_agent_run(&agent, &task) != EAI_OK) { *fail = "agent run failed"; return; }
+    if (strcmp(g_captured_prompt, expect) != 0) *fail = "prompt differs from reference";
+}
+
+static void test_min_agent_prompt_lists_tools(void)
+{
+    TEST(min_agent_prompt_lists_tools);
+    const char *fail = NULL;
+    check_agent_tool_prompt(8, 12, &fail);               /* fits */
+    if (!fail) check_agent_tool_prompt(64, 63, &fail);   /* overflows 4 KB */
+    if (fail) { FAIL(fail); return; }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Min Tests ===\n");
@@ -945,6 +1011,7 @@ int main(void)
     test_sec_verify_boot_status_unreadable_fails_closed();
 #endif
     test_min_runtime_infer_bounds_and_null_guards();
+    test_min_agent_prompt_lists_tools();
     test_min_runtime_reload_and_stub_ops_guards();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
