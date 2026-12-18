@@ -101,7 +101,11 @@ eai_status_t eai_fw_adaptive_run_training_cycle(eai_fw_adaptive_t *adaptive)
         batch_size = adaptive->training->count;
     if (batch_size > 32) batch_size = 32;
 
-    eai_training_sample_t *samples = calloc((size_t)batch_size, sizeof(eai_training_sample_t));
+    /* batch_size is negative when max_steps > INT_MAX; calloc() failed on
+     * that size overflow, so keep reporting it the same way. */
+    if (batch_size < 0) return EAI_ERR_NOMEM;
+    /* No zeroing needed: get_batch() overwrites every entry read below (i < n). */
+    eai_training_sample_t *samples = malloc((size_t)batch_size * sizeof(eai_training_sample_t));
     if (!samples) return EAI_ERR_NOMEM;
 
     int n = eai_training_buf_get_batch(adaptive->training, samples, batch_size);
