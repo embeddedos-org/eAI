@@ -17,6 +17,23 @@
 /* RtlGetVersion is preferred over the deprecated/lying GetVersionEx */
 typedef NTSTATUS (WINAPI *RtlGetVersionPtr)(PRTL_OSVERSIONINFOW);
 
+/* ntdll.dll is mapped into every process and never unloaded, so the address
+ * of RtlGetVersion is fixed for the process lifetime: look it up once.
+ * Concurrent first calls race benignly (each stores the same value). */
+static RtlGetVersionPtr win_rtl_get_version(void)
+{
+    static RtlGetVersionPtr cached;
+    RtlGetVersionPtr fn = cached;
+    if (!fn) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll) {
+            fn = (RtlGetVersionPtr)GetProcAddress(ntdll, "RtlGetVersion");
+            cached = fn;
+        }
+    }
+    return fn;
+}
+
 static eai_status_t win_init(eai_platform_t *plat)
 {
     EAI_LOG_INFO(LOG_MOD, "Windows platform adapter initialized");
@@ -29,16 +46,13 @@ static eai_status_t win_get_device_info(eai_platform_t *plat, char *buf, size_t 
     memset(&vi, 0, sizeof(vi));
     vi.dwOSVersionInfoSize = sizeof(vi);
 
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (ntdll) {
-        RtlGetVersionPtr fn = (RtlGetVersionPtr)GetProcAddress(ntdll, "RtlGetVersion");
-        if (fn && fn(&vi) == 0) {
-            snprintf(buf, buf_size, "Windows %lu.%lu (Build %lu)",
-                     (unsigned long)vi.dwMajorVersion,
-                     (unsigned long)vi.dwMinorVersion,
-                     (unsigned long)vi.dwBuildNumber);
-            return EAI_OK;
-        }
+    RtlGetVersionPtr fn = win_rtl_get_version();
+    if (fn && fn(&vi) == 0) {
+        snprintf(buf, buf_size, "Windows %lu.%lu (Build %lu)",
+                 (unsigned long)vi.dwMajorVersion,
+                 (unsigned long)vi.dwMinorVersion,
+                 (unsigned long)vi.dwBuildNumber);
+        return EAI_OK;
     }
 
     /* Fallback if RtlGetVersion unavailable */
