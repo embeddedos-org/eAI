@@ -18,6 +18,7 @@ option(EAI_BUILD_ACCEL     "Build accelerator module"                ON)
 option(EAI_BUILD_FORMATS   "Build model format loaders"              ON)
 option(EAI_BUILD_TOOLS     "Build developer tools"                   OFF)
 option(EAI_BUILD_SHARED    "Build shared library (libeai.so/dll)"    OFF)
+option(EAI_BUILD_PERF_BENCH "Build the eai_microbench timing tool (not a CTest)" OFF)
 
 # ========== Platform options ==========
 option(EAI_PLATFORM_EOS       "Enable EoS platform adapter"       OFF)
@@ -108,6 +109,10 @@ endif()
 if(EAI_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(EAI_BUILD_PERF_BENCH)
+    add_subdirectory(tools/bench)
 endif()
 
 # ========== Install targets ==========
