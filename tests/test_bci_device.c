@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include "eai/common.h"
 #include "eai_bci/eai_bci.h"
 
@@ -113,6 +114,110 @@ static void test_simulator_calibrate(void)
     if (st != EAI_OK) { FAIL("calibrate failed"); return; }
 
     eai_bci_device_shutdown(&dev);
+    PASS();
+}
+
+/* Reference copy of the simulator's original per-channel formula. Every
+ * sample must match it bit for bit, including the xorshift32 noise drawn once
+ * per channel in channel order. volatile keeps the compiler from folding the
+ * powf()/sinf() arguments at build time. */
+typedef struct { uint32_t seed; int paradigm; int num_channels; uint32_t rate; } ref_sim_t;
+
+static float ref_noise(ref_sim_t *r)
+{
+    r->seed ^= r->seed << 13;
+    r->seed ^= r->seed >> 17;
+    r->seed ^= r->seed << 5;
+    return ((float)(r->seed & 0xFFFF) / 32768.0f) - 1.0f;
+}
+
+static float ref_sample(ref_sim_t *r, int channel, uint64_t sample_idx)
+{
+    volatile float snr_db = 10.0f;
+    const float pi = 3.14159265358979323846f;
+    float t = (float)sample_idx / (float)r->rate;
+    float signal = 0.0f;
+    float noise_amp = powf(10.0f, -snr_db / 20.0f);
+
+    switch (r->paradigm) {
+    case 0:
+        signal = 10.0f * sinf(2.0f * pi * 10.0f * t);
+        if (channel > 0)
+            signal *= (1.0f - 0.1f * channel);
+        break;
+    case 1:
+        if (channel < r->num_channels / 2)
+            signal = 3.0f * sinf(2.0f * pi * 10.0f * t);
+        else
+            signal = 12.0f * sinf(2.0f * pi * 10.0f * t);
+        signal += 5.0f * sinf(2.0f * pi * 20.0f * t);
+        break;
+    case 2: {
+        float epoch_t = fmodf(t, 1.0f);
+        if (epoch_t > 0.3f && epoch_t < 0.5f)
+            signal = 8.0f * sinf(pi * (epoch_t - 0.3f) / 0.2f);
+        break;
+    }
+    case 3:
+        signal = 8.0f * sinf(2.0f * pi * 15.0f * t);
+        signal += 4.0f * sinf(2.0f * pi * 30.0f * t);
+        break;
+    default:
+        signal = 5.0f * sinf(2.0f * pi * 10.0f * t);
+        break;
+    }
+    signal += 2.0f * sinf(2.0f * pi * 7.0f * t);
+    signal += 1.0f * sinf(2.0f * pi * 40.0f * t);
+    signal += noise_amp * ref_noise(r) * 5.0f;
+    return signal;
+}
+
+static void test_simulator_samples_match_reference(void)
+{
+    TEST(simulator_samples_match_reference);
+    static const char *paradigms[] = {"0", "1", "2", "3", "7"};
+    static const int   paradigm_ids[] = {0, 1, 2, 3, 7};
+    static const char *channels[] = {"1", "3", "4", "8"};
+    static const int   channel_ids[] = {1, 3, 4, 8};
+
+    for (int p = 0; p < 5; p++) {
+        for (int c = 0; c < 4; c++) {
+            eai_kv_t params[] = {
+                {"paradigm", paradigms[p]},
+                {"channels", channels[c]},
+                {"sample_rate", "250"},
+            };
+            eai_bci_device_t dev;
+            if (eai_bci_device_init(&dev, &eai_bci_device_simulator_ops, params, 3) != EAI_OK ||
+                eai_bci_device_start(&dev) != EAI_OK) {
+                FAIL("simulator setup failed");
+                return;
+            }
+            ref_sim_t ref = {42u, paradigm_ids[p], channel_ids[c], 250u};
+            uint64_t idx = 0;
+            /* 20 reads x 16 samples = 320 samples: covers a full P300 epoch. */
+            for (int rd = 0; rd < 20; rd++) {
+                eai_bci_sample_t samples[16];
+                int n = 0;
+                if (eai_bci_device_read(&dev, samples, 16, &n) != EAI_OK || n != 16) {
+                    eai_bci_device_shutdown(&dev);
+                    FAIL("read failed");
+                    return;
+                }
+                for (int s = 0; s < n; s++, idx++) {
+                    for (int ch = 0; ch < channel_ids[c]; ch++) {
+                        float want = ref_sample(&ref, ch, idx);
+                        if (memcmp(&want, &samples[s].channels[ch], sizeof(float)) != 0) {
+                            eai_bci_device_shutdown(&dev);
+                            FAIL("sample differs from reference formula");
+                            return;
+                        }
+                    }
+                }
+            }
+            eai_bci_device_shutdown(&dev);
+        }
+    }
     PASS();
 }
 
@@ -236,6 +341,7 @@ int main(void)
     test_simulator_read_without_stream();
     test_simulator_impedance();
     test_simulator_calibrate();
+    test_simulator_samples_match_reference();
 #ifdef EAI_BCI_OPENBCI_ENABLED
     test_openbci_independent_contexts();
     test_openbci_invalid_params_fail_cleanly();
