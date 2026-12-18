@@ -397,7 +397,11 @@ static eai_status_t stub_infer(eai_runtime_t *rt,
          * This is a simple simulation — real models would use tokenization.
          */
         float input_vec[EAIM_MAX_DIM];
-        memset(input_vec, 0, sizeof(input_vec));
+        /* Only the first input_dim floats are written below and read by
+         * eaim_model_infer(), which copies exactly input_dim of them; the
+         * loader caps input_dim at EAIM_MAX_DIM. Clearing all 16 KB on every
+         * call cost more than the dense layers of a small model. */
+        memset(input_vec, 0, (size_t)model->input_dim * sizeof(float));
         if (in->text && in->text_len > 0) {
             for (size_t i = 0; i < in->text_len && i < model->input_dim; i++) {
                 input_vec[i % model->input_dim] += (float)((uint8_t)in->text[i]) / 255.0f;
