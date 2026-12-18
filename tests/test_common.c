@@ -145,6 +145,100 @@ static void test_security_ctx(void)
     PASS();
 }
 
+/* Reference: eai_security_check's match loop as it was before the single-walk
+ * rewrite (strcmp, then strlen + strncmp for a trailing '*'). */
+static bool security_check_reference(const eai_security_ctx_t *ctx, const char *permission)
+{
+    if (!ctx || !permission) return false;
+    if (ctx->granted.count < 0 || ctx->granted.count > EAI_PERM_MAX) return false;
+    for (int i = 0; i < ctx->granted.count; i++) {
+        const char *granted = ctx->granted.permissions[i];
+        if (!granted) continue;
+        if (strcmp(granted, permission) == 0)
+            return true;
+        size_t plen = strlen(granted);
+        if (plen > 1 && granted[plen - 1] == '*') {
+            if (strncmp(granted, permission, plen - 1) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+static void test_security_check_matches_reference(void)
+{
+    TEST(security_check_matches_reference);
+    /* every string of length 0..4 over {a, b, *} ... */
+    static char strs[160][16];
+    int n = 0;
+    const char alpha[] = { 'a', 'b', '*' };
+    for (int len = 0; len <= 4; len++) {
+        int total = 1;
+        for (int k = 0; k < len; k++) total *= 3;
+        for (int v = 0; v < total; v++) {
+            int x = v;
+            for (int k = 0; k < len; k++) { strs[n][k] = alpha[x % 3]; x /= 3; }
+            strs[n][len] = '\0';
+            n++;
+        }
+    }
+    /* ... plus realistic permission names */
+    static const char *const extra[] = {
+        "sensor:*", "sensor:read", "sensor:", "sensor", "sensor:*x", "sensor:**",
+        "sensor:read:*", "tool.*", "tool.read", "tool.", ":*", "*:read", "s*"
+    };
+    for (size_t k = 0; k < sizeof(extra) / sizeof(extra[0]); k++) {
+        strcpy(strs[n++], extra[k]);
+    }
+
+    eai_security_ctx_t ctx;
+    eai_security_ctx_init(&ctx, "matrix");
+    for (int r = 0; r < n; r++) {
+        ctx.granted.count = 0;
+        if (eai_security_check(&ctx, strs[r]) != security_check_reference(&ctx, strs[r])) {
+            FAIL("empty grant set mismatch"); return;
+        }
+    }
+    /* one granted entry vs every request */
+    for (int g = 0; g < n; g++) {
+        ctx.granted.count = 1;
+        ctx.granted.permissions[0] = strs[g];
+        for (int r = 0; r < n; r++) {
+            if (eai_security_check(&ctx, strs[r]) != security_check_reference(&ctx, strs[r])) {
+                printf("granted='%s' requested='%s' ", strs[g], strs[r]);
+                FAIL("single grant mismatch"); return;
+            }
+        }
+    }
+    /* two entries (incl. a NULL slot) vs every request */
+    for (int g1 = 0; g1 < n; g1 += 3) {
+        for (int g2 = 0; g2 < n; g2 += 2) {
+            ctx.granted.count = 3;
+            ctx.granted.permissions[0] = strs[g1];
+            ctx.granted.permissions[1] = NULL;
+            ctx.granted.permissions[2] = strs[g2];
+            for (int r = 0; r < n; r++) {
+                if (eai_security_check(&ctx, strs[r]) != security_check_reference(&ctx, strs[r])) {
+                    FAIL("multi grant mismatch"); return;
+                }
+            }
+        }
+    }
+    /* spot checks of the documented semantics */
+    ctx.granted.count = 1;
+    ctx.granted.permissions[0] = "*";
+    if (!eai_security_check(&ctx, "*") || eai_security_check(&ctx, "x") ||
+        eai_security_check(&ctx, "")) {
+        FAIL("lone '*' semantics changed"); return;
+    }
+    ctx.granted.permissions[0] = "sensor:*";
+    if (!eai_security_check(&ctx, "sensor:read") || !eai_security_check(&ctx, "sensor:") ||
+        eai_security_check(&ctx, "sensor") || eai_security_check(&ctx, "tool.read")) {
+        FAIL("prefix wildcard semantics changed"); return;
+    }
+    PASS();
+}
+
 static void test_manifest_bounds(void)
 {
     TEST(manifest_bounds);
@@ -392,6 +486,7 @@ int main(void)
     test_tool_registry();
     test_tool_exec();
     test_security_ctx();
+    test_security_check_matches_reference();
     test_manifest_bounds();
     test_status_strings();
     test_new_error_codes();

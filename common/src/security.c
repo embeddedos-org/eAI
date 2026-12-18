@@ -49,14 +49,21 @@ bool eai_security_check(const eai_security_ctx_t *ctx, const char *permission)
     for (int i = 0; i < ctx->granted.count; i++) {
         const char *granted = ctx->granted.permissions[i];
         if (!granted) continue;
-        if (strcmp(granted, permission) == 0)
+        /* One walk over the common prefix decides both cases. */
+        size_t n = 0;
+        while (granted[n] != '\0' && granted[n] == permission[n]) n++;
+        /* exact match */
+        if (granted[n] == permission[n])
             return true;
-        /* wildcard: "sensor:*" matches "sensor:read" */
-        size_t plen = strlen(granted);
-        if (plen > 1 && granted[plen - 1] == '*') {
-            if (strncmp(granted, permission, plen - 1) == 0)
-                return true;
-        }
+        /* wildcard: "sensor:*" matches "sensor:read". The granted string
+         * must be longer than 1 and end in '*', and everything before that
+         * '*' must match: either the walk stopped on that final '*', or it
+         * consumed all of granted (the request continues past a literal
+         * '*'). A lone "*" grants nothing beyond an exact "*". */
+        if (granted[n] == '*' && granted[n + 1] == '\0' && n >= 1)
+            return true;
+        if (granted[n] == '\0' && n > 1 && granted[n - 1] == '*')
+            return true;
     }
     return false;
 }
