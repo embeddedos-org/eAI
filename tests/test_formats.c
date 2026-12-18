@@ -253,6 +253,147 @@ static void test_gguf_free_double(void)
     PASS();
 }
 
+/* Helpers for test_gguf_skip_arrays: build a GGUF file in memory. */
+typedef struct { uint8_t *p; size_t n, cap; } gguf_buf_t;
+
+static void gbuf_put(gguf_buf_t *b, const void *src, size_t n)
+{
+    if (b->n + n > b->cap) {
+        size_t cap = b->cap ? b->cap : 4096;
+        while (cap < b->n + n) cap *= 2;
+        uint8_t *np = (uint8_t *)realloc(b->p, cap);
+        if (!np) return;
+        b->p = np; b->cap = cap;
+    }
+    memcpy(b->p + b->n, src, n);
+    b->n += n;
+}
+static void gbuf_u32(gguf_buf_t *b, uint32_t v) { gbuf_put(b, &v, 4); }
+static void gbuf_u64(gguf_buf_t *b, uint64_t v) { gbuf_put(b, &v, 8); }
+static void gbuf_str(gguf_buf_t *b, const char *s)
+{
+    gbuf_u64(b, (uint64_t)strlen(s));
+    gbuf_put(b, s, strlen(s));
+}
+
+/* Large uint32 / string / uint8 arrays, an over-limit string length inside a
+ * string array, a uint8 array whose count exceeds the 1000000-element skip
+ * cap, and an empty array, followed by scalar KVs and one tensor info.
+ * Returns the offset where the string array's data begins. */
+static size_t build_gguf_with_arrays(gguf_buf_t *b, uint64_t n_tensors)
+{
+    gbuf_u32(b, 0x46554747);
+    gbuf_u32(b, 3);
+    gbuf_u64(b, n_tensors);
+    gbuf_u64(b, 6);
+
+    gbuf_str(b, "a.u32"); gbuf_u32(b, GGUF_TYPE_ARRAY);
+    gbuf_u32(b, GGUF_TYPE_UINT32); gbuf_u64(b, 200000);
+    for (uint32_t i = 0; i < 200000; i++) gbuf_u32(b, i);
+
+    gbuf_str(b, "a.str"); gbuf_u32(b, GGUF_TYPE_ARRAY);
+    gbuf_u32(b, GGUF_TYPE_STRING); gbuf_u64(b, 50000);
+    size_t str_data = b->n;
+    for (int i = 0; i < 50000; i++) {
+        if (i == 123) {
+            /* Over the 65536 limit: only the 8-byte length is consumed and
+             * the next element's length is read right after it. */
+            gbuf_u64(b, 70000);
+            continue;
+        }
+        char tok[32];
+        snprintf(tok, sizeof(tok), "tok_%d", i);
+        gbuf_str(b, i == 7 ? "" : tok);
+    }
+
+    gbuf_str(b, "a.u8cap"); gbuf_u32(b, GGUF_TYPE_ARRAY);
+    gbuf_u32(b, GGUF_TYPE_UINT8); gbuf_u64(b, 1000003);
+    for (int i = 0; i < 1000000; i++) { uint8_t z = (uint8_t)i; gbuf_put(b, &z, 1); }
+
+    gbuf_str(b, "general.name"); gbuf_u32(b, GGUF_TYPE_STRING);
+    gbuf_str(b, "skiptest");
+
+    gbuf_str(b, "a.f64"); gbuf_u32(b, GGUF_TYPE_ARRAY);
+    gbuf_u32(b, GGUF_TYPE_FLOAT64); gbuf_u64(b, 0);
+
+    gbuf_str(b, "n.layers"); gbuf_u32(b, GGUF_TYPE_UINT32); gbuf_u32(b, 7);
+
+    for (uint64_t t = 0; t < n_tensors; t++) {
+        gbuf_str(b, "t0"); gbuf_u32(b, 2);
+        gbuf_u64(b, 3); gbuf_u64(b, 4);
+        gbuf_u32(b, 0); gbuf_u64(b, 0);
+    }
+    while (b->n % 32) { uint8_t z = 0; gbuf_put(b, &z, 1); }
+    for (int i = 0; i < 48; i++) { uint8_t d = (uint8_t)i; gbuf_put(b, &d, 1); }
+    return str_data;
+}
+
+static int write_prefix(const char *path, const gguf_buf_t *b, size_t n)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return 0;
+    size_t w = fwrite(b->p, 1, n, fp);
+    fclose(fp);
+    return w == n;
+}
+
+static void test_gguf_skip_arrays(void)
+{
+    TEST(gguf_skip_arrays);
+    const char *path = "test_gguf_arrays.gguf";
+    gguf_context_t ctx;
+    eai_status_t st;
+
+    /* Complete file with one tensor info. */
+    gguf_buf_t b = {0};
+    build_gguf_with_arrays(&b, 1);
+    if (!b.p || !write_prefix(path, &b, b.n)) { FAIL("cannot create file"); free(b.p); return; }
+    st = eai_gguf_load(path, &ctx);
+    if (st != EAI_OK) { FAIL("load failed"); free(b.p); remove(path); return; }
+    const char *name = eai_gguf_get_str(&ctx, "general.name");
+    if (ctx.n_kv != 6 || !name || strcmp(name, "skiptest") != 0 ||
+        eai_gguf_get_int(&ctx, "n.layers", -1) != 7 ||
+        !ctx.kv[5].key || strcmp(ctx.kv[5].key, "n.layers") != 0 ||
+        ctx.n_tensors != 1 || !ctx.tensors || !ctx.tensors[0].name ||
+        strcmp(ctx.tensors[0].name, "t0") != 0 || ctx.tensors[0].ndim != 2 ||
+        ctx.tensors[0].shape[0] != 3 || ctx.tensors[0].shape[1] != 4 ||
+        ctx.data_size != 48 || !ctx.data || ctx.data[47] != 47) {
+        FAIL("parse of array-skipping file mismatched");
+        eai_gguf_free(&ctx); free(b.p); remove(path); return;
+    }
+    eai_gguf_free(&ctx);
+    free(b.p);
+
+    /* Truncated inside the uint32 array and inside the string array, with a
+     * tensor info expected: reading the tensor info fails. */
+    memset(&b, 0, sizeof(b));
+    size_t str_data = build_gguf_with_arrays(&b, 1);
+    size_t cuts[2] = { 24 + 8 + 5 + 4 + 4 + 8 + 1000, str_data + 1001 };
+    for (int c = 0; c < 2; c++) {
+        if (!write_prefix(path, &b, cuts[c])) { FAIL("cannot create file"); free(b.p); return; }
+        st = eai_gguf_load(path, &ctx);
+        if (st != EAI_ERR_FORMAT) { FAIL("truncated file: expected FORMAT"); free(b.p); remove(path); return; }
+    }
+    free(b.p);
+
+    /* Same truncation without tensor infos: load succeeds, KVs before the
+     * cut are kept, the rest are missing, and the data section is empty. */
+    memset(&b, 0, sizeof(b));
+    str_data = build_gguf_with_arrays(&b, 0);
+    if (!write_prefix(path, &b, str_data + 1001)) { FAIL("cannot create file"); free(b.p); return; }
+    st = eai_gguf_load(path, &ctx);
+    if (st != EAI_OK || ctx.n_kv != 6 || !ctx.kv[1].key || strcmp(ctx.kv[1].key, "a.str") != 0 ||
+        ctx.kv[2].key != NULL || eai_gguf_get_str(&ctx, "general.name") != NULL ||
+        ctx.data_size != 0) {
+        FAIL("truncated file without tensors mismatched");
+        eai_gguf_free(&ctx); free(b.p); remove(path); return;
+    }
+    eai_gguf_free(&ctx);
+    free(b.p);
+    remove(path);
+    PASS();
+}
+
 /* ---- ONNX loader tests ---- */
 
 static void test_onnx_load_null_path(void)
@@ -403,6 +544,7 @@ int main(void)
     test_gguf_get_tensor_null_params();
     test_gguf_free_null();
     test_gguf_free_double();
+    test_gguf_skip_arrays();
     test_onnx_load_null_path();
     test_onnx_load_null_ctx();
     test_onnx_load_nonexistent();

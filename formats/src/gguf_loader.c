@@ -50,22 +50,42 @@ static eai_status_t read_kv(FILE *fp, gguf_kv_t *kv)
             uint64_t arr_count;
             fread(&arr_type, 4, 1, fp);
             fread(&arr_count, 8, 1, fp);
-            /* Skip array data based on type */
-            for (uint64_t i = 0; i < arr_count && i < 1000000; i++) {
-                switch (arr_type) {
-                    case GGUF_TYPE_UINT8:
-                    case GGUF_TYPE_INT8:
-                    case GGUF_TYPE_BOOL:    fseek(fp, 1, SEEK_CUR); break;
-                    case GGUF_TYPE_UINT16:
-                    case GGUF_TYPE_INT16:   fseek(fp, 2, SEEK_CUR); break;
-                    case GGUF_TYPE_UINT32:
-                    case GGUF_TYPE_INT32:
-                    case GGUF_TYPE_FLOAT32: fseek(fp, 4, SEEK_CUR); break;
-                    case GGUF_TYPE_UINT64:
-                    case GGUF_TYPE_INT64:
-                    case GGUF_TYPE_FLOAT64: fseek(fp, 8, SEEK_CUR); break;
-                    case GGUF_TYPE_STRING:  { char *s = read_string(fp); free(s); break; }
-                    default: break;
+            /* Skip array data based on type. At most 1000000 elements are
+             * skipped, as before. Fixed-size elements are skipped with a single
+             * fseek (at most 8e6 bytes, so the offset fits in a long). */
+            uint64_t n_skip = arr_count < 1000000 ? arr_count : 1000000;
+            long elem_size = 0;
+            switch (arr_type) {
+                case GGUF_TYPE_UINT8:
+                case GGUF_TYPE_INT8:
+                case GGUF_TYPE_BOOL:    elem_size = 1; break;
+                case GGUF_TYPE_UINT16:
+                case GGUF_TYPE_INT16:   elem_size = 2; break;
+                case GGUF_TYPE_UINT32:
+                case GGUF_TYPE_INT32:
+                case GGUF_TYPE_FLOAT32: elem_size = 4; break;
+                case GGUF_TYPE_UINT64:
+                case GGUF_TYPE_INT64:
+                case GGUF_TYPE_FLOAT64: elem_size = 8; break;
+                default: break;
+            }
+            if (elem_size > 0) {
+                if (n_skip > 0) fseek(fp, (long)n_skip * elem_size, SEEK_CUR);
+            } else if (arr_type == GGUF_TYPE_STRING) {
+                /* Same reads as read_string() + free() per element, but the
+                 * string bytes go through a stack buffer instead of a heap
+                 * allocation: an over-limit length still consumes only the
+                 * 8-byte length, and a short read still stops at EOF. */
+                char skip_buf[256];
+                for (uint64_t i = 0; i < n_skip; i++) {
+                    uint64_t len = 0;
+                    if (fread(&len, sizeof(len), 1, fp) != 1) continue;
+                    if (len > 65536) continue; /* read_string's sanity limit */
+                    while (len > 0) {
+                        size_t chunk = len < sizeof(skip_buf) ? (size_t)len : sizeof(skip_buf);
+                        if (fread(skip_buf, 1, chunk, fp) != chunk) break;
+                        len -= chunk;
+                    }
                 }
             }
             break;
