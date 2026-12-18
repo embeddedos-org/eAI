@@ -88,10 +88,22 @@ static eai_status_t agent_think(eai_min_agent_t *agent, const char *goal,
 
     /* append tool names */
     if (agent->tools) {
+        /* Carry the prompt length forward instead of re-measuring the whole
+         * prompt once per tool (up to EAI_TOOL_REGISTRY_MAX passes over up to
+         * EAI_AGENT_PROMPT_MAX bytes). snprintf reports the length it wanted
+         * to write; once output is truncated the buffer holds size - 1
+         * characters, which is exactly what strlen() returned before. */
+        size_t plen = strlen(prompt);
         for (int i = 0; i < agent->tools->count; i++) {
-            size_t plen = strlen(prompt);
-            snprintf(prompt + plen, sizeof(prompt) - plen,
-                     "%s%s", i > 0 ? ", " : "", agent->tools->tools[i].name);
+            int n = snprintf(prompt + plen, sizeof(prompt) - plen,
+                             "%s%s", i > 0 ? ", " : "", agent->tools->tools[i].name);
+            if (n < 0) {
+                plen = strlen(prompt);
+            } else if ((size_t)n >= sizeof(prompt) - plen) {
+                plen = sizeof(prompt) - 1;
+            } else {
+                plen += (size_t)n;
+            }
         }
     }
 
