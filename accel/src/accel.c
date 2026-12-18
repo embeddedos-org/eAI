@@ -11,10 +11,18 @@
 static const eai_accel_backend_ops_t *registry[EAI_MAX_ACCEL_BACKENDS];
 static int registry_count = 0;
 
+static bool accel_type_valid(eai_backend_type_t type)
+{
+    return type >= EAI_BACKEND_CPU && type <= EAI_BACKEND_CUDA;
+}
+
 eai_status_t eai_accel_register(const eai_accel_backend_ops_t *ops)
 {
-    if (!ops || !ops->name) return EAI_ERR_INVALID;
-    if (registry_count >= EAI_MAX_ACCEL_BACKENDS) return EAI_ERR_NOMEM;
+    if (!ops || !ops->name || ops->name[0] == '\0' ||
+        !accel_type_valid(ops->type) || !ops->init || !ops->execute)
+        return EAI_ERR_INVALID;
+    if (registry_count < 0 || registry_count >= EAI_MAX_ACCEL_BACKENDS)
+        return EAI_ERR_NOMEM;
 
     /* Check for duplicates */
     for (int i = 0; i < registry_count; i++) {
@@ -29,9 +37,10 @@ eai_status_t eai_accel_register(const eai_accel_backend_ops_t *ops)
 
 const eai_accel_backend_ops_t *eai_accel_find(const char *name)
 {
-    if (!name) return NULL;
+    if (!name || registry_count <= 0 || registry_count > EAI_MAX_ACCEL_BACKENDS)
+        return NULL;
     for (int i = 0; i < registry_count; i++) {
-        if (strcmp(registry[i]->name, name) == 0)
+        if (registry[i] && strcmp(registry[i]->name, name) == 0)
             return registry[i];
     }
     return NULL;
@@ -39,8 +48,11 @@ const eai_accel_backend_ops_t *eai_accel_find(const char *name)
 
 const eai_accel_backend_ops_t *eai_accel_find_by_type(eai_backend_type_t type)
 {
+    if (!accel_type_valid(type) || registry_count <= 0 ||
+        registry_count > EAI_MAX_ACCEL_BACKENDS)
+        return NULL;
     for (int i = 0; i < registry_count; i++) {
-        if (registry[i]->type == type)
+        if (registry[i] && registry[i]->type == type)
             return registry[i];
     }
     return NULL;
@@ -48,6 +60,9 @@ const eai_accel_backend_ops_t *eai_accel_find_by_type(eai_backend_type_t type)
 
 int eai_accel_list(const eai_accel_backend_ops_t **out, int max)
 {
+    if (!out || max <= 0 || registry_count <= 0 ||
+        registry_count > EAI_MAX_ACCEL_BACKENDS)
+        return 0;
     int count = (registry_count < max) ? registry_count : max;
     for (int i = 0; i < count; i++) {
         out[i] = registry[i];
@@ -57,7 +72,8 @@ int eai_accel_list(const eai_accel_backend_ops_t **out, int max)
 
 eai_status_t eai_accel_dispatch(eai_compute_graph_t *graph)
 {
-    if (!graph || !graph->ops || graph->op_count <= 0)
+    if (!graph || !graph->ops || graph->op_count <= 0 ||
+        graph->tensor_count < 0 || (graph->tensor_count > 0 && !graph->tensors))
         return EAI_ERR_INVALID;
 
     /* Find CPU backend as fallback */
@@ -65,6 +81,10 @@ eai_status_t eai_accel_dispatch(eai_compute_graph_t *graph)
     if (!cpu_ops) {
         EAI_LOG_ERROR(LOG_MOD, "no CPU backend registered — cannot dispatch");
         return EAI_ERR_DELEGATE;
+    }
+    if (!cpu_ops->init || !cpu_ops->execute) {
+        EAI_LOG_ERROR(LOG_MOD, "CPU backend missing required init/execute callbacks");
+        return EAI_ERR_INVALID;
     }
 
     /* For each op, try to find the best accelerator */
@@ -102,7 +122,9 @@ eai_status_t eai_accel_dispatch(eai_compute_graph_t *graph)
     /* Execute on CPU backend (full graph for now) */
     st = cpu_ops->execute(&cpu_backend, graph);
 
-    cpu_ops->shutdown(&cpu_backend);
+    if (cpu_ops->shutdown) {
+        cpu_ops->shutdown(&cpu_backend);
+    }
     return st;
 }
 
