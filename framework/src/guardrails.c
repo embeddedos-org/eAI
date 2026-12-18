@@ -15,19 +15,31 @@ static uint64_t guard_now_ms(void) {
     return (uint64_t)time(NULL) * 1000;
 }
 
-static bool str_contains_ci(const char *haystack, const char *needle) {
+static char fold_ascii(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+/* ASCII case-insensitive substring search. `hlen` is strlen(haystack),
+ * which check_text() already has: recomputing it here cost a full pass over
+ * the text (up to max_output_len bytes) for every rule checked. The needle
+ * is case-folded once per call rather than once per comparison when it fits
+ * the pattern buffer, which every stored rule pattern does. */
+static bool str_contains_ci(const char *haystack, size_t hlen, const char *needle) {
     if (!haystack || !needle) return false;
-    size_t hlen = strlen(haystack);
     size_t nlen = strlen(needle);
     if (nlen > hlen) return false;
+
+    char folded[EAI_GUARD_PATTERN_MAX];
+    const bool prefolded = nlen < sizeof(folded);
+    if (prefolded) {
+        for (size_t j = 0; j < nlen; j++) folded[j] = fold_ascii(needle[j]);
+    }
 
     for (size_t i = 0; i <= hlen - nlen; i++) {
         bool match = true;
         for (size_t j = 0; j < nlen; j++) {
-            char h = haystack[i + j];
-            char n = needle[j];
-            if (h >= 'A' && h <= 'Z') h += 32;
-            if (n >= 'A' && n <= 'Z') n += 32;
+            char h = fold_ascii(haystack[i + j]);
+            char n = prefolded ? folded[j] : fold_ascii(needle[j]);
             if (h != n) { match = false; break; }
         }
         if (match) return true;
@@ -133,7 +145,7 @@ static eai_status_t check_text(eai_fw_guardrails_t *gr, const char *text,
         if (is_input && !r->applies_to_input) continue;
         if (!is_input && !r->applies_to_output) continue;
 
-        if (str_contains_ci(text, r->pattern)) {
+        if (str_contains_ci(text, len, r->pattern)) {
             switch (r->action) {
                 case EAI_GUARD_BLOCK:
                     gr->blocked_count++;
