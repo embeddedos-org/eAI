@@ -87,15 +87,67 @@ static eai_status_t sim_stop_stream(eai_bci_device_t *dev)
     return EAI_OK;
 }
 
-static float generate_eeg_sample(sim_ctx_t *ctx, int channel, uint64_t sample_idx)
+/* Channel-independent terms of one sample, computed once per sample by
+ * sim_read_samples(). Each field holds exactly the float expression that
+ * generate_eeg_sample() used to evaluate per channel, so the per-channel
+ * arithmetic below is unchanged bit for bit. */
+typedef struct {
+    float noise_amp;
+    float mu;      /* sinf(2*pi*10*t): paradigms 0 and 1 */
+    float beta;    /* sinf(2*pi*20*t): paradigm 1 */
+    float base;    /* full paradigm signal for paradigms 2, 3 and default */
+    float theta;   /* sinf(2*pi*7*t) */
+    float gamma;   /* sinf(2*pi*40*t) */
+} sim_terms_t;
+
+static void compute_sample_terms(const sim_ctx_t *ctx, uint64_t sample_idx, sim_terms_t *k)
 {
     float t = (float)sample_idx / (float)ctx->sample_rate_hz;
+
+    k->mu   = 0.0f;
+    k->beta = 0.0f;
+    k->base = 0.0f;
+
+    switch (ctx->paradigm) {
+    case 0:
+        k->mu = sinf(2.0f * (float)M_PI * 10.0f * t);
+        break;
+
+    case 1:
+        k->mu   = sinf(2.0f * (float)M_PI * 10.0f * t);
+        k->beta = sinf(2.0f * (float)M_PI * 20.0f * t);
+        break;
+
+    case 2: /* P300 - stimulus-locked positive deflection */
+        {
+            float epoch_t = fmodf(t, 1.0f);
+            if (epoch_t > 0.3f && epoch_t < 0.5f) {
+                k->base = 8.0f * sinf((float)M_PI * (epoch_t - 0.3f) / 0.2f);
+            }
+        }
+        break;
+
+    case 3: /* SSVEP - steady-state at stimulus frequency */
+        k->base = 8.0f * sinf(2.0f * (float)M_PI * 15.0f * t);
+        k->base += 4.0f * sinf(2.0f * (float)M_PI * 30.0f * t);
+        break;
+
+    default:
+        k->base = 5.0f * sinf(2.0f * (float)M_PI * 10.0f * t);
+        break;
+    }
+
+    k->theta = sinf(2.0f * (float)M_PI * 7.0f * t);
+    k->gamma = sinf(2.0f * (float)M_PI * 40.0f * t);
+}
+
+static float generate_eeg_sample(sim_ctx_t *ctx, int channel, const sim_terms_t *k)
+{
     float signal = 0.0f;
-    float noise_amp = powf(10.0f, -ctx->snr_db / 20.0f);
 
     switch (ctx->paradigm) {
     case 0: /* Alpha rhythm (8-13 Hz) */
-        signal = 10.0f * sinf(2.0f * (float)M_PI * 10.0f * t);
+        signal = 10.0f * k->mu;
         if (channel > 0)
             signal *= (1.0f - 0.1f * channel);
         break;
@@ -103,38 +155,24 @@ static float generate_eeg_sample(sim_ctx_t *ctx, int channel, uint64_t sample_id
     case 1: /* Motor imagery - mu rhythm (8-12 Hz) with lateralization */
         if (channel < ctx->num_channels / 2) {
             /* Left hemisphere: mu suppression */
-            signal = 3.0f * sinf(2.0f * (float)M_PI * 10.0f * t);
+            signal = 3.0f * k->mu;
         } else {
             /* Right hemisphere: mu enhancement */
-            signal = 12.0f * sinf(2.0f * (float)M_PI * 10.0f * t);
+            signal = 12.0f * k->mu;
         }
         /* Add beta rebound */
-        signal += 5.0f * sinf(2.0f * (float)M_PI * 20.0f * t);
+        signal += 5.0f * k->beta;
         break;
 
-    case 2: /* P300 - stimulus-locked positive deflection */
-        {
-            float epoch_t = fmodf(t, 1.0f);
-            if (epoch_t > 0.3f && epoch_t < 0.5f) {
-                signal = 8.0f * sinf((float)M_PI * (epoch_t - 0.3f) / 0.2f);
-            }
-        }
-        break;
-
-    case 3: /* SSVEP - steady-state at stimulus frequency */
-        signal = 8.0f * sinf(2.0f * (float)M_PI * 15.0f * t);
-        signal += 4.0f * sinf(2.0f * (float)M_PI * 30.0f * t);
-        break;
-
-    default:
-        signal = 5.0f * sinf(2.0f * (float)M_PI * 10.0f * t);
+    default: /* P300, SSVEP and fallback do not depend on the channel */
+        signal = k->base;
         break;
     }
 
     /* Add background EEG + noise */
-    signal += 2.0f * sinf(2.0f * (float)M_PI * 7.0f * t);   /* theta */
-    signal += 1.0f * sinf(2.0f * (float)M_PI * 40.0f * t);  /* gamma */
-    signal += noise_amp * sim_noise(ctx) * 5.0f;
+    signal += 2.0f * k->theta;   /* theta */
+    signal += 1.0f * k->gamma;   /* gamma */
+    signal += k->noise_amp * sim_noise(ctx) * 5.0f;
 
     return signal;
 }
@@ -147,14 +185,17 @@ static eai_status_t sim_read_samples(eai_bci_device_t *dev, eai_bci_sample_t *ou
     if (!ctx->streaming) return EAI_ERR_BCI_SIGNAL;
 
     int count = max_samples > 16 ? 16 : max_samples;
+    sim_terms_t terms;
+    terms.noise_amp = powf(10.0f, -ctx->snr_db / 20.0f);
 
     for (int s = 0; s < count; s++) {
         memset(&out[s], 0, sizeof(eai_bci_sample_t));
         out[s].timestamp_us = ctx->sample_counter * 1000000ULL / ctx->sample_rate_hz;
         out[s].quality      = 100;
 
+        compute_sample_terms(ctx, ctx->sample_counter, &terms);
         for (int ch = 0; ch < ctx->num_channels; ch++) {
-            out[s].channels[ch] = generate_eeg_sample(ctx, ch, ctx->sample_counter);
+            out[s].channels[ch] = generate_eeg_sample(ctx, ch, &terms);
         }
         ctx->sample_counter++;
     }
