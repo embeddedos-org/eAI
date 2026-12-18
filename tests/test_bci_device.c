@@ -116,6 +116,79 @@ static void test_simulator_calibrate(void)
     PASS();
 }
 
+static void test_device_mgr_and_plugin_registry_guards(void)
+{
+    TEST(device_mgr_and_plugin_registry_guards);
+    eai_bci_device_mgr_t mgr;
+    eai_bci_dev_mgr_init(&mgr);
+
+    char long_name[EAI_BCI_DEV_NAME_MAX + 8];
+    memset(long_name, 'd', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+
+    if (eai_bci_dev_mgr_add(&mgr, "", &eai_bci_device_simulator_ops, NULL, 0) != EAI_ERR_INVALID ||
+        eai_bci_dev_mgr_add(&mgr, long_name, &eai_bci_device_simulator_ops, NULL, 0) != EAI_ERR_INVALID ||
+        eai_bci_dev_mgr_count(&mgr) != 0) {
+        FAIL("device manager accepted empty or oversized name");
+        return;
+    }
+
+    if (eai_bci_dev_mgr_add(&mgr, "sim0", &eai_bci_device_simulator_ops, NULL, 0) != EAI_OK ||
+        eai_bci_dev_mgr_find(&mgr, "sim0") == NULL ||
+        eai_bci_dev_mgr_remove(&mgr, "sim0") != EAI_OK ||
+        eai_bci_dev_mgr_count(&mgr) != 0) {
+        FAIL("valid device manager add/find/remove failed");
+        return;
+    }
+
+    /* Corrupted count bounds must fail closed. */
+    mgr.count = -1;
+    if (eai_bci_dev_mgr_count(&mgr) != 0 ||
+        eai_bci_dev_mgr_find(&mgr, "sim0") != NULL ||
+        eai_bci_dev_mgr_add(&mgr, "sim0", &eai_bci_device_simulator_ops, NULL, 0) != EAI_ERR_INVALID) {
+        FAIL("corrupted device manager count not rejected");
+        return;
+    }
+
+    /* Plugin registry must reject non-NUL-terminated names and corrupted counts. */
+    eai_bci_plugin_registry_t reg;
+    eai_bci_plugin_registry_init(&reg);
+
+    eai_bci_plugin_t bad_p;
+    memset(&bad_p, 'p', sizeof(bad_p));
+    bad_p.version = "1.0";
+    bad_p.description = "unterminated";
+    bad_p.device_ops = NULL;
+    bad_p.decoder_ops = NULL;
+    bad_p.output_ops = NULL;
+
+    if (eai_bci_plugin_register(&reg, &bad_p) != EAI_ERR_INVALID ||
+        eai_bci_plugin_count(&reg) != 0) {
+        FAIL("plugin registry accepted non-NUL-terminated name");
+        return;
+    }
+
+    eai_bci_plugin_t ok_p;
+    memset(&ok_p, 0, sizeof(ok_p));
+    strncpy(ok_p.name, "sim-plugin", sizeof(ok_p.name) - 1);
+    ok_p.version = "1.0";
+    if (eai_bci_plugin_register(&reg, &ok_p) != EAI_OK ||
+        eai_bci_plugin_find(&reg, "sim-plugin") == NULL ||
+        eai_bci_plugin_count(&reg) != 1) {
+        FAIL("valid plugin registration failed");
+        return;
+    }
+
+    reg.count = EAI_BCI_PLUGIN_MAX + 5;
+    if (eai_bci_plugin_count(&reg) != 0 ||
+        eai_bci_plugin_find(&reg, "sim-plugin") != NULL ||
+        eai_bci_plugin_register(&reg, &ok_p) != EAI_ERR_INVALID) {
+        FAIL("corrupted plugin registry count not rejected");
+        return;
+    }
+    PASS();
+}
+
 #ifdef EAI_BCI_OPENBCI_ENABLED
 static void test_openbci_independent_contexts(void)
 {
@@ -236,6 +309,7 @@ int main(void)
     test_simulator_read_without_stream();
     test_simulator_impedance();
     test_simulator_calibrate();
+    test_device_mgr_and_plugin_registry_guards();
 #ifdef EAI_BCI_OPENBCI_ENABLED
     test_openbci_independent_contexts();
     test_openbci_invalid_params_fail_cleanly();
