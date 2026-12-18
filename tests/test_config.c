@@ -265,12 +265,84 @@ static void test_config_reload_and_provider_override_no_leak(void)
     PASS();
 }
 
+/* Spacing variants for every key. Expected values are what the sscanf-only
+ * parser on master produces: a whitespace directive in a format matches zero
+ * or more whitespace characters (so "key:value" and "key:\tvalue" count),
+ * while the leading indentation that is stripped is only ' ' and '\t'. */
+static void test_config_load_file_spacing_variants(void)
+{
+    TEST(config_load_file_spacing_variants);
+    eai_config_t cfg;
+    eai_config_init(&cfg);
+
+    const char *path = "eai_test_config_spacing.yaml";
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { FAIL("could not create temp config file"); return; }
+    fputs("variant:framework\n"
+          "  mode:   cloud\n"
+          "\vmode: local\n"                 /* \v is not stripped: no match */
+          "\tprovider:\tllama.cpp\n"
+          "observability : true\n"          /* space before ':': no match */
+          "cloud_fallback:\n"               /* no value: no match */
+          "cloud_fallback:true\n"
+          "adaptive.enabled:false\n"
+          "adaptive.learning_rate:\t0.25\n"
+          "  adaptive.lora_rank:4  # c\n"
+          "adaptive.preference_decay_days:  7.5\n"
+          "adaptive.max_training_memory_mb:\v64\n"
+          "\tadaptive.train_during_idle:\tfalse\r\n"
+          "Variant: min\n"                  /* case-sensitive: no match */
+          "tools:\n"
+          "-a.one\n"
+          "-   b.two\n"
+          "  - c.three # x\n"
+          "--d\n"
+          "- \n"                            /* no item: ends the list */
+          "- dropped\n"
+          "connectors:   # trailing\n"
+          "\t- mqtt\n", fp);
+    fclose(fp);
+
+    eai_status_t st = eai_config_load_file(&cfg, path);
+    remove(path);
+    if (st != EAI_OK) {
+        eai_config_free(&cfg);
+        FAIL("load_file failed"); return;
+    }
+    if (cfg.variant != EAI_VARIANT_FRAMEWORK || cfg.mode != EAI_MODE_CLOUD ||
+        !cfg.runtime_single.provider ||
+        strcmp(cfg.runtime_single.provider, "llama.cpp") != 0 ||
+        cfg.observability || !cfg.policy.cloud_fallback) {
+        eai_config_free(&cfg);
+        FAIL("top-level keys mismatch"); return;
+    }
+    if (cfg.adaptive.enable_learning || cfg.adaptive.enable_preferences ||
+        cfg.adaptive.learning_rate != 0.25f || cfg.adaptive.lora_rank != 4 ||
+        cfg.adaptive.preference_decay_days != 7.5f ||
+        cfg.adaptive.max_training_memory_mb != 64 ||
+        cfg.adaptive.train_during_idle) {
+        eai_config_free(&cfg);
+        FAIL("adaptive keys mismatch"); return;
+    }
+    if (cfg.tool_count != 4 || strcmp(cfg.tools[0], "a.one") != 0 ||
+        strcmp(cfg.tools[1], "b.two") != 0 || strcmp(cfg.tools[2], "c.three") != 0 ||
+        strcmp(cfg.tools[3], "-d") != 0 ||
+        cfg.connector_count != 1 || strcmp(cfg.connectors[0], "mqtt") != 0 ||
+        cfg.runtime_multi.provider_count != 0) {
+        eai_config_free(&cfg);
+        FAIL("list items mismatch"); return;
+    }
+    eai_config_free(&cfg);
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Config Tests ===\n");
     test_config_init();
     test_config_load_profiles_and_free();
     test_config_load_file_and_errors();
+    test_config_load_file_spacing_variants();
     test_config_constants();
     test_config_reload_and_provider_override_no_leak();
     printf("\n=== Results: %d/%d passed, %d failed ===\n",

@@ -11,6 +11,12 @@
 
 #define LOG_MOD "config"
 
+/* Cheap necessary condition for sscanf(p, "<key>: %255s", ...) to succeed:
+ * the literal text before the format's first whitespace directive has to
+ * match p exactly from its first character. Lets the key lookup below skip
+ * sscanf calls that would fail anyway. */
+#define CFG_KEY_IS(p, key) (strncmp((p), (key), sizeof(key) - 1) == 0)
+
 static bool config_counts_valid(const eai_config_t *cfg)
 {
     return cfg->tool_count >= 0 && cfg->tool_count <= EAI_CONFIG_MAX_TOOLS &&
@@ -98,7 +104,7 @@ eai_status_t eai_config_load_file(eai_config_t *cfg, const char *path)
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0') continue;
 
-        if (sscanf(p, "- %255s", val) == 1) {
+        if (*p == '-' && sscanf(p, "- %255s", val) == 1) {
             eai_status_t append_st = EAI_OK;
             if (list == LIST_TOOLS) {
                 append_st = config_append_str(cfg->tools, &cfg->tool_count,
@@ -130,46 +136,46 @@ eai_status_t eai_config_load_file(eai_config_t *cfg, const char *path)
             }
         }
 
-        if (sscanf(p, "variant: %255s", val) == 1) {
+        if (CFG_KEY_IS(p, "variant:") && sscanf(p, "variant: %255s", val) == 1) {
             if (strcmp(val, "min") == 0)       cfg->variant = EAI_VARIANT_MIN;
             else if (strcmp(val, "framework") == 0) cfg->variant = EAI_VARIANT_FRAMEWORK;
         }
-        else if (sscanf(p, "mode: %255s", val) == 1) {
+        else if (CFG_KEY_IS(p, "mode:") && sscanf(p, "mode: %255s", val) == 1) {
             if (strcmp(val, "local") == 0)        cfg->mode = EAI_MODE_LOCAL;
             else if (strcmp(val, "cloud") == 0)   cfg->mode = EAI_MODE_CLOUD;
             else if (strcmp(val, "hybrid") == 0)  cfg->mode = EAI_MODE_HYBRID;
             else if (strcmp(val, "local-first") == 0) cfg->mode = EAI_MODE_LOCAL;
         }
-        else if (sscanf(p, "provider: %255s", val) == 1) {
+        else if (CFG_KEY_IS(p, "provider:") && sscanf(p, "provider: %255s", val) == 1) {
             eai_status_t pst = config_set_single_provider(cfg, val);
             if (pst != EAI_OK) {
                 fclose(fp);
                 return pst;
             }
         }
-        else if (sscanf(p, "cloud_fallback: %255s", val) == 1) {
+        else if (CFG_KEY_IS(p, "cloud_fallback:") && sscanf(p, "cloud_fallback: %255s", val) == 1) {
             cfg->policy.cloud_fallback = (strcmp(val, "true") == 0);
         }
-        else if (sscanf(p, "observability: %255s", val) == 1) {
+        else if (CFG_KEY_IS(p, "observability:") && sscanf(p, "observability: %255s", val) == 1) {
             cfg->observability = (strcmp(val, "true") == 0);
         }
-        else if (sscanf(p, "adaptive.enabled: %255s", val) == 1) {
+        else if (CFG_KEY_IS(p, "adaptive.enabled:") && sscanf(p, "adaptive.enabled: %255s", val) == 1) {
             cfg->adaptive.enable_learning = (strcmp(val, "true") == 0);
             cfg->adaptive.enable_preferences = cfg->adaptive.enable_learning;
         }
-        else if (sscanf(p, "adaptive.learning_rate: %255s", val) == 1) {
+        else if (CFG_KEY_IS(p, "adaptive.learning_rate:") && sscanf(p, "adaptive.learning_rate: %255s", val) == 1) {
             cfg->adaptive.learning_rate = (float)atof(val);
         }
-        else if (sscanf(p, "adaptive.lora_rank: %255s", val) == 1) {
+        else if (CFG_KEY_IS(p, "adaptive.lora_rank:") && sscanf(p, "adaptive.lora_rank: %255s", val) == 1) {
             cfg->adaptive.lora_rank = atoi(val);
         }
-        else if (sscanf(p, "adaptive.preference_decay_days: %255s", val) == 1) {
+        else if (CFG_KEY_IS(p, "adaptive.preference_decay_days:") && sscanf(p, "adaptive.preference_decay_days: %255s", val) == 1) {
             cfg->adaptive.preference_decay_days = (float)atof(val);
         }
-        else if (sscanf(p, "adaptive.max_training_memory_mb: %255s", val) == 1) {
+        else if (CFG_KEY_IS(p, "adaptive.max_training_memory_mb:") && sscanf(p, "adaptive.max_training_memory_mb: %255s", val) == 1) {
             cfg->adaptive.max_training_memory_mb = (uint32_t)atoi(val);
         }
-        else if (sscanf(p, "adaptive.train_during_idle: %255s", val) == 1) {
+        else if (CFG_KEY_IS(p, "adaptive.train_during_idle:") && sscanf(p, "adaptive.train_during_idle: %255s", val) == 1) {
             cfg->adaptive.train_during_idle = (strcmp(val, "true") == 0);
         }
     }
