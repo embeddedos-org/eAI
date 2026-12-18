@@ -116,17 +116,23 @@ int eai_fw_mem_gc(eai_fw_memory_t *mem)
     uint64_t now = (uint64_t)time(NULL);
     int removed = 0;
 
-    for (int i = mem->count - 1; i >= 0; i--) {
-        if (mem->entries[i].ttl_sec > 0 &&
-            now - mem->entries[i].timestamp > mem->entries[i].ttl_sec) {
-            if (i < mem->count - 1) {
-                memmove(&mem->entries[i], &mem->entries[i + 1],
-                        (size_t)(mem->count - i - 1) * sizeof(eai_fw_mem_entry_t));
-            }
-            mem->count--;
+    /* One compacting pass: each survivor is copied at most once, to the next
+     * free slot, so survivors keep their relative order. Shifting the tail
+     * down once per expired entry instead cost O(expired * count) entry
+     * copies; with 1024 entries of ~2.2 KB that reached hundreds of MB of
+     * memmove in a single GC. */
+    int w = 0;
+    for (int r = 0; r < mem->count; r++) {
+        if (mem->entries[r].ttl_sec > 0 &&
+            now - mem->entries[r].timestamp > mem->entries[r].ttl_sec) {
             removed++;
+            continue;
         }
+        if (w != r)
+            mem->entries[w] = mem->entries[r];
+        w++;
     }
+    mem->count = w;
 
     if (removed > 0)
         EAI_LOG_DEBUG(LOG_MOD, "GC removed %d expired entries", removed);
