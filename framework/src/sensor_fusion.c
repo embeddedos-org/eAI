@@ -109,6 +109,14 @@ static bool source_usable(const eai_fusion_source_t *s) {
     return s->active && s->status == EAI_FUSION_SRC_OK && s->last_update_ts > 0;
 }
 
+static int count_usable_sources(const eai_fusion_group_t *g) {
+    int count = 0;
+    for (int i = 0; i < g->source_count; i++) {
+        if (source_usable(&g->sources[i])) count++;
+    }
+    return count;
+}
+
 static void check_stale_sources(eai_fusion_group_t *g) {
     uint64_t now = fusion_now_ms();
     for (int i = 0; i < g->source_count; i++) {
@@ -187,7 +195,7 @@ eai_status_t eai_fw_fusion_fuse(eai_fw_sensor_fusion_t *sf, const char *group) {
 
     check_stale_sources(g);
 
-    int active = eai_fw_fusion_active_sources(sf, group);
+    int active = count_usable_sources(g);
     if (active == 0) {
         g->confidence = 0.0f;
         return EAI_ERR_NOT_FOUND;
@@ -265,11 +273,7 @@ int eai_fw_fusion_active_sources(const eai_fw_sensor_fusion_t *sf, const char *g
     const eai_fusion_group_t *g = find_group_const(sf, group);
     if (!g) return 0;
 
-    int count = 0;
-    for (int i = 0; i < g->source_count; i++) {
-        if (source_usable(&g->sources[i])) count++;
-    }
-    return count;
+    return count_usable_sources(g);
 }
 
 void eai_fw_fusion_report(const eai_fw_sensor_fusion_t *sf) {
