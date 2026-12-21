@@ -981,6 +981,208 @@ static void test_onnx_malformed_graph_rejected(void)
     PASS();
 }
 
+/* ========== ONNX: schema dispatch for every nested message edge ========== */
+
+/* Build a ModelProto that nests `payload` under the LEN fields in `path`
+ * (outermost first). Lengths are single-byte varints, so content < 128. */
+static size_t onnx_build_path(const uint32_t *path, int hops,
+                              const uint8_t *payload, size_t plen,
+                              uint8_t *buf, size_t bufsz)
+{
+    size_t pos = bufsz;
+    if (plen > bufsz) return 0;
+    pos -= plen;
+    memcpy(buf + pos, payload, plen);
+    for (int i = hops - 1; i >= 0; i--) {
+        size_t inner = bufsz - pos;
+        if (inner >= 128 || pos < 6) return 0;
+        buf[--pos] = (uint8_t)inner;
+        uint8_t tag[5];
+        int tl = 0;
+        uint32_t t = (path[i] << 3) | 2u;
+        do {
+            tag[tl++] = (uint8_t)((t & 0x7Fu) | (t > 0x7Fu ? 0x80u : 0u));
+            t >>= 7;
+        } while (t);
+        while (tl > 0) buf[--pos] = tag[--tl];
+    }
+    memmove(buf, buf + pos, bufsz - pos);
+    return bufsz - pos;
+}
+
+static void test_onnx_schema_edges(void)
+{
+    TEST(onnx_schema_edges);
+    /* Each path ends in a nested-message field the loader must recurse into.
+     * Field numbers follow onnx/onnx.proto3. */
+    static const struct { const char *what; uint32_t path[8]; int hops; } edges[] = {
+        { "Model.opset_import",                       { 8 }, 1 },
+        { "Model.metadata_props",                     { 14 }, 1 },
+        { "Graph.initializer.external_data",          { 7, 5, 13 }, 3 },
+        { "Graph.initializer.metadata_props",         { 7, 5, 16 }, 3 },
+        { "Graph.output.metadata_props",              { 7, 12, 4 }, 3 },
+        { "Graph.value_info.sparse_tensor_type.dim",  { 7, 13, 2, 8, 2, 1 }, 6 },
+        { "Graph.input.sequence_type.opaque_type",    { 7, 11, 2, 4, 1, 7 }, 6 },
+        { "Graph.input.optional_type.elem_type",      { 7, 11, 2, 9, 1 }, 5 },
+        { "Graph.input.map_type.value_type",          { 7, 11, 2, 5, 2 }, 5 },
+        { "Graph.quantization_annotation.params",     { 7, 14, 2 }, 3 },
+        { "Graph.metadata_props",                     { 7, 16 }, 2 },
+        { "Graph.sparse_initializer.indices",         { 7, 15, 2 }, 3 },
+        { "Node.device_configurations.sharding_spec.index_map", { 7, 1, 10, 2, 3 }, 5 },
+        { "Node.device_configurations.sharded_dim.simple",      { 7, 1, 10, 2, 4, 2 }, 6 },
+        { "Attribute.t",                              { 7, 1, 5, 5 }, 4 },
+        { "Attribute.tensors",                        { 7, 1, 5, 10 }, 4 },
+        { "Attribute.tp",                             { 7, 1, 5, 14 }, 4 },
+        { "Attribute.type_protos",                    { 7, 1, 5, 15 }, 4 },
+        { "Attribute.sparse_tensor",                  { 7, 1, 5, 22 }, 4 },
+        { "Attribute.sparse_tensors",                 { 7, 1, 5, 23 }, 4 },
+        { "Function.attribute_proto",                 { 25, 11 }, 2 },
+        { "Function.value_info",                      { 25, 12 }, 2 },
+        { "Function.opset_import",                    { 25, 9 }, 2 },
+        { "Function.metadata_props",                  { 25, 14 }, 2 },
+        { "TrainingInfo.algorithm",                   { 20, 2 }, 2 },
+        { "TrainingInfo.initialization_binding",      { 20, 3 }, 2 },
+        { "TrainingInfo.update_binding",              { 20, 4 }, 2 },
+    };
+    /* Field 30 is unknown to every message here: a valid, skippable varint. */
+    static const uint8_t ok_payload[]  = { 0xF0, 0x01, 0x05 };
+    /* A field-0 tag is never valid protobuf. */
+    static const uint8_t bad_payload[] = { 0x00, 0x01 };
+
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        uint8_t buf[256];
+        onnx_context_t ctx;
+        size_t n = onnx_build_path(edges[i].path, edges[i].hops,
+                                   ok_payload, sizeof(ok_payload), buf, sizeof(buf));
+        if (n == 0 || load_onnx_bytes("test_onnx_edge_ok", buf, n, &ctx) != EAI_OK) {
+            printf("[%s] ", edges[i].what);
+            FAIL("valid nested message rejected");
+            return;
+        }
+        eai_onnx_free(&ctx);
+        n = onnx_build_path(edges[i].path, edges[i].hops,
+                            bad_payload, sizeof(bad_payload), buf, sizeof(buf));
+        if (n == 0 || load_onnx_bytes("test_onnx_edge_bad", buf, n, &ctx) != EAI_ERR_FORMAT) {
+            printf("[%s] ", edges[i].what);
+            FAIL("corrupt nested message not validated");
+            eai_onnx_free(&ctx);
+            return;
+        }
+    }
+    PASS();
+}
+
+static void test_onnx_field_number_bounds(void)
+{
+    TEST(onnx_field_number_bounds);
+    onnx_context_t ctx;
+    /* Largest legal field number 2^29-1 as a varint: tag 0xFFFFFFF8, value 0. */
+    const uint8_t max_field[] = { 0x08, 0x03, 0xF8, 0xFF, 0xFF, 0xFF, 0x0F, 0x00 };
+    if (load_onnx_bytes("test_onnx_max_field", max_field, sizeof(max_field), &ctx) != EAI_OK ||
+        ctx.ir_version != 3) {
+        FAIL("field number 2^29-1 rejected");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    eai_onnx_free(&ctx);
+    /* 2^29 is past the protobuf field-number range. */
+    const uint8_t over_field[] = { 0x08, 0x03, 0x80, 0x80, 0x80, 0x80, 0x10, 0x00 };
+    if (load_onnx_bytes("test_onnx_over_field", over_field, sizeof(over_field), &ctx) != EAI_ERR_FORMAT) {
+        FAIL("field number 2^29 accepted");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_ir_version_top_level_only(void)
+{
+    TEST(onnx_ir_version_top_level_only);
+    onnx_context_t ctx;
+    /* ir_version 7, then a graph whose initializer has dims (TensorProto field 1)
+     * = 99, then ir_version again = 8. Only top-level field 1 is ir_version and,
+     * as in protobuf, the last occurrence wins. */
+    const uint8_t data[] = {
+        0x08, 0x07,                 /* ir_version = 7 */
+        0x3A, 0x04,                 /* graph len=4 */
+            0x2A, 0x02, 0x08, 0x63, /* initializer: dims = 99 */
+        0x08, 0x08,                 /* ir_version = 8 */
+    };
+    if (load_onnx_bytes("test_onnx_ir_last", data, sizeof(data), &ctx) != EAI_OK ||
+        ctx.ir_version != 8) {
+        FAIL("ir_version taken from nested field or not last-wins");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    eai_onnx_free(&ctx);
+    const uint8_t nested_only[] = { 0x3A, 0x04, 0x2A, 0x02, 0x08, 0x63 };
+    if (load_onnx_bytes("test_onnx_ir_nested", nested_only, sizeof(nested_only), &ctx) != EAI_OK ||
+        ctx.ir_version != 0) {
+        FAIL("nested TensorProto.dims leaked into ir_version");
+        eai_onnx_free(&ctx);
+        return;
+    }
+    PASS();
+}
+
+static void test_onnx_api_args_and_free(void)
+{
+    TEST(onnx_api_args_and_free);
+    onnx_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    if (eai_onnx_load(NULL, &ctx) != EAI_ERR_INVALID ||
+        eai_onnx_load("model.onnx", NULL) != EAI_ERR_INVALID) {
+        FAIL("NULL path/ctx accepted");
+        return;
+    }
+    eai_onnx_free(NULL); /* must not crash */
+
+    /* to_graph refuses rather than returning an empty graph as success. */
+    static eai_compute_graph_t graph;
+    memset(&graph, 0xA5, sizeof(graph));
+    if (eai_onnx_to_graph(NULL, &graph) != EAI_ERR_INVALID ||
+        eai_onnx_to_graph(&ctx, NULL) != EAI_ERR_INVALID) {
+        FAIL("to_graph accepted NULL");
+        return;
+    }
+    if (eai_onnx_to_graph(&ctx, &graph) != EAI_ERR_NOT_IMPLEMENTED) {
+        FAIL("to_graph must report EAI_ERR_NOT_IMPLEMENTED");
+        return;
+    }
+    const uint8_t *g = (const uint8_t *)&graph;
+    for (size_t i = 0; i < sizeof(graph); i++) {
+        if (g[i] != 0) { FAIL("to_graph left stale bytes in the graph"); return; }
+    }
+
+    /* free() releases caller-populated nodes/initializers and zeroes the context. */
+    ctx.model_name = malloc(8);
+    ctx.node_count = 2;
+    ctx.nodes = calloc(2, sizeof(onnx_node_t));
+    for (int i = 0; i < 2 && ctx.nodes; i++) {
+        ctx.nodes[i].name = malloc(4);
+        ctx.nodes[i].input_count = 1;
+        ctx.nodes[i].input_names = calloc(1, sizeof(char *));
+        if (ctx.nodes[i].input_names) ctx.nodes[i].input_names[0] = malloc(4);
+        ctx.nodes[i].output_count = 1;
+        ctx.nodes[i].output_names = calloc(1, sizeof(char *));
+        if (ctx.nodes[i].output_names) ctx.nodes[i].output_names[0] = malloc(4);
+    }
+    ctx.initializer_count = 1;
+    ctx.initializers = calloc(1, sizeof(onnx_tensor_t));
+    if (ctx.initializers) {
+        ctx.initializers[0].name = malloc(4);
+        ctx.initializers[0].data = malloc(16);
+    }
+    ctx.ir_version = 9;
+    eai_onnx_free(&ctx);
+    const uint8_t *c = (const uint8_t *)&ctx;
+    for (size_t i = 0; i < sizeof(ctx); i++) {
+        if (c[i] != 0) { FAIL("free did not zero the context"); return; }
+    }
+    eai_onnx_free(&ctx); /* second free of a zeroed context is harmless */
+    PASS();
+}
+
 /* ========== format_load() end-to-end ========== */
 
 static void test_format_load_gguf(void)
@@ -1100,6 +1302,10 @@ int main(void)
     test_onnx_unknown_wire_type_and_zero_field();
     test_onnx_valid_fixed_wire_types();
     test_onnx_malformed_graph_rejected();
+    test_onnx_schema_edges();
+    test_onnx_field_number_bounds();
+    test_onnx_ir_version_top_level_only();
+    test_onnx_api_args_and_free();
 
     printf("\n--- format_load() ---\n");
     test_format_load_gguf();
