@@ -118,6 +118,10 @@ if(EAI_BUILD_FRAMEWORK)
     endif()
     add_test(NAME eai_framework_tests COMMAND eai_test_framework)
 
+    add_executable(eai_test_fw_guardrails test_fw_guardrails.c)
+    target_link_libraries(eai_test_fw_guardrails PRIVATE eai_common eai_framework)
+    add_test(NAME eai_fw_guardrails_tests COMMAND eai_test_fw_guardrails)
+
     add_executable(eai_test_ekf test_ekf.c)
     target_link_libraries(eai_test_ekf PRIVATE eai_common eai_framework)
     add_test(NAME eai_ekf_tests COMMAND eai_test_ekf)
