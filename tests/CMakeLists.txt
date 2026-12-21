@@ -147,6 +147,10 @@ if(EAI_BUILD_FRAMEWORK)
             target_link_libraries(eai_test_mqtt PRIVATE pthread)
         endif()
         add_test(NAME eai_mqtt_tests COMMAND eai_test_mqtt)
+
+        add_executable(eai_test_fw_supply_chain test_fw_supply_chain.c)
+        target_link_libraries(eai_test_fw_supply_chain PRIVATE eai_common eai_framework)
+        add_test(NAME eai_fw_supply_chain_tests COMMAND eai_test_fw_supply_chain)
     endif()
 endif()
 
