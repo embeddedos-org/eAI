@@ -186,6 +186,10 @@ if(EAI_BUILD_BCI)
     target_link_libraries(eai_test_bci_signal PRIVATE eai_common eai_platform eai_bci)
     add_test(NAME eai_bci_signal_tests COMMAND eai_test_bci_signal)
 
+    add_executable(eai_test_bci_plugin_registry test_bci_plugin_registry.c)
+    target_link_libraries(eai_test_bci_plugin_registry PRIVATE eai_common eai_platform eai_bci)
+    add_test(NAME eai_bci_plugin_registry_tests COMMAND eai_test_bci_plugin_registry)
+
     add_executable(eai_test_bci_device test_bci_device.c)
     target_link_libraries(eai_test_bci_device PRIVATE eai_common eai_platform eai_bci)
     add_test(NAME eai_bci_device_tests COMMAND eai_test_bci_device)
