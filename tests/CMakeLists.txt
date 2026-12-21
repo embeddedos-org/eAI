@@ -194,6 +194,10 @@ if(EAI_BUILD_BCI)
     target_link_libraries(eai_test_bci_pipeline PRIVATE eai_common eai_platform eai_bci)
     add_test(NAME eai_bci_pipeline_tests COMMAND eai_test_bci_pipeline)
 
+    add_executable(eai_test_bci_config test_bci_config.c)
+    target_link_libraries(eai_test_bci_config PRIVATE eai_common eai_platform eai_bci)
+    add_test(NAME eai_bci_config_tests COMMAND eai_test_bci_config)
+
     add_executable(eai_test_bci_api test_bci_api.c)
     target_link_libraries(eai_test_bci_api PRIVATE eai_common eai_platform eai_bci)
     add_test(NAME eai_bci_api_tests COMMAND eai_test_bci_api)
