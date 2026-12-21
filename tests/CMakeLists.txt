@@ -65,6 +65,11 @@ add_executable(eai_test_platform_hal test_platform_hal.c)
 target_link_libraries(eai_test_platform_hal PRIVATE eai_common eai_platform)
 add_test(NAME eai_platform_hal_tests COMMAND eai_test_platform_hal)
 
+# --- Min observability lite ---
+add_executable(eai_test_min_observability_lite test_min_observability_lite.c)
+target_link_libraries(eai_test_min_observability_lite PRIVATE eai_common eai_min)
+add_test(NAME eai_min_observability_lite_tests COMMAND eai_test_min_observability_lite)
+
 # --- Stable C API tests ---
 add_executable(eai_test_eai_api test_eai_api.c)
 target_link_libraries(eai_test_eai_api PRIVATE eai_common eai_platform)
