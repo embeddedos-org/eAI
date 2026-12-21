@@ -100,6 +100,11 @@ add_executable(eai_test_min test_min.c)
 target_link_libraries(eai_test_min PRIVATE eai_common eai_min)
 add_test(NAME eai_min_tests COMMAND eai_test_min)
 
+# --- Min compression analyzer ---
+add_executable(eai_test_min_compression test_min_compression.c)
+target_link_libraries(eai_test_min_compression PRIVATE eai_common eai_min)
+add_test(NAME eai_min_compression_tests COMMAND eai_test_min_compression)
+
 # Framework tests only exist when the framework module is built (the
 # Android NDK job configures with -DEAI_BUILD_FRAMEWORK=OFF, so the
 # eai_framework target -- and its PUBLIC include dir carrying eai_fw/* --
