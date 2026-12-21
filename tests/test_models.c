@@ -7,6 +7,20 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
+#ifdef _WIN32
+#include <io.h>
+#define eai_dup    _dup
+#define eai_dup2   _dup2
+#define eai_fileno _fileno
+#define eai_close  _close
+#else
+#include <unistd.h>
+#define eai_dup    dup
+#define eai_dup2   dup2
+#define eai_fileno fileno
+#define eai_close  close
+#endif
 #include "eai/common.h"
 #include "models.h"
 
@@ -135,6 +149,142 @@ static void test_model_best_fit_boundaries(void)
     PASS();
 }
 
+static void test_model_find_all_case_sensitive(void)
+{
+    TEST(model_find_all_case_sensitive);
+    for (int i = 0; i < EAI_MODEL_COUNT; i++) {
+        const eai_model_info_t *want = &EAI_MODELS[i];
+        const eai_model_info_t *got = eai_model_find(want->name);
+        if (got != want) {
+            FAIL("eai_model_find did not return exact catalog row");
+            return;
+        }
+        char wrong_case[128];
+        strncpy(wrong_case, want->name, sizeof(wrong_case) - 1);
+        wrong_case[sizeof(wrong_case) - 1] = '\0';
+        for (size_t k = 0; wrong_case[k] != '\0'; k++) {
+            if (islower((unsigned char)wrong_case[k])) {
+                wrong_case[k] = (char)toupper((unsigned char)wrong_case[k]);
+                break;
+            }
+        }
+        if (strcmp(wrong_case, want->name) != 0 && eai_model_find(wrong_case) != NULL) {
+            FAIL("eai_model_find matched wrong case");
+            return;
+        }
+    }
+    PASS();
+}
+
+static const eai_model_info_t *ref_best_fit(uint32_t ram_mb, uint32_t storage_mb)
+{
+    const eai_model_info_t *best = NULL;
+    for (int i = 0; i < EAI_MODEL_COUNT; i++) {
+        if (EAI_MODELS[i].ram_mb <= ram_mb && EAI_MODELS[i].storage_mb <= storage_mb) {
+            if (!best || EAI_MODELS[i].param_count_m > best->param_count_m) {
+                best = &EAI_MODELS[i];
+            }
+        }
+    }
+    return best;
+}
+
+static void test_model_best_fit_all_catalog_boundaries(void)
+{
+    TEST(model_best_fit_all_catalog_boundaries);
+    for (int i = 0; i < EAI_MODEL_COUNT; i++) {
+        uint32_t r = EAI_MODELS[i].ram_mb;
+        uint32_t s = EAI_MODELS[i].storage_mb;
+        uint32_t ram_pts[2] = { r, r > 0 ? r - 1 : 0 };
+        uint32_t sto_pts[2] = { s, s > 0 ? s - 1 : 0 };
+        for (int ri = 0; ri < 2; ri++) {
+            for (int si = 0; si < 2; si++) {
+                const eai_model_info_t *got  = eai_model_find_best_fit(ram_pts[ri], sto_pts[si]);
+                const eai_model_info_t *want = ref_best_fit(ram_pts[ri], sto_pts[si]);
+                if (got != want) {
+                    FAIL("best_fit disagreed with independent search at catalog boundary");
+                    return;
+                }
+            }
+        }
+    }
+    PASS();
+}
+
+static const char *expected_tier_label(eai_model_tier_t t)
+{
+    switch (t) {
+    case EAI_MODEL_TIER_MICRO:  return "micro";
+    case EAI_MODEL_TIER_TINY:   return "tiny";
+    case EAI_MODEL_TIER_SMALL:  return "small";
+    case EAI_MODEL_TIER_MEDIUM: return "medium";
+    case EAI_MODEL_TIER_LARGE:  return "large";
+    default:                    return "?";
+    }
+}
+
+static void test_model_list_output(void)
+{
+    TEST(model_list_output);
+    fflush(stderr);
+    int saved_fd = eai_dup(eai_fileno(stderr));
+    if (saved_fd < 0) { FAIL("dup stderr failed"); return; }
+
+    FILE *tmp = tmpfile();
+    if (!tmp) { eai_close(saved_fd); FAIL("tmpfile failed"); return; }
+
+    if (eai_dup2(eai_fileno(tmp), eai_fileno(stderr)) < 0) {
+        fclose(tmp);
+        eai_close(saved_fd);
+        FAIL("dup2 stderr failed");
+        return;
+    }
+
+    eai_model_list();
+    fflush(stderr);
+
+    eai_dup2(saved_fd, eai_fileno(stderr));
+    eai_close(saved_fd);
+
+    char buf[8192];
+    fseek(tmp, 0, SEEK_SET);
+    size_t n = fread(buf, 1, sizeof(buf) - 1, tmp);
+    buf[n] = '\0';
+    fclose(tmp);
+
+    char header[64];
+    snprintf(header, sizeof(header), "EAI Model Registry (%d models)", EAI_MODEL_COUNT);
+    if (!strstr(buf, header) || !strstr(buf, "Hardware") || !strstr(buf, "LoRA")) {
+        FAIL("eai_model_list missing header or columns");
+        return;
+    }
+
+    for (int i = 0; i < EAI_MODEL_COUNT; i++) {
+        const eai_model_info_t *m = &EAI_MODELS[i];
+        const char *line = strstr(buf, m->name);
+        if (!line) { FAIL("eai_model_list missing model name"); return; }
+        const char *eol = strchr(line, '\n');
+        size_t line_len = eol ? (size_t)(eol - line) : strlen(line);
+        char row[512];
+        if (line_len >= sizeof(row)) line_len = sizeof(row) - 1;
+        memcpy(row, line, line_len);
+        row[line_len] = '\0';
+
+        char ram_tok[32], sto_tok[32];
+        snprintf(ram_tok, sizeof(ram_tok), "%uMB", m->ram_mb);
+        snprintf(sto_tok, sizeof(sto_tok), "%uMB", m->storage_mb);
+        if (!strstr(row, m->family) ||
+            !strstr(row, ram_tok) ||
+            !strstr(row, sto_tok) ||
+            !strstr(row, expected_tier_label(m->tier)) ||
+            !strstr(row, m->lora_supported ? "yes" : "no")) {
+            FAIL("eai_model_list row missing expected field");
+            return;
+        }
+    }
+    PASS();
+}
+
 static void test_model_enums(void)
 {
     TEST(model_enums);
@@ -157,6 +307,9 @@ int main(void)
     test_model_find_null_and_missing();
     test_model_find_by_tier();
     test_model_best_fit_boundaries();
+    test_model_find_all_case_sensitive();
+    test_model_best_fit_all_catalog_boundaries();
+    test_model_list_output();
     test_model_enums();
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
