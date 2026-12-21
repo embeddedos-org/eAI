@@ -129,6 +129,10 @@ if(EAI_BUILD_FRAMEWORK)
     endif()
     add_test(NAME eai_sensor_fusion_tests COMMAND eai_test_sensor_fusion)
 
+    add_executable(eai_test_fw_runtime_manager test_fw_runtime_manager.c)
+    target_link_libraries(eai_test_fw_runtime_manager PRIVATE eai_common eai_framework)
+    add_test(NAME eai_fw_runtime_manager_tests COMMAND eai_test_fw_runtime_manager)
+
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
         add_executable(eai_test_modbus test_modbus.c)
         target_link_libraries(eai_test_modbus PRIVATE eai_common eai_framework)
