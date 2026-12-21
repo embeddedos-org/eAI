@@ -9,6 +9,7 @@
 #include <string.h>
 #include "eai/common.h"
 #include "eai/tools_builtin.h"
+#include "test_net_util.h"
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while (0)
@@ -214,6 +215,255 @@ static void test_builtin_tools_register_linkage(void)
     PASS();
 }
 
+/* ---- Built-in tools (common/src/tools_builtin.c) ---- */
+
+#ifdef EAI_HAS_HOST_SOCKETS
+#define BUILTIN_COUNT 7
+#else
+#define BUILTIN_COUNT 6
+#endif
+
+static void test_builtins_register_errors(void)
+{
+    TEST(builtins_register_errors);
+    static eai_tool_registry_t reg;
+    if (eai_tools_register_builtins(NULL) != EAI_ERR_INVALID) {
+        FAIL("NULL registry should return EAI_ERR_INVALID"); return;
+    }
+
+    eai_tool_registry_init(&reg);
+    if (eai_tools_register_builtins(&reg) != EAI_OK || reg.count != BUILTIN_COUNT) {
+        FAIL("unexpected builtin count"); return;
+    }
+    /* A second registration hits the duplicate check on the first tool. */
+    if (eai_tools_register_builtins(&reg) != EAI_ERR_INVALID || reg.count != BUILTIN_COUNT) {
+        FAIL("duplicate builtin registration not reported"); return;
+    }
+
+    /* A registry one slot short of the builtins: the last one hits NOMEM. */
+    eai_tool_registry_init(&reg);
+    for (int i = 0; i < EAI_TOOL_REGISTRY_MAX - (BUILTIN_COUNT - 1); i++) {
+        eai_tool_t t = {0};
+        snprintf(t.name, sizeof(t.name), "filler_%d", i);
+        t.exec = mock_exec;
+        eai_tool_register(&reg, &t);
+    }
+    if (eai_tools_register_builtins(&reg) != EAI_ERR_NOMEM ||
+        reg.count != EAI_TOOL_REGISTRY_MAX) {
+        FAIL("full registry not reported as EAI_ERR_NOMEM"); return;
+    }
+    PASS();
+}
+
+static void test_builtins_declared_contract(void)
+{
+    TEST(builtins_declared_contract);
+    static eai_tool_registry_t reg;
+    eai_tool_registry_init(&reg);
+    eai_tools_register_builtins(&reg);
+
+    static const struct { const char *name, *perm, *required; } want[] = {
+        { "mqtt.publish",       "mqtt:write",       "topic,payload" },
+        { "device.read_sensor", "sensor:read",      "sensor_id" },
+        { "preference.set",     "preference:write", "key,value" },
+        { "preference.get",     "preference:read",  "key" },
+        { "feedback.record",    "feedback:write",   "score" },
+        { "model.status",       "model:read",       "" },
+#ifdef EAI_HAS_HOST_SOCKETS
+        { "http.get",           "network:http",     "url" },
+#endif
+    };
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        eai_tool_t *t = eai_tool_find(&reg, want[i].name);
+        if (!t || !t->exec || !t->description) {
+            printf("[%s] ", want[i].name); FAIL("builtin missing or incomplete"); return;
+        }
+        if (t->permission_count != 1 || strcmp(t->permissions[0], want[i].perm) != 0) {
+            printf("[%s] ", want[i].name); FAIL("wrong declared permission"); return;
+        }
+        char req[64] = "";
+        for (int p = 0; p < t->param_count; p++) {
+            if (!t->params[p].required) continue;
+            if (req[0]) strcat(req, ",");
+            strcat(req, t->params[p].name);
+        }
+        if (strcmp(req, want[i].required) != 0) {
+            printf("[%s] ", want[i].name); FAIL("wrong required params"); return;
+        }
+    }
+    PASS();
+}
+
+/* Run builtin `name` with `args`; expect `want` and, for errors, an "error:"
+ * or {"status":0,...} message whose len matches. */
+static int run_builtin(eai_tool_registry_t *reg, const char *name,
+                       const eai_kv_t *args, int n, eai_status_t want,
+                       eai_tool_result_t *res)
+{
+    eai_tool_t *t = eai_tool_find(reg, name);
+    if (!t) return 0;
+    memset(res, 0xAA, sizeof(*res));
+    if (eai_tool_exec(t, args, n, res) != want || res->status != want) return 0;
+    if (strlen(res->data) != res->len) return 0;
+    return 1;
+}
+
+static void test_builtins_reject_missing_required_args(void)
+{
+    TEST(builtins_reject_missing_required_args);
+    static eai_tool_registry_t reg;
+    static eai_tool_result_t res;
+    eai_tool_registry_init(&reg);
+    eai_tools_register_builtins(&reg);
+
+    const eai_kv_t topic_only[]   = { { "topic", "plant/line1" }, { "qos", "1" } };
+    const eai_kv_t payload_only[] = { { "payload", "42" } };
+    const eai_kv_t type_only[]    = { { "type", "temperature" } };
+    const eai_kv_t key_only[]     = { { "key", "units" } };
+    const eai_kv_t value_only[]   = { { "value", "metric" } };
+    const eai_kv_t context_only[] = { { "context", "answer was wrong" } };
+    const eai_kv_t timeout_only[] = { { "timeout", "100" } };
+
+    const struct { const char *tool; const eai_kv_t *args; int n; } cases[] = {
+        { "mqtt.publish",       topic_only,   2 },
+        { "mqtt.publish",       payload_only, 1 },
+        { "mqtt.publish",       NULL,         0 },
+        { "device.read_sensor", type_only,    1 },
+        { "preference.set",     key_only,     1 },
+        { "preference.set",     value_only,   1 },
+        { "preference.get",     value_only,   1 },
+        { "feedback.record",    context_only, 1 },
+#ifdef EAI_HAS_HOST_SOCKETS
+        { "http.get",           timeout_only, 1 },
+#endif
+    };
+    (void)timeout_only;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (!run_builtin(&reg, cases[i].tool, cases[i].args, cases[i].n,
+                         EAI_ERR_INVALID, &res) ||
+            strncmp(res.data, "error: ", 7) != 0) {
+            printf("[%s #%u] ", cases[i].tool, (unsigned)i);
+            FAIL("missing required arg not rejected with an error message"); return;
+        }
+    }
+    PASS();
+}
+
+#ifdef EAI_HAS_HOST_SOCKETS
+typedef struct {
+    eai_test_sock_t listen_sock;
+    const char     *reply;
+    char            request[1024];
+} http_srv_t;
+
+static EAI_TEST_THREAD_RET_TYPE EAI_TEST_THREAD_CALL http_srv_thread(void *arg)
+{
+    http_srv_t *srv = (http_srv_t *)arg;
+    eai_test_sock_t c = eai_test_wait_accept(srv->listen_sock, 5000, NULL);
+    if (c != EAI_TEST_SOCK_INVALID) {
+        size_t got = 0;
+        while (got < sizeof(srv->request) - 1 && !strstr(srv->request, "\r\n\r\n")) {
+            int n = recv(c, srv->request + got, (int)(sizeof(srv->request) - 1 - got), 0);
+            if (n <= 0) break;
+            got += (size_t)n;
+            srv->request[got] = '\0';
+        }
+        send(c, srv->reply, (int)strlen(srv->reply), 0);
+        eai_test_sock_close(c);
+    }
+    eai_test_sock_close(srv->listen_sock);
+    return EAI_TEST_THREAD_RET;
+}
+
+/* Serve one canned `reply` and run http.get on http://127.0.0.1:<port><path>. */
+static eai_status_t http_get_loopback(eai_tool_registry_t *reg, const char *path,
+                                      const char *reply, http_srv_t *srv,
+                                      eai_tool_result_t *res)
+{
+    memset(srv, 0, sizeof(*srv));
+    srv->reply = reply;
+    int port = 0;
+    srv->listen_sock = eai_test_start_loopback_listener(&port, 0);
+    if (srv->listen_sock == EAI_TEST_SOCK_INVALID) return EAI_ERR_IO;
+    eai_test_thread_t th;
+    if (eai_test_thread_start(&th, http_srv_thread, srv) != 0) {
+        eai_test_sock_close(srv->listen_sock);
+        return EAI_ERR_IO;
+    }
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d%s", port, path);
+    eai_kv_t args[] = { { "url", url } };
+    memset(res, 0, sizeof(*res));
+    eai_status_t st = eai_tool_exec(eai_tool_find(reg, "http.get"), args, 1, res);
+    eai_test_thread_join(th);
+    return st;
+}
+
+#define REQ1 "GET /api/v1/status?x=1 HTTP/1.1\r\n"
+#define REQ2 "GET / HTTP/1.1\r\n"
+
+static void test_http_get_loopback(void)
+{
+    TEST(http_get_loopback);
+    static eai_tool_registry_t reg;
+    static eai_tool_result_t res;
+    static http_srv_t srv;
+    eai_tool_registry_init(&reg);
+    eai_tools_register_builtins(&reg);
+
+    eai_status_t st = http_get_loopback(&reg, "/api/v1/status?x=1",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", &srv, &res);
+    if (st != EAI_OK) { FAIL("http.get against loopback failed"); return; }
+    if (strncmp(srv.request, REQ1, strlen(REQ1)) != 0 ||
+        !strstr(srv.request, "\r\nConnection: close\r\n")) {
+        FAIL("request line or Connection header wrong"); return;
+    }
+    if (!strstr(res.data, "\"status\":200") || !strstr(res.data, "\"body_len\":5") ||
+        !strstr(res.data, "\"body\":\"hello\"") || res.len != strlen(res.data)) {
+        FAIL("status/body not reported"); return;
+    }
+
+    /* No path in the URL requests "/"; a non-2xx status is reported, not hidden. */
+    st = http_get_loopback(&reg, "",
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", &srv, &res);
+    if (st != EAI_OK || strncmp(srv.request, REQ2, strlen(REQ2)) != 0) {
+        FAIL("URL without path did not request /"); return;
+    }
+    if (!strstr(res.data, "\"status\":404") || !strstr(res.data, "\"body_len\":0")) {
+        FAIL("404 status not reported"); return;
+    }
+    PASS();
+}
+
+static void test_http_get_errors(void)
+{
+    TEST(http_get_https_and_refused);
+    static eai_tool_registry_t reg;
+    static eai_tool_result_t res;
+    eai_tool_registry_init(&reg);
+    eai_tools_register_builtins(&reg);
+
+    const eai_kv_t https[] = { { "url", "https://127.0.0.1/" } };
+    if (!run_builtin(&reg, "http.get", https, 1, EAI_ERR_UNSUPPORTED, &res) ||
+        !strstr(res.data, "TLS")) {
+        FAIL("https URL not refused as unsupported"); return;
+    }
+
+    int port = 0;
+    eai_test_sock_t s = eai_test_start_loopback_listener(&port, 0);
+    if (s == EAI_TEST_SOCK_INVALID) { FAIL("listener"); return; }
+    eai_test_sock_close(s); /* nothing listens on `port` any more */
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/", port);
+    const eai_kv_t refused[] = { { "url", url } };
+    if (!run_builtin(&reg, "http.get", refused, 1, EAI_ERR_CONNECT, &res) ||
+        !strstr(res.data, "connect failed")) {
+        FAIL("refused connection not reported as EAI_ERR_CONNECT"); return;
+    }
+    PASS();
+}
+#endif
+
 int main(void)
 {
     printf("=== EAI Tool Registry Tests ===\n");
@@ -224,6 +474,13 @@ int main(void)
     test_exec_tool_and_errors();
     test_tool_param_types_and_constants();
     test_builtin_tools_register_linkage();
+    test_builtins_register_errors();
+    test_builtins_declared_contract();
+    test_builtins_reject_missing_required_args();
+#ifdef EAI_HAS_HOST_SOCKETS
+    test_http_get_loopback();
+    test_http_get_errors();
+#endif
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
