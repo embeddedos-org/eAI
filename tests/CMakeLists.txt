@@ -190,6 +190,10 @@ if(EAI_BUILD_BCI)
     target_link_libraries(eai_test_bci_device PRIVATE eai_common eai_platform eai_bci)
     add_test(NAME eai_bci_device_tests COMMAND eai_test_bci_device)
 
+    add_executable(eai_test_bci_device_manager test_bci_device_manager.c)
+    target_link_libraries(eai_test_bci_device_manager PRIVATE eai_common eai_platform eai_bci)
+    add_test(NAME eai_bci_device_manager_tests COMMAND eai_test_bci_device_manager)
+
     add_executable(eai_test_bci_pipeline test_bci_pipeline.c)
     target_link_libraries(eai_test_bci_pipeline PRIVATE eai_common eai_platform eai_bci)
     add_test(NAME eai_bci_pipeline_tests COMMAND eai_test_bci_pipeline)
