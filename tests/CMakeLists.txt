@@ -160,6 +160,13 @@ add_executable(eai_test_config test_config.c)
 target_link_libraries(eai_test_config PRIVATE eai_common)
 add_test(NAME eai_config_tests COMMAND eai_test_config)
 
+# --- test_fw_orchestrator: workflow orchestrator (sequencing, branching, policy, dispatch) ---
+if(EAI_BUILD_FRAMEWORK)
+    add_executable(eai_test_fw_orchestrator test_fw_orchestrator.c)
+    target_link_libraries(eai_test_fw_orchestrator PRIVATE eai_common eai_framework)
+    add_test(NAME eai_fw_orchestrator_tests COMMAND eai_test_fw_orchestrator)
+endif()
+
 # --- test_agent: Min agent ---
 add_executable(eai_test_agent test_agent.c)
 target_link_libraries(eai_test_agent PRIVATE eai_common eai_min)
