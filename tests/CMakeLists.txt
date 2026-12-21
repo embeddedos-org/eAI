@@ -139,6 +139,10 @@ if(EAI_BUILD_FRAMEWORK)
         endif()
         add_test(NAME eai_modbus_tests COMMAND eai_test_modbus)
 
+        add_executable(eai_test_fw_update_manager test_fw_update_manager.c)
+        target_link_libraries(eai_test_fw_update_manager PRIVATE eai_common eai_framework)
+        add_test(NAME eai_fw_update_manager_tests COMMAND eai_test_fw_update_manager)
+
         add_executable(eai_test_mqtt test_mqtt.c)
         target_link_libraries(eai_test_mqtt PRIVATE eai_common eai_framework)
         if(WIN32)
