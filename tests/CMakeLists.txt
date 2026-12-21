@@ -13,6 +13,11 @@ add_executable(eai_test_common test_common.c)
 target_link_libraries(eai_test_common PRIVATE eai_common)
 add_test(NAME eai_common_tests COMMAND eai_test_common)
 
+# --- Runtime contract (vtable dispatch and adaptive ops) ---
+add_executable(eai_test_runtime_contract test_runtime_contract.c)
+target_link_libraries(eai_test_runtime_contract PRIVATE eai_common)
+add_test(NAME eai_runtime_contract_tests COMMAND eai_test_runtime_contract)
+
 add_executable(eai_test_platform test_platform.c)
 target_link_libraries(eai_test_platform PRIVATE eai_common eai_platform)
 add_test(NAME eai_platform_tests COMMAND eai_test_platform)
