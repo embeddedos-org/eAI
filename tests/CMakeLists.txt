@@ -60,6 +60,11 @@ add_executable(eai_test_status test_status.c)
 target_link_libraries(eai_test_status PRIVATE eai_common)
 add_test(NAME eai_status_tests COMMAND eai_test_status)
 
+# --- Min power manager ---
+add_executable(eai_test_min_power test_min_power.c)
+target_link_libraries(eai_test_min_power PRIVATE eai_common eai_min)
+add_test(NAME eai_min_power_tests COMMAND eai_test_min_power)
+
 # --- Comprehensive platform HAL tests ---
 add_executable(eai_test_platform_hal test_platform_hal.c)
 target_link_libraries(eai_test_platform_hal PRIVATE eai_common eai_platform)
