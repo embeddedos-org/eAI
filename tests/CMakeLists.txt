@@ -180,6 +180,11 @@ add_executable(eai_test_adaptive test_adaptive.c)
 target_link_libraries(eai_test_adaptive PRIVATE eai_common)
 add_test(NAME eai_adaptive_tests COMMAND eai_test_adaptive)
 
+# --- test_runtime_contract: Generic runtime contract ---
+add_executable(eai_test_runtime_contract test_runtime_contract.c)
+target_link_libraries(eai_test_runtime_contract PRIVATE eai_common)
+add_test(NAME eai_runtime_contract_tests COMMAND eai_test_runtime_contract)
+
 # --- BCI tests ---
 if(EAI_BUILD_BCI)
     add_executable(eai_test_bci_signal test_bci_signal.c)
