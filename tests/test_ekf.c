@@ -17,6 +17,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 static int tests_run = 0;
 static int tests_passed = 0;
@@ -201,8 +202,159 @@ static int test_update_argument_validation(void)
     CHECK(eai_ekf_const_velocity_F(NULL, 2, 0.1f) == EAI_ERR_INVALID, "NULL F out");
     CHECK(eai_ekf_const_velocity_F(scratch, 3, 0.1f) == EAI_ERR_INVALID,
           "odd dimension rejected — constant velocity needs paired pos/vel states");
+    CHECK(eai_ekf_const_velocity_F(scratch, 0, 0.1f) == EAI_ERR_INVALID,
+          "zero dimension rejected");
+    CHECK(eai_ekf_const_velocity_F(scratch, EAI_EKF_MAX_STATE + 2, 0.1f) == EAI_ERR_INVALID,
+          "oversized dimension rejected");
+
+    /* Individual NULL checks for F, Q, H, R */
+    const float F[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+    const float Q[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    CHECK(eai_ekf_predict(&ekf, NULL, Q) == EAI_ERR_INVALID, "NULL F alone");
+    CHECK(eai_ekf_predict(&ekf, F, NULL) == EAI_ERR_INVALID, "NULL Q alone");
+    CHECK(eai_ekf_update(&ekf, z, 1, NULL, R) == EAI_ERR_INVALID, "NULL H alone");
+    CHECK(eai_ekf_update(&ekf, z, 1, H, NULL) == EAI_ERR_INVALID, "NULL R alone");
+
+    /* Uninitialised filter rejected everywhere */
+    eai_ekf_t uninit;
+    memset(&uninit, 0, sizeof(uninit));
+    CHECK(eai_ekf_predict(&uninit, F, Q) == EAI_ERR_INVALID, "uninit predict");
+    CHECK(eai_ekf_update(&uninit, z, 1, H, R) == EAI_ERR_INVALID, "uninit update");
+    CHECK(eai_ekf_state(&uninit, 0) == 0.0f, "uninit state reads 0");
+    CHECK(eai_ekf_variance(&uninit, 0) == 0.0f, "uninit variance reads 0");
+
+    /* Boundary read at index == n */
+    CHECK(eai_ekf_state(&ekf, 2) == 0.0f, "state at index == n reads 0");
+    CHECK(eai_ekf_variance(&ekf, 2) == 0.0f, "variance at index == n reads 0");
 
     printf("  [PASS] update validation\n");
+    return 0;
+}
+
+static int test_exact_predict_closed_form(void)
+{
+    printf("-- exact single-step predict closed form --\n");
+    eai_ekf_t ekf;
+    CHECK(eai_ekf_init(&ekf, 2, 1.0f) == EAI_OK, "init");
+    ekf.x[0] = 1.0f; ekf.x[1] = 2.0f;
+    ekf.P[0] = 2.0f; ekf.P[1] = 0.5f;
+    ekf.P[2] = 0.5f; ekf.P[3] = 4.0f;
+
+    const float F[4] = { 1.0f, 0.5f, 0.0f, 1.0f };
+    const float Q[4] = { 0.1f, 0.02f, 0.02f, 0.2f };
+
+    CHECK(eai_ekf_predict(&ekf, F, Q) == EAI_OK, "predict");
+    CHECK(fabsf(ekf.x[0] - 2.0f) < 1e-6f, "x[0] == 2.0");
+    CHECK(fabsf(ekf.x[1] - 2.0f) < 1e-6f, "x[1] == 2.0");
+    CHECK(fabsf(ekf.P[0] - 3.6f) < 1e-5f, "P[0,0] == 3.6");
+    CHECK(fabsf(ekf.P[1] - 2.52f) < 1e-5f, "P[0,1] == 2.52");
+    CHECK(fabsf(ekf.P[2] - 2.52f) < 1e-5f, "P[1,0] == 2.52");
+    CHECK(fabsf(ekf.P[3] - 4.2f) < 1e-5f, "P[1,1] == 4.2");
+    printf("  [PASS] exact predict closed form\n");
+    return 0;
+}
+
+static int test_exact_update_closed_form(void)
+{
+    printf("-- exact single-step update closed form --\n");
+    eai_ekf_t ekf;
+    CHECK(eai_ekf_init(&ekf, 2, 1.0f) == EAI_OK, "init");
+    ekf.x[0] = 1.0f; ekf.x[1] = 2.0f;
+    ekf.P[0] = 4.0f; ekf.P[1] = 0.0f;
+    ekf.P[2] = 0.0f; ekf.P[3] = 1.0f;
+
+    const float H[2] = { 1.0f, 1.0f };
+    const float R[1] = { 3.0f };
+    const float z[1] = { 6.0f };
+
+    CHECK(eai_ekf_update(&ekf, z, 1, H, R) == EAI_OK, "update");
+    CHECK(fabsf(ekf.x[0] - 2.5f) < 1e-6f, "x[0] == 2.5");
+    CHECK(fabsf(ekf.x[1] - 2.375f) < 1e-6f, "x[1] == 2.375");
+    CHECK(fabsf(ekf.P[0] - 2.0f) < 1e-5f, "P[0,0] == 2.0");
+    CHECK(fabsf(ekf.P[1] - (-0.5f)) < 1e-5f, "P[0,1] == -0.5");
+    CHECK(fabsf(ekf.P[2] - (-0.5f)) < 1e-5f, "P[1,0] == -0.5");
+    CHECK(fabsf(ekf.P[3] - 0.875f) < 1e-5f, "P[1,1] == 0.875");
+    printf("  [PASS] exact update closed form\n");
+    return 0;
+}
+
+static int test_pivoting_and_multidim_updates(void)
+{
+    printf("-- partial pivoting (m=2) and m=3 update --\n");
+    eai_ekf_t ekf;
+
+    /* Force row swap in Gauss-Jordan: S = P + R = [[0, 1], [1, 0]]. */
+    CHECK(eai_ekf_init(&ekf, 2, 1.0f) == EAI_OK, "init m=2");
+    const float H2[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+    const float R2[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
+    const float z2[2] = { 2.0f, 5.0f };
+    CHECK(eai_ekf_update(&ekf, z2, 2, H2, R2) == EAI_OK, "m=2 pivot update");
+    CHECK(fabsf(ekf.x[0] - 5.0f) < 1e-5f, "pivot swapped x[0] == 5.0");
+    CHECK(fabsf(ekf.x[1] - 2.0f) < 1e-5f, "pivot swapped x[1] == 2.0");
+
+    /* m = 3 diagonal update against closed form. */
+    CHECK(eai_ekf_init(&ekf, 3, 1.0f) == EAI_OK, "init m=3");
+    ekf.P[0] = 1.0f; ekf.P[4] = 2.0f; ekf.P[8] = 3.0f;
+    const float H3[9] = {
+        1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 1.0f
+    };
+    const float R3[9] = {
+        1.0f, 0.0f, 0.0f,
+        0.0f, 2.0f, 0.0f,
+        0.0f, 0.0f, 1.0f
+    };
+    const float z3[3] = { 2.0f, 4.0f, 8.0f };
+    CHECK(eai_ekf_update(&ekf, z3, 3, H3, R3) == EAI_OK, "m=3 update");
+    CHECK(fabsf(ekf.x[0] - 1.0f) < 1e-5f, "m=3 x[0] == 1.0");
+    CHECK(fabsf(ekf.x[1] - 2.0f) < 1e-5f, "m=3 x[1] == 2.0");
+    CHECK(fabsf(ekf.x[2] - 6.0f) < 1e-5f, "m=3 x[2] == 6.0");
+    CHECK(fabsf(ekf.P[0] - 0.5f) < 1e-5f, "m=3 P[0,0] == 0.5");
+    CHECK(fabsf(ekf.P[4] - 1.0f) < 1e-5f, "m=3 P[1,1] == 1.0");
+    CHECK(fabsf(ekf.P[8] - 0.75f) < 1e-5f, "m=3 P[2,2] == 0.75");
+
+    printf("  [PASS] pivoting and m=3 update\n");
+    return 0;
+}
+
+static int test_max_state_reinit_and_singular_covariance(void)
+{
+    printf("-- max state, re-init, const_velocity_F(6), singular P preservation --\n");
+    eai_ekf_t ekf;
+
+    /* Init at EAI_EKF_MAX_STATE and verify const_velocity_F(6, dt). */
+    CHECK(eai_ekf_init(&ekf, EAI_EKF_MAX_STATE, 5.0f) == EAI_OK, "init max state");
+    float F6[EAI_EKF_MAX_STATE * EAI_EKF_MAX_STATE];
+    const float dt = 0.25f;
+    CHECK(eai_ekf_const_velocity_F(F6, EAI_EKF_MAX_STATE, dt) == EAI_OK, "build F6");
+    for (uint8_t i = 0; i < EAI_EKF_MAX_STATE; i++) {
+        for (uint8_t j = 0; j < EAI_EKF_MAX_STATE; j++) {
+            float want = (i == j) ? 1.0f : ((i < 3 && j == i + 3) ? dt : 0.0f);
+            CHECK(fabsf(F6[i * EAI_EKF_MAX_STATE + j] - want) < 1e-6f, "F6 layout");
+        }
+    }
+
+    /* Re-init with smaller n clears previous entries. */
+    CHECK(eai_ekf_init(&ekf, 2, 7.0f) == EAI_OK, "re-init smaller n");
+    CHECK(ekf.n == 2, "n updated to 2");
+    CHECK(fabsf(ekf.P[0] - 7.0f) < 1e-6f && fabsf(ekf.P[3] - 7.0f) < 1e-6f, "re-init P diag");
+    CHECK(fabsf(ekf.P[4]) < 1e-6f, "old slots cleared on re-init");
+
+    /* Refused singular update must preserve full P as well as x. */
+    ekf.x[0] = 3.0f; ekf.x[1] = -2.0f;
+    ekf.P[0] = 0.0f; ekf.P[1] = 0.0f;
+    ekf.P[2] = 0.0f; ekf.P[3] = 4.0f;
+    const float H[2] = { 1.0f, 0.0f };
+    const float R[1] = { 0.0f };
+    const float z[1] = { 9.0f };
+    CHECK(eai_ekf_update(&ekf, z, 1, H, R) == EAI_ERR_RUNTIME, "singular refused");
+    CHECK(fabsf(ekf.x[0] - 3.0f) < 1e-6f && fabsf(ekf.x[1] + 2.0f) < 1e-6f, "x unchanged");
+    CHECK(fabsf(ekf.P[0]) < 1e-6f && fabsf(ekf.P[1]) < 1e-6f &&
+          fabsf(ekf.P[2]) < 1e-6f && fabsf(ekf.P[3] - 4.0f) < 1e-6f,
+          "full P matrix unchanged");
+
+    printf("  [PASS] max state, re-init, F6 layout, singular P preservation\n");
     return 0;
 }
 
@@ -215,6 +367,10 @@ int main(void)
     if (test_covariance_stays_symmetric()) return 1;
     if (test_singular_innovation_is_refused()) return 1;
     if (test_update_argument_validation()) return 1;
+    if (test_exact_predict_closed_form()) return 1;
+    if (test_exact_update_closed_form()) return 1;
+    if (test_pivoting_and_multidim_updates()) return 1;
+    if (test_max_state_reinit_and_singular_covariance()) return 1;
 
     printf("\n=== %d/%d checks passed ===\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;
