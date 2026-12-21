@@ -329,6 +329,7 @@ static void test_driver_init_failure_not_added(void)
     if (add_probe(&mgr, "bad", 0, "init_fail") != EAI_ERR_IO) {
         FAIL("driver init error not propagated"); return;
     }
+    if (probes[0].init_calls != 1) { FAIL("driver init not called exactly once"); return; }
     if (eai_bci_dev_mgr_count(&mgr) != 0) { FAIL("failed device counted"); return; }
     if (eai_bci_dev_mgr_find(&mgr, "bad") != NULL) { FAIL("failed device findable"); return; }
     /* The name is still free after the failure. */
