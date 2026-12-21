@@ -122,6 +122,13 @@ if(EAI_BUILD_FRAMEWORK)
     target_link_libraries(eai_test_ekf PRIVATE eai_common eai_framework)
     add_test(NAME eai_ekf_tests COMMAND eai_test_ekf)
 
+    add_executable(eai_test_fw_federated test_fw_federated.c)
+    target_link_libraries(eai_test_fw_federated PRIVATE eai_common eai_framework)
+    if(UNIX)
+        target_link_libraries(eai_test_fw_federated PRIVATE m)
+    endif()
+    add_test(NAME eai_fw_federated_tests COMMAND eai_test_fw_federated)
+
     add_executable(eai_test_sensor_fusion test_sensor_fusion.c)
     target_link_libraries(eai_test_sensor_fusion PRIVATE eai_common eai_framework)
     if(UNIX)
