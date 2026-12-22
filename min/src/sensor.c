@@ -8,6 +8,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <math.h>
 
 #define MOD "sensor"
 
@@ -35,6 +36,10 @@ static const char *sensor_type_str(eai_sensor_type_t type) {
     }
 }
 
+static bool sensor_reg_valid(const eai_sensor_registry_t *reg) {
+    return reg && reg->count >= 0 && reg->count <= EAI_SENSOR_MAX;
+}
+
 eai_status_t eai_sensor_registry_init(eai_sensor_registry_t *reg) {
     if (!reg) return EAI_ERR_INVALID;
     memset(reg, 0, sizeof(*reg));
@@ -45,7 +50,8 @@ eai_status_t eai_sensor_registry_init(eai_sensor_registry_t *reg) {
 eai_status_t eai_sensor_register(eai_sensor_registry_t *reg, const char *name,
                                   eai_sensor_type_t type, eai_sensor_read_fn read_fn,
                                   void *user_data) {
-    if (!reg || !name || !read_fn) return EAI_ERR_INVALID;
+    if (!sensor_reg_valid(reg) || !name || name[0] == '\0' || !read_fn)
+        return EAI_ERR_INVALID;
 
     /* The name is stored cut to EAI_SENSOR_NAME_MAX - 1 bytes, and
      * eai_sensor_find() and the duplicate check below compare the whole
@@ -84,7 +90,11 @@ eai_status_t eai_sensor_register(eai_sensor_registry_t *reg, const char *name,
 
 eai_status_t eai_sensor_calibrate(eai_sensor_registry_t *reg, const char *name,
                                    const eai_sensor_calibration_t *cal) {
-    if (!reg || !name || !cal) return EAI_ERR_INVALID;
+    if (!sensor_reg_valid(reg) || !name || !cal) return EAI_ERR_INVALID;
+    if (!isfinite(cal->offset) || !isfinite(cal->scale) || cal->scale == 0.0f ||
+        !isfinite(cal->min_valid) || !isfinite(cal->max_valid) ||
+        cal->min_valid >= cal->max_valid)
+        return EAI_ERR_INVALID;
 
     eai_sensor_t *s = eai_sensor_find(reg, name);
     if (!s) return EAI_ERR_NOT_FOUND;
@@ -115,11 +125,15 @@ static void update_filter(eai_sensor_t *s, float value) {
 }
 
 eai_status_t eai_sensor_read(eai_sensor_registry_t *reg, const char *name, float *value) {
-    if (!reg || !name || !value) return EAI_ERR_INVALID;
+    if (!sensor_reg_valid(reg) || !name || !value) return EAI_ERR_INVALID;
 
     eai_sensor_t *s = eai_sensor_find(reg, name);
     if (!s) return EAI_ERR_NOT_FOUND;
     if (!s->active) return EAI_ERR_UNSUPPORTED;
+    if (!s->read_fn) {
+        s->status = EAI_SENSOR_FAULT;
+        return EAI_ERR_INVALID;
+    }
 
     float raw = 0.0f;
     eai_status_t st = s->read_fn(0, &raw, s->user_data);
@@ -127,8 +141,16 @@ eai_status_t eai_sensor_read(eai_sensor_registry_t *reg, const char *name, float
         s->status = EAI_SENSOR_FAULT;
         return st;
     }
+    if (!isfinite(raw)) {
+        s->status = EAI_SENSOR_FAULT;
+        return EAI_ERR_INVALID;
+    }
 
     float calibrated = apply_calibration(&s->calibration, raw);
+    if (!isfinite(calibrated)) {
+        s->status = EAI_SENSOR_FAULT;
+        return EAI_ERR_INVALID;
+    }
     s->last_value = calibrated;
     s->last_read_ts = sensor_now_ms();
     s->status = EAI_SENSOR_OK;
@@ -172,7 +194,7 @@ eai_status_t eai_sensor_set_stale_timeout(eai_sensor_registry_t *reg, const char
 }
 
 eai_sensor_t *eai_sensor_find(eai_sensor_registry_t *reg, const char *name) {
-    if (!reg || !name) return NULL;
+    if (!sensor_reg_valid(reg) || !name) return NULL;
 
     for (int i = 0; i < reg->count; i++) {
         if (strcmp(reg->sensors[i].name, name) == 0) {
@@ -183,7 +205,7 @@ eai_sensor_t *eai_sensor_find(eai_sensor_registry_t *reg, const char *name) {
 }
 
 int eai_sensor_count_active(const eai_sensor_registry_t *reg) {
-    if (!reg) return 0;
+    if (!sensor_reg_valid(reg)) return 0;
     int count = 0;
     for (int i = 0; i < reg->count; i++) {
         if (reg->sensors[i].active) count++;
@@ -192,7 +214,7 @@ int eai_sensor_count_active(const eai_sensor_registry_t *reg) {
 }
 
 void eai_sensor_list(const eai_sensor_registry_t *reg) {
-    if (!reg) return;
+    if (!sensor_reg_valid(reg)) return;
 
     printf("\n=== Sensor Registry (%d sensors) ===\n", reg->count);
     printf("%-20s %-14s %-10s %-12s %s\n", "Name", "Type", "Status", "Last Value", "Filtered");

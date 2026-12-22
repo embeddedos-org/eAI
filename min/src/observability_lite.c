@@ -8,6 +8,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <math.h>
 
 #define MOD "obs-lite"
 
@@ -31,12 +32,20 @@ static bool counter_name_matches(const char *stored, const char *name) {
     return strncmp(stored, name, sizeof(((eai_lite_counter_t *)0)->name) - 1) == 0;
 }
 
+static bool obs_counters_valid(const eai_min_obs_lite_t *obs) {
+    return obs && obs->counter_count >= 0 &&
+           obs->counter_count <= EAI_OBS_LITE_MAX_COUNTERS;
+}
+
 eai_status_t eai_min_obs_counter_inc(eai_min_obs_lite_t *obs, const char *name, uint64_t val) {
-    if (!obs || !name) return EAI_ERR_INVALID;
+    if (!obs_counters_valid(obs) || !name) return EAI_ERR_INVALID;
 
     for (int i = 0; i < obs->counter_count; i++) {
         if (counter_name_matches(obs->counters[i].name, name)) {
-            obs->counters[i].value += val;
+            if (UINT64_MAX - obs->counters[i].value < val)
+                obs->counters[i].value = UINT64_MAX;
+            else
+                obs->counters[i].value += val;
             return EAI_OK;
         }
     }
@@ -51,7 +60,7 @@ eai_status_t eai_min_obs_counter_inc(eai_min_obs_lite_t *obs, const char *name, 
 }
 
 uint64_t eai_min_obs_counter_get(const eai_min_obs_lite_t *obs, const char *name) {
-    if (!obs || !name) return 0;
+    if (!obs_counters_valid(obs) || !name) return 0;
 
     for (int i = 0; i < obs->counter_count; i++) {
         if (counter_name_matches(obs->counters[i].name, name)) {
@@ -62,17 +71,23 @@ uint64_t eai_min_obs_counter_get(const eai_min_obs_lite_t *obs, const char *name
 }
 
 eai_status_t eai_min_obs_record_latency(eai_min_obs_lite_t *obs, uint64_t latency_us) {
-    if (!obs) return EAI_ERR_INVALID;
+    if (!obs_counters_valid(obs)) return EAI_ERR_INVALID;
 
     eai_latency_tracker_t *lt = &obs->inference_latency;
     lt->last_us = latency_us;
-    lt->total_us += latency_us;
-    lt->sample_count++;
+    if (UINT64_MAX - lt->total_us < latency_us)
+        lt->total_us = UINT64_MAX;
+    else
+        lt->total_us += latency_us;
+    if (lt->sample_count < UINT32_MAX)
+        lt->sample_count++;
     lt->avg_us = lt->total_us / lt->sample_count;
     if (latency_us > lt->max_us) lt->max_us = latency_us;
     if (latency_us < lt->min_us) lt->min_us = latency_us;
 
-    eai_min_obs_counter_inc(obs, "inference_count", 1);
+    if (eai_min_obs_counter_inc(obs, "inference_count", 1) != EAI_OK) {
+        EAI_LOG_DEBUG(MOD, "inference_count counter unavailable");
+    }
     return EAI_OK;
 }
 
@@ -86,12 +101,15 @@ eai_status_t eai_min_obs_update_system(eai_min_obs_lite_t *obs) {
 }
 
 eai_health_status_t eai_min_obs_health_check(const eai_min_obs_lite_t *obs) {
-    if (!obs || !obs->initialized) return EAI_HEALTH_UNKNOWN;
+    if (!obs_counters_valid(obs) || !obs->initialized) return EAI_HEALTH_UNKNOWN;
+    if (!isfinite(obs->cpu_temp_c)) return EAI_HEALTH_CRITICAL;
 
     if (obs->cpu_temp_c > 90.0f) return EAI_HEALTH_CRITICAL;
 
     if (obs->memory_total_bytes > 0) {
         float usage_pct = (float)obs->memory_used_bytes / (float)obs->memory_total_bytes * 100.0f;
+        /* Defensive: usage_pct is derived from finite uint64 ratios. */
+        if (!isfinite(usage_pct)) return EAI_HEALTH_CRITICAL;
         if (usage_pct > 95.0f) return EAI_HEALTH_CRITICAL;
         if (usage_pct > 80.0f) return EAI_HEALTH_DEGRADED;
     }
@@ -100,7 +118,7 @@ eai_health_status_t eai_min_obs_health_check(const eai_min_obs_lite_t *obs) {
 
     uint64_t error_count = eai_min_obs_counter_get(obs, "error_count");
     uint64_t infer_count = eai_min_obs_counter_get(obs, "inference_count");
-    if (infer_count > 10 && error_count * 10 > infer_count) {
+    if (infer_count > 10 && error_count > infer_count / 10ULL) {
         return EAI_HEALTH_DEGRADED;
     }
 
@@ -144,6 +162,7 @@ void eai_min_obs_dump(const eai_min_obs_lite_t *obs) {
     }
     printf("  Health: %s\n", health_str);
 
+    if (!obs_counters_valid(obs)) return;
     printf("\nCounters (%d):\n", obs->counter_count);
     for (int i = 0; i < obs->counter_count; i++) {
         printf("  %-32s %llu\n", obs->counters[i].name,
