@@ -22,6 +22,9 @@ typedef struct eai_bci_device_s eai_bci_device_t;
 typedef struct {
     const char             *name;
     eai_bci_device_type_t   type;
+    /* init may store a context pointer in dev->ctx but must not retain dev
+     * itself; the caller may relocate the device structure after init returns.
+     * On error, init must release any resources it acquired. */
     eai_status_t (*init)(eai_bci_device_t *dev, const eai_kv_t *params, int param_count);
     eai_status_t (*start_stream)(eai_bci_device_t *dev);
     eai_status_t (*stop_stream)(eai_bci_device_t *dev);

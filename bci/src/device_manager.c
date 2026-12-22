@@ -6,6 +6,18 @@
 #include "eai/log.h"
 #include <string.h>
 
+static int dev_mgr_clamped_count(const eai_bci_device_mgr_t *mgr)
+{
+    int n = mgr->count;
+    if (n < 0 || n > EAI_BCI_DEVICE_MAX) {
+        int clamped = (n < 0) ? 0 : EAI_BCI_DEVICE_MAX;
+        EAI_LOG_WARN("bci", "BCI device manager: corrupted count %d clamped to %d",
+                     n, clamped);
+        return clamped;
+    }
+    return n;
+}
+
 static bool dev_mgr_valid(const eai_bci_device_mgr_t *mgr)
 {
     return mgr && mgr->count >= 0 && mgr->count <= EAI_BCI_DEVICE_MAX;
@@ -31,12 +43,20 @@ eai_status_t eai_bci_dev_mgr_add(eai_bci_device_mgr_t *mgr, const char *name,
     for (int i = 0; i < mgr->count; i++) {
         if (strcmp(mgr->devices[i].name, name) == 0)
             return EAI_ERR_INVALID;
+        if (mgr->devices[i].device.ops == ops) {
+            EAI_LOG_WARN("bci", "BCI device manager: ops '%s' already registered; drivers with shared static context may overwrite state",
+                         ops->name ? ops->name : "?");
+        }
     }
 
     eai_bci_device_entry_t *entry = &mgr->devices[mgr->count];
     eai_bci_device_t dev;
+    memset(&dev, 0, sizeof(dev));
     eai_status_t st = eai_bci_device_init(&dev, ops, params, param_count);
-    if (st != EAI_OK) return st;
+    if (st != EAI_OK) {
+        if (ops->shutdown) ops->shutdown(&dev);
+        return st;
+    }
 
     memset(entry, 0, sizeof(*entry));
     strncpy(entry->name, name, EAI_BCI_DEV_NAME_MAX - 1);
@@ -97,8 +117,9 @@ eai_status_t eai_bci_dev_mgr_start_all(eai_bci_device_mgr_t *mgr)
 
 eai_status_t eai_bci_dev_mgr_stop_all(eai_bci_device_mgr_t *mgr)
 {
-    if (!dev_mgr_valid(mgr)) return EAI_ERR_INVALID;
-    for (int i = 0; i < mgr->count; i++) {
+    if (!mgr) return EAI_ERR_INVALID;
+    int n = dev_mgr_clamped_count(mgr);
+    for (int i = 0; i < n; i++) {
         if (mgr->devices[i].active) {
             eai_bci_device_stop(&mgr->devices[i].device);
             mgr->devices[i].active = false;
@@ -109,9 +130,10 @@ eai_status_t eai_bci_dev_mgr_stop_all(eai_bci_device_mgr_t *mgr)
 
 void eai_bci_dev_mgr_shutdown(eai_bci_device_mgr_t *mgr)
 {
-    if (!dev_mgr_valid(mgr)) return;
+    if (!mgr) return;
+    int n = dev_mgr_clamped_count(mgr);
     eai_bci_dev_mgr_stop_all(mgr);
-    for (int i = 0; i < mgr->count; i++) {
+    for (int i = 0; i < n; i++) {
         eai_bci_device_shutdown(&mgr->devices[i].device);
     }
     mgr->count = 0;

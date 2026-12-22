@@ -23,7 +23,10 @@ typedef struct {
 
 eai_status_t eai_bci_dev_mgr_init(eai_bci_device_mgr_t *mgr);
 /* name must be non-empty and < EAI_BCI_DEV_NAME_MAX bytes; invalid names or
- * corrupted manager counts return EAI_ERR_INVALID. */
+ * corrupted manager counts return EAI_ERR_INVALID.
+ * Note: registering multiple devices against the same eai_bci_device_ops_t is
+ * unsupported for drivers backed by a shared static context (simulator, muse,
+ * emotiv). */
 eai_status_t eai_bci_dev_mgr_add(eai_bci_device_mgr_t *mgr, const char *name,
                                   const eai_bci_device_ops_t *ops,
                                   const eai_kv_t *params, int param_count);

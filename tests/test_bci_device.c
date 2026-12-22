@@ -168,6 +168,17 @@ static void test_device_mgr_and_plugin_registry_guards(void)
         return;
     }
 
+    eai_bci_device_ops_t missing_init_ops = { .name = "no-init", .init = NULL };
+    eai_bci_plugin_t bad_ops_p;
+    memset(&bad_ops_p, 0, sizeof(bad_ops_p));
+    strncpy(bad_ops_p.name, "bad-ops-plugin", sizeof(bad_ops_p.name) - 1);
+    bad_ops_p.device_ops = &missing_init_ops;
+    if (eai_bci_plugin_register(&reg, &bad_ops_p) != EAI_ERR_INVALID ||
+        eai_bci_plugin_count(&reg) != 0) {
+        FAIL("plugin registry accepted device_ops with NULL init");
+        return;
+    }
+
     eai_bci_plugin_t ok_p;
     memset(&ok_p, 0, sizeof(ok_p));
     strncpy(ok_p.name, "sim-plugin", sizeof(ok_p.name) - 1);

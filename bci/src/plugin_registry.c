@@ -24,6 +24,12 @@ eai_status_t eai_bci_plugin_register(eai_bci_plugin_registry_t *reg,
     if (!plugin_reg_valid(reg) || !plugin || plugin->name[0] == '\0' ||
         !memchr(plugin->name, '\0', EAI_BCI_PLUGIN_NAME_MAX))
         return EAI_ERR_INVALID;
+    if (plugin->device_ops && !plugin->device_ops->init)
+        return EAI_ERR_INVALID;
+    if (plugin->decoder_ops && (!plugin->decoder_ops->init || !plugin->decoder_ops->decode))
+        return EAI_ERR_INVALID;
+    if (plugin->output_ops && (!plugin->output_ops->init || !plugin->output_ops->execute))
+        return EAI_ERR_INVALID;
     if (reg->count >= EAI_BCI_PLUGIN_MAX) return EAI_ERR_NOMEM;
 
     for (int i = 0; i < reg->count; i++) {
