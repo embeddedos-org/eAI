@@ -99,27 +99,7 @@ eai_status_t eai_accel_dispatch(eai_compute_graph_t *graph)
     if (st != EAI_OK) return st;
 
     /* EAI_STATUS: EXPERIMENTAL — accelerator selection/offload is not yet
-     * implemented; every graph executes on the CPU backend below. */
-    int n = registry_count;
-    if (n < 0 || n > EAI_MAX_ACCEL_BACKENDS) n = 0;
-    for (int i = 0; i < graph->op_count; i++) {
-        for (int j = 0; j < n; j++) {
-            if (!registry[j] || registry[j]->type == EAI_BACKEND_CPU) continue;
-
-            eai_accel_backend_t backend;
-            memset(&backend, 0, sizeof(backend));
-            backend.ops = registry[j];
-
-            if (registry[j]->can_handle && registry[j]->can_handle(&backend, &graph->ops[i])) {
-                EAI_LOG_DEBUG(LOG_MOD,
-                              "op %d claimed by %s but accelerated execution is not implemented; running on CPU",
-                              i, registry[j]->name);
-                break;
-            }
-        }
-    }
-
-    /* Execute full graph on CPU backend */
+     * implemented; execute the full graph on the registered CPU backend. */
     st = cpu_ops->execute(&cpu_backend, graph);
 
     if (cpu_ops->shutdown) {

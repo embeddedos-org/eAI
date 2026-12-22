@@ -133,6 +133,9 @@ struct eai_accel_backend_s {
 
 #define EAI_MAX_ACCEL_BACKENDS 8
 
+/* Built-in CPU backend; register with eai_accel_register(&eai_accel_cpu_ops). */
+extern const eai_accel_backend_ops_t eai_accel_cpu_ops;
+
 /* Registers ops; requires non-empty ops->name, valid ops->type, and non-NULL
  * init and execute callbacks (returns EAI_ERR_INVALID otherwise). The backend
  * registry is not thread-safe and must be populated before concurrent dispatch. */

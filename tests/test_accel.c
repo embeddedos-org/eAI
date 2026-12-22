@@ -6,8 +6,6 @@
 #include <math.h>
 #include "eai/accel.h"
 
-extern const eai_accel_backend_ops_t eai_accel_cpu_ops;
-
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
 #define PASS() do { tests_passed++; printf("[PASS]\n"); } while(0)
