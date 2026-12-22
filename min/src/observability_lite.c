@@ -85,7 +85,10 @@ eai_status_t eai_min_obs_record_latency(eai_min_obs_lite_t *obs, uint64_t latenc
     if (latency_us > lt->max_us) lt->max_us = latency_us;
     if (latency_us < lt->min_us) lt->min_us = latency_us;
 
-    return eai_min_obs_counter_inc(obs, "inference_count", 1);
+    if (eai_min_obs_counter_inc(obs, "inference_count", 1) != EAI_OK) {
+        EAI_LOG_DEBUG(MOD, "inference_count counter unavailable");
+    }
+    return EAI_OK;
 }
 
 eai_status_t eai_min_obs_update_system(eai_min_obs_lite_t *obs) {
@@ -99,12 +102,13 @@ eai_status_t eai_min_obs_update_system(eai_min_obs_lite_t *obs) {
 
 eai_health_status_t eai_min_obs_health_check(const eai_min_obs_lite_t *obs) {
     if (!obs_counters_valid(obs) || !obs->initialized) return EAI_HEALTH_UNKNOWN;
-    if (!isfinite(obs->cpu_temp_c)) return EAI_HEALTH_UNKNOWN;
+    if (!isfinite(obs->cpu_temp_c)) return EAI_HEALTH_CRITICAL;
 
     if (obs->cpu_temp_c > 90.0f) return EAI_HEALTH_CRITICAL;
 
     if (obs->memory_total_bytes > 0) {
         float usage_pct = (float)obs->memory_used_bytes / (float)obs->memory_total_bytes * 100.0f;
+        /* Defensive: usage_pct is derived from finite uint64 ratios. */
         if (!isfinite(usage_pct)) return EAI_HEALTH_CRITICAL;
         if (usage_pct > 95.0f) return EAI_HEALTH_CRITICAL;
         if (usage_pct > 80.0f) return EAI_HEALTH_DEGRADED;

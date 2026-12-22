@@ -933,11 +933,11 @@ static void test_obs_lite_and_sensor_guards(void)
 {
     TEST(obs_lite_and_sensor_guards);
 
-    /* Non-finite CPU temperature must report UNKNOWN instead of OK. */
+    /* Non-finite CPU temperature must fail closed with CRITICAL. */
     eai_min_obs_lite_t obs;
     eai_min_obs_init(&obs);
     obs.cpu_temp_c = NAN;
-    if (eai_min_obs_health_check(&obs) != EAI_HEALTH_UNKNOWN) {
+    if (eai_min_obs_health_check(&obs) != EAI_HEALTH_CRITICAL) {
         FAIL("health_check failed open on NaN cpu_temp_c");
         return;
     }
@@ -969,10 +969,12 @@ static void test_obs_lite_and_sensor_guards(void)
         FAIL("sensor register validation failed");
         return;
     }
-    eai_sensor_calibration_t bad_nan = { NAN, 1.0f, 0.0f, 10.0f };
-    eai_sensor_calibration_t bad_rng = { 0.0f, 1.0f, 10.0f, 0.0f };
+    eai_sensor_calibration_t bad_nan = { .offset = NAN, .scale = 1.0f, .min_valid = 0.0f, .max_valid = 10.0f };
+    eai_sensor_calibration_t bad_rng = { .offset = 0.0f, .scale = 1.0f, .min_valid = 10.0f, .max_valid = 0.0f };
+    eai_sensor_calibration_t zero_cal = {0};
     if (eai_sensor_calibrate(&reg, "s1", &bad_nan) != EAI_ERR_INVALID ||
-        eai_sensor_calibrate(&reg, "s1", &bad_rng) != EAI_ERR_INVALID) {
+        eai_sensor_calibrate(&reg, "s1", &bad_rng) != EAI_ERR_INVALID ||
+        eai_sensor_calibrate(&reg, "s1", &zero_cal) != EAI_ERR_INVALID) {
         FAIL("sensor calibrate accepted invalid calibration");
         return;
     }
