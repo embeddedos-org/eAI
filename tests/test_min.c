@@ -920,6 +920,129 @@ cleanup:
     PASS();
 }
 
+static void test_memory_lite_validation_and_persistence(void)
+{
+    TEST(memory_lite_validation_and_persistence);
+    const char *path = "test_mem_lite_guards.dat";
+    eai_mem_lite_t mem;
+    eai_mem_lite_init(&mem, path);
+
+    /* Reject delimiters in keys/values and oversized values. */
+    char long_val[EAI_MEM_VALUE_MAX + 8];
+    memset(long_val, 'v', sizeof(long_val) - 1);
+    long_val[sizeof(long_val) - 1] = '\0';
+    if (eai_mem_lite_set(&mem, "a=b", "val", true) != EAI_ERR_INVALID ||
+        eai_mem_lite_set(&mem, "a\nb", "val", true) != EAI_ERR_INVALID ||
+        eai_mem_lite_set(&mem, "a\rb", "val", true) != EAI_ERR_INVALID ||
+        eai_mem_lite_set(&mem, "k", "ok\nforged=1", true) != EAI_ERR_INVALID ||
+        eai_mem_lite_set(&mem, "k", "ok\rline2", true) != EAI_ERR_INVALID ||
+        eai_mem_lite_set(&mem, "k", long_val, true) != EAI_ERR_INVALID ||
+        eai_mem_lite_count(&mem) != 0) {
+        FAIL("invalid key/value inputs were not rejected");
+        return;
+    }
+
+    /* Empty storage_path must be rejected cleanly. */
+    eai_mem_lite_t empty_path;
+    eai_mem_lite_init(&empty_path, "");
+    if (eai_mem_lite_save(&empty_path) != EAI_ERR_INVALID ||
+        eai_mem_lite_load(&empty_path) != EAI_ERR_INVALID) {
+        FAIL("empty storage_path was not rejected");
+        return;
+    }
+
+    /* Over-long line must be drained without splitting tail into a forged entry; CRLF works. */
+    FILE *fp = fopen(path, "w");
+    if (!fp) { FAIL("fopen failed"); return; }
+    fprintf(fp, "big=");
+    for (int i = 0; i < EAI_MEM_KEY_MAX + EAI_MEM_VALUE_MAX + 10; i++) fputc('x', fp);
+    fprintf(fp, "injected=yes\n");
+    fprintf(fp, "theme=dark\r\n");
+    fclose(fp);
+
+    if (eai_mem_lite_load(&mem) != EAI_OK) {
+        remove(path);
+        FAIL("load failed");
+        return;
+    }
+    remove(path);
+
+    const char *theme = eai_mem_lite_get(&mem, "theme");
+    if (eai_mem_lite_count(&mem) != 1 || !theme || strcmp(theme, "dark") != 0 ||
+        eai_mem_lite_get(&mem, "injected") != NULL) {
+        FAIL("over-long line or CRLF handling failed");
+        return;
+    }
+
+    /* Embedded NUL inside a line must be rejected as malformed without dropping
+     * or splitting the following record. */
+    FILE *fp_nul = fopen(path, "wb");
+    if (!fp_nul) { FAIL("fopen wb failed"); return; }
+    const char nul_rec[] = "bad=ab\0cd\ngood=ok\n";
+    fwrite(nul_rec, 1, sizeof(nul_rec) - 1, fp_nul);
+    fclose(fp_nul);
+    eai_mem_lite_init(&mem, path);
+    if (eai_mem_lite_load(&mem) != EAI_OK) {
+        remove(path);
+        FAIL("load with embedded NUL failed");
+        return;
+    }
+    remove(path);
+    if (eai_mem_lite_get(&mem, "bad") != NULL ||
+        !eai_mem_lite_get(&mem, "good") ||
+        strcmp(eai_mem_lite_get(&mem, "good"), "ok") != 0) {
+        FAIL("embedded NUL handling failed");
+        return;
+    }
+    PASS();
+}
+
+static eai_status_t multiline_long_infer(eai_runtime_t *rt, const eai_inference_input_t *in,
+                                         eai_inference_output_t *out)
+{
+    (void)rt; (void)in;
+    size_t pos = 0;
+    pos += (size_t)snprintf(out->text + pos, sizeof(out->text) - pos, "Line1\r\nLine2\n");
+    while (pos < 700 && pos < sizeof(out->text) - 1) {
+        out->text[pos++] = 'A';
+    }
+    out->text[pos] = '\0';
+    out->text_len = pos;
+    return EAI_OK;
+}
+
+static const eai_runtime_ops_t multiline_ops = {
+    .name = "multiline-long", .infer = multiline_long_infer
+};
+
+static void test_agent_stores_multiline_long_context(void)
+{
+    TEST(agent_stores_multiline_long_context);
+    eai_min_runtime_t rt;
+    memset(&rt, 0, sizeof(rt));
+    rt.base.ops = &multiline_ops;
+    rt.base.loaded = true;
+    rt.initialized = true;
+
+    eai_mem_lite_t mem;
+    eai_mem_lite_init(&mem, NULL);
+    eai_min_agent_t agent;
+    eai_min_agent_init(&agent, &rt, NULL, &mem);
+    eai_agent_task_t task = { .goal = "Produce long multiline output", .max_iterations = 2 };
+
+    if (eai_min_agent_run(&agent, &task) != EAI_OK) {
+        FAIL("agent run failed");
+        return;
+    }
+    const char *ctx = eai_mem_lite_get(&mem, "last_context");
+    if (!ctx || strlen(ctx) != EAI_MEM_VALUE_MAX - 1 ||
+        strchr(ctx, '\n') || strchr(ctx, '\r')) {
+        FAIL("last_context was not sanitized and stored");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Min Tests ===\n");
@@ -946,6 +1069,8 @@ int main(void)
 #endif
     test_min_runtime_infer_bounds_and_null_guards();
     test_min_runtime_reload_and_stub_ops_guards();
+    test_memory_lite_validation_and_persistence();
+    test_agent_stores_multiline_long_context();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;

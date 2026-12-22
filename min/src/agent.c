@@ -283,10 +283,18 @@ eai_status_t eai_min_agent_run(eai_min_agent_t *agent, const eai_agent_task_t *t
         if (agent->state == EAI_AGENT_DONE) {
             EAI_LOG_INFO(LOG_MOD, "agent completed in %d iterations", agent->iteration);
 
-            /* store result in memory */
+            /* store sanitized summary in memory (single line, bounded) */
             if (agent->memory) {
-                eai_mem_lite_set(agent->memory, "last_context",
-                                 agent->last_output, false);
+                char ctx[EAI_MEM_VALUE_MAX];
+                size_t n = 0;
+                while (n < sizeof(ctx) - 1 && agent->last_output[n] != '\0') {
+                    char ch = agent->last_output[n];
+                    ctx[n++] = (ch == '\n' || ch == '\r') ? ' ' : ch;
+                }
+                ctx[n] = '\0';
+                if (eai_mem_lite_set(agent->memory, "last_context", ctx, false) != EAI_OK) {
+                    EAI_LOG_WARN(LOG_MOD, "could not store last_context");
+                }
             }
             return EAI_OK;
         }
