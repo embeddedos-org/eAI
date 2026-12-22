@@ -102,11 +102,13 @@ eai_quant_level_t eai_min_compress_recommend_quant(uint32_t available_ram_mb,
     return EAI_QUANT_LEVEL_IQ2;
 }
 
-uint32_t eai_min_compress_estimate_size(uint32_t param_count_m, eai_quant_level_t quant) {
+static uint64_t quant_size_mb(uint32_t param_count_m, eai_quant_level_t quant) {
     if (!quant_valid(quant)) quant = EAI_QUANT_LEVEL_Q4_0;
-    double est = (double)param_count_m * 4.0 * (double)QUANT_SIZE_RATIOS[quant];
-    if (est >= (double)UINT32_MAX) return UINT32_MAX;
-    return (uint32_t)est;
+    return (uint64_t)((double)param_count_m * 4.0 * (double)QUANT_SIZE_RATIOS[quant]);
+}
+
+uint32_t eai_min_compress_estimate_size(uint32_t param_count_m, eai_quant_level_t quant) {
+    return clamp_u64_to_u32(quant_size_mb(param_count_m, quant));
 }
 
 float eai_min_compress_estimate_quality(eai_quant_level_t quant) {
@@ -135,17 +137,18 @@ eai_status_t eai_min_compress_analyze(eai_min_compression_t *comp,
                                        uint32_t param_count_m,
                                        uint32_t available_ram_mb,
                                        uint32_t available_storage_mb) {
-    if (!comp || param_count_m == 0) return EAI_ERR_INVALID;
+    if (!comp || param_count_m == 0 || (uint64_t)param_count_m * 4ULL > UINT32_MAX)
+        return EAI_ERR_INVALID;
 
     uint64_t orig_mb = (uint64_t)param_count_m * 4ULL;
     comp->param_count_m = param_count_m;
     comp->available_ram_mb = available_ram_mb;
     comp->available_storage_mb = available_storage_mb;
-    comp->original_size_mb = clamp_u64_to_u32(orig_mb);
+    comp->original_size_mb = (uint32_t)orig_mb;
 
     comp->recommended_quant = eai_min_compress_recommend_quant(available_ram_mb, param_count_m);
 
-    uint64_t compressed_size = (uint64_t)((double)orig_mb * (double)QUANT_SIZE_RATIOS[comp->recommended_quant]);
+    uint64_t compressed_size = quant_size_mb(param_count_m, comp->recommended_quant);
     comp->stats.size_ratio = (float)((double)compressed_size / (double)orig_mb);
     comp->stats.quality_ratio = eai_min_compress_estimate_quality(comp->recommended_quant);
     comp->stats.speed_ratio = eai_min_compress_estimate_speedup(comp->recommended_quant);

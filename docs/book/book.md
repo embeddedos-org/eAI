@@ -468,7 +468,7 @@ bool     may_infer      = eai_min_power_should_infer(&power);
 // The state's inference budget is in power.inference_budget_remaining (1000)
 ```
 
-With a `NULL` config, `eai_min_power_init()` uses a thermal limit of 80 C and switches to ECO at 50% battery, LOW_POWER at 20% and CRITICAL at 5%. Pass an `eai_power_config_t` to change these. On `EAI_POWER_AC` the state is FULL_POWER whatever the battery level.
+With a `NULL` config, `eai_min_power_init()` uses a thermal limit of 80 C and switches to ECO at 50% battery, LOW_POWER at 20% and CRITICAL at 5%. Pass an `eai_power_config_t` to change these. On `EAI_POWER_AC` the state is FULL_POWER whatever the battery level. `eai_min_power_set_battery()` and `eai_min_power_set_cpu_temp()` return `EAI_ERR_INVALID` if `eai_min_power_init()` has not succeeded on the manager, or if the value is `NaN`/`Inf`; the manager is not modified in that case. Readers (`eai_min_power_state()`, `eai_min_power_max_tokens()`, `eai_min_power_temperature()`) fail closed on an uninitialized manager (`EAI_POWER_CRITICAL`, `32`, `0.1f`).
 
 ### 8.2 Power States
 

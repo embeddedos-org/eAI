@@ -145,7 +145,7 @@ eai_status_t eai_min_power_update(eai_min_power_t *pwr) {
 }
 
 eai_power_state_t eai_min_power_state(const eai_min_power_t *pwr) {
-    if (!pwr) return EAI_POWER_CRITICAL;
+    if (!pwr || !pwr->initialized) return EAI_POWER_CRITICAL;
     return pwr->state;
 }
 
@@ -159,12 +159,12 @@ eai_status_t eai_min_power_set_battery(eai_min_power_t *pwr, float pct,
 }
 
 uint32_t eai_min_power_max_tokens(const eai_min_power_t *pwr) {
-    if (!pwr) return 32;
+    if (!pwr || !pwr->initialized) return 32;
     return pwr->max_tokens_override;
 }
 
 float eai_min_power_temperature(const eai_min_power_t *pwr) {
-    if (!pwr) return 0.1f;
+    if (!pwr || !pwr->initialized) return 0.1f;
     return pwr->temperature_override;
 }
 

@@ -927,7 +927,9 @@ static void test_compression_and_power_guards(void)
 {
     TEST(compression_and_power_guards);
 
-    /* Compression: negative enum fallback must match Q4_0 / safe defaults without OOB read */
+    /* Compression: out-of-range quant values (including negative on signed-enum
+     * toolchains such as MSVC) must fall back to Q4_0 / safe defaults. */
+    _Static_assert(EAI_QUANT_LEVEL_F32 == 0, "quant enum must start at 0");
     uint32_t expected_q4_sz = eai_min_compress_estimate_size(100, EAI_QUANT_LEVEL_Q4_0);
     if (eai_min_compress_estimate_size(100, (eai_quant_level_t)-1) != expected_q4_sz ||
         eai_min_compress_estimate_size(100, (eai_quant_level_t)99) != expected_q4_sz ||
@@ -937,9 +939,12 @@ static void test_compression_and_power_guards(void)
         return;
     }
 
-    /* Zero params must fail analyze cleanly (no 0/0 NaN); >4GB F32 must not wrap to F32 */
+    /* Zero params and >UINT32_MAX F32 MB must fail analyze; recommend_quant must not wrap. */
     eai_min_compression_t comp;
-    eai_min_compress_init(&comp);
+    if (eai_min_compress_init(&comp) != EAI_OK) {
+        FAIL("compress_init failed");
+        return;
+    }
     if (eai_min_compress_analyze(&comp, 0, 512, 1024) != EAI_ERR_INVALID) {
         FAIL("analyze accepted param_count_m == 0");
         return;
@@ -948,16 +953,33 @@ static void test_compression_and_power_guards(void)
         FAIL("recommend_quant wrapped uint32_t on large model");
         return;
     }
-    if (eai_min_compress_analyze(&comp, 1073741824U, 1, 1024) != EAI_OK ||
+    if (eai_min_compress_analyze(&comp, 1073741824U, 1, 1024) != EAI_ERR_INVALID) {
+        FAIL("analyze accepted param_count_m whose F32 size overflows uint32_t");
+        return;
+    }
+    if (eai_min_compress_analyze(&comp, 1000U, 512, 1024) != EAI_OK ||
+        comp.original_size_mb != 4000U ||
         isnan(comp.stats.size_ratio) || isinf(comp.stats.size_ratio)) {
-        FAIL("analyze overflowed or produced NaN on large model");
+        FAIL("analyze failed valid model");
         return;
     }
 
     /* Power: reject invalid configs and NaN battery/temp without mutating or failing open */
     eai_min_power_t pwr;
-    eai_power_config_t inv_cfg = { 80.0f, 10.0f, 50.0f, 5.0f, true };
-    eai_power_config_t nan_cfg = { NAN, 50.0f, 20.0f, 5.0f, true };
+    eai_power_config_t inv_cfg = {
+        .thermal_limit_c = 80.0f,
+        .eco_threshold_pct = 10.0f,
+        .low_threshold_pct = 50.0f,
+        .critical_threshold_pct = 5.0f,
+        .auto_throttle = true,
+    };
+    eai_power_config_t nan_cfg = {
+        .thermal_limit_c = NAN,
+        .eco_threshold_pct = 50.0f,
+        .low_threshold_pct = 20.0f,
+        .critical_threshold_pct = 5.0f,
+        .auto_throttle = true,
+    };
     if (eai_min_power_init(&pwr, &inv_cfg) != EAI_ERR_INVALID ||
         eai_min_power_init(&pwr, &nan_cfg) != EAI_ERR_INVALID) {
         FAIL("power_init accepted invalid config");
@@ -965,6 +987,12 @@ static void test_compression_and_power_guards(void)
     }
 
     memset(&pwr, 0, sizeof(pwr));
+    if (eai_min_power_state(&pwr) != EAI_POWER_CRITICAL ||
+        eai_min_power_max_tokens(&pwr) != 32 ||
+        eai_min_power_temperature(&pwr) != 0.1f) {
+        FAIL("uninitialized power readers did not fail closed");
+        return;
+    }
     if (eai_min_power_set_battery(&pwr, 50.0f, EAI_POWER_BATTERY) != EAI_ERR_INVALID ||
         eai_min_power_set_cpu_temp(&pwr, 40.0f) != EAI_ERR_INVALID) {
         FAIL("uninitialized power setters succeeded");
