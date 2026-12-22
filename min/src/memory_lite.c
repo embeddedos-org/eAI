@@ -8,6 +8,17 @@
 #include <stdio.h>
 #include <time.h>
 
+/* Process id for per-process temp file naming (mirrors common/src/adaptive.c). */
+#if defined(_WIN32)
+#  include <process.h>
+#  define EAI_MEM_PID() ((long)_getpid())
+#elif defined(__unix__) || defined(__linux__) || defined(__APPLE__) || defined(__ANDROID__)
+#  include <unistd.h>
+#  define EAI_MEM_PID() ((long)getpid())
+#else
+#  define EAI_MEM_PID() 0L
+#endif
+
 #define LOG_MOD "mem-lite"
 
 static bool mem_lite_valid(const eai_mem_lite_t *mem)
@@ -114,21 +125,79 @@ eai_status_t eai_mem_lite_save(const eai_mem_lite_t *mem)
     if (!mem_lite_valid(mem) || !mem->storage_path || mem->storage_path[0] == '\0')
         return EAI_ERR_INVALID;
 
-    FILE *fp = fopen(mem->storage_path, "w");
+    size_t path_len = strlen(mem->storage_path);
+    char tmp_path[512];
+    int tmp_len = snprintf(tmp_path, sizeof(tmp_path), "%s.%ld.tmp",
+                           mem->storage_path, EAI_MEM_PID());
+    if (path_len >= sizeof(tmp_path) || tmp_len < 0 || (size_t)tmp_len >= sizeof(tmp_path))
+        return EAI_ERR_INVALID;
+
+    FILE *fp = fopen(tmp_path, "w");
     if (!fp) return EAI_ERR_IO;
 
     for (int i = 0; i < mem->count; i++) {
         if (mem->entries[i].persistent) {
             if (fprintf(fp, "%s=%s\n", mem->entries[i].key, mem->entries[i].value) < 0) {
                 fclose(fp);
+                remove(tmp_path);
                 return EAI_ERR_IO;
             }
         }
     }
 
-    if (fclose(fp) != 0) return EAI_ERR_IO;
+    if (fflush(fp) != 0) {
+        fclose(fp);
+        remove(tmp_path);
+        return EAI_ERR_IO;
+    }
+    if (fclose(fp) != 0) {
+        remove(tmp_path);
+        return EAI_ERR_IO;
+    }
+
+#if defined(_WIN32)
+    /* rename() will not replace an existing file on Windows. */
+    remove(mem->storage_path);
+#endif
+    if (rename(tmp_path, mem->storage_path) != 0) {
+        remove(tmp_path);
+        return EAI_ERR_IO;
+    }
+
     EAI_LOG_INFO(LOG_MOD, "saved memory to %s", mem->storage_path);
     return EAI_OK;
+}
+
+/* Reads one line up to cap-1 bytes, draining the remainder on overflow and
+ * flagging embedded NUL bytes as malformed. Returns false on EOF/error. */
+static bool mem_lite_read_line(FILE *fp, char *buf, size_t cap,
+                               size_t *out_len, bool *malformed)
+{
+    size_t n = 0;
+    bool overflow = false;
+    bool has_nul = false;
+    int ch;
+
+    while ((ch = fgetc(fp)) != EOF) {
+        if (ch == '\n') break;
+        if (ch == '\0') {
+            has_nul = true;
+            continue;
+        }
+        if (n + 1 < cap) {
+            buf[n++] = (char)ch;
+        } else {
+            overflow = true;
+        }
+    }
+
+    if (n == 0 && !overflow && !has_nul && ch == EOF)
+        return false;
+
+    buf[n] = '\0';
+    *out_len = n;
+    *malformed = overflow || has_nul;
+    return true;
 }
 
 eai_status_t eai_mem_lite_load(eai_mem_lite_t *mem)
@@ -139,16 +208,29 @@ eai_status_t eai_mem_lite_load(eai_mem_lite_t *mem)
     FILE *fp = fopen(mem->storage_path, "r");
     if (!fp) return EAI_ERR_IO;
 
+    /* Confirm the whole file is readable before mutating *mem (mirrors
+     * common/src/adaptive.c) without allocating a second 76 KB store on stack. */
     char line[EAI_MEM_KEY_MAX + EAI_MEM_VALUE_MAX + 2];
-    while (fgets(line, sizeof(line), fp)) {
-        size_t len = strlen(line);
-        /* Drain over-long lines without parsing their tail as another record. */
-        if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
-            int ch;
-            while ((ch = fgetc(fp)) != '\n' && ch != EOF) {}
+    while (fgets(line, sizeof(line), fp) != NULL) { }
+    if (ferror(fp)) {
+        fclose(fp);
+        return EAI_ERR_IO;
+    }
+    if (fseek(fp, 0L, SEEK_SET) != 0) {
+        fclose(fp);
+        return EAI_ERR_IO;
+    }
+    clearerr(fp);
+
+    int skipped = 0;
+    size_t len = 0;
+    bool malformed = false;
+    while (mem_lite_read_line(fp, line, sizeof(line), &len, &malformed)) {
+        if (malformed) {
+            skipped++;
             continue;
         }
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+        while (len > 0 && line[len - 1] == '\r') {
             line[--len] = '\0';
         }
         char *eq = strchr(line, '=');
@@ -156,7 +238,9 @@ eai_status_t eai_mem_lite_load(eai_mem_lite_t *mem)
         *eq = '\0';
         char *val = eq + 1;
 
-        (void)eai_mem_lite_set(mem, line, val, true);
+        if (eai_mem_lite_set(mem, line, val, true) != EAI_OK) {
+            skipped++;
+        }
     }
 
     if (ferror(fp)) {
@@ -164,6 +248,10 @@ eai_status_t eai_mem_lite_load(eai_mem_lite_t *mem)
         return EAI_ERR_IO;
     }
     if (fclose(fp) != 0) return EAI_ERR_IO;
+    if (skipped > 0) {
+        EAI_LOG_WARN(LOG_MOD, "%s: %d record(s) rejected on load",
+                     mem->storage_path, skipped);
+    }
     EAI_LOG_INFO(LOG_MOD, "loaded memory from %s", mem->storage_path);
     return EAI_OK;
 }
