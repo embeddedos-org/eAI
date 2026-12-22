@@ -728,14 +728,13 @@ Quantization reduces model precision to decrease memory usage and improve infere
 
 ```c
 eai_min_compression_t comp;
-eai_min_compression_init(&comp);
+eai_min_compress_init(&comp);
 
-// Get recommendation for device with 256MB RAM
-eai_quant_recommendation_t rec;
-eai_min_compression_recommend(&comp, 256, &rec);
-// rec.level = Q4_0
-// rec.estimated_size = 150MB
-// rec.estimated_quality = 92%
+/* Analyze a 1B-parameter model for a device with 256MB-1024MB RAM budget.
+ * Returns EAI_ERR_INVALID if param_count_m == 0 or param_count_m * 4 > UINT32_MAX. */
+if (eai_min_compress_analyze(&comp, 1000, 256, 1024) == EAI_OK) {
+    /* Read comp.recommended_quant, comp.original_size_mb, and comp.stats */
+}
 ```
 
 ---

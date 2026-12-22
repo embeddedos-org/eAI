@@ -929,7 +929,10 @@ static void test_compression_and_power_guards(void)
 
     /* Compression: out-of-range quant values (including negative on signed-enum
      * toolchains such as MSVC) must fall back to Q4_0 / safe defaults. */
-    _Static_assert(EAI_QUANT_LEVEL_F32 == 0, "quant enum must start at 0");
+#if !defined(_MSC_VER)
+    _Static_assert((eai_quant_level_t)-1 > 0,
+                   "quant enum is unsigned here; the >= F32 guard is for signed-enum toolchains such as MSVC");
+#endif
     uint32_t expected_q4_sz = eai_min_compress_estimate_size(100, EAI_QUANT_LEVEL_Q4_0);
     if (eai_min_compress_estimate_size(100, (eai_quant_level_t)-1) != expected_q4_sz ||
         eai_min_compress_estimate_size(100, (eai_quant_level_t)99) != expected_q4_sz ||
