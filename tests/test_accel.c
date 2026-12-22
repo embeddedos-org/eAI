@@ -6,6 +6,8 @@
 #include <math.h>
 #include "eai/accel.h"
 
+extern const eai_accel_backend_ops_t eai_accel_cpu_ops;
+
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
 #define PASS() do { tests_passed++; printf("[PASS]\n"); } while(0)
@@ -57,7 +59,6 @@ static void test_dtype_size(void)
 static void test_backend_register(void)
 {
     TEST(backend_register);
-    extern const eai_accel_backend_ops_t eai_accel_cpu_ops;
     eai_accel_reset(); /* Clean slate for this test */
     eai_status_t st = eai_accel_register(&eai_accel_cpu_ops);
     if (st != EAI_OK) { FAIL("register failed"); return; }
@@ -160,7 +161,6 @@ static eai_status_t dummy_accel_init(eai_accel_backend_t *b, const eai_kv_t *c, 
 
 static void test_registry_and_list_guards(void)
 {
-    extern const eai_accel_backend_ops_t eai_accel_cpu_ops;
     TEST(registry_and_list_guards);
     eai_accel_reset();
 
@@ -210,14 +210,24 @@ static void test_registry_and_list_guards(void)
     }
     int64_t sh[] = {2};
     eai_tensor_t in, out;
-    eai_tensor_create(&in, EAI_DTYPE_F32, sh, 1);
-    eai_tensor_create(&out, EAI_DTYPE_F32, sh, 1);
+    if (eai_tensor_create(&in, EAI_DTYPE_F32, sh, 1) != EAI_OK) {
+        FAIL("input tensor create failed");
+        eai_accel_reset();
+        return;
+    }
+    if (eai_tensor_create(&out, EAI_DTYPE_F32, sh, 1) != EAI_OK) {
+        eai_tensor_destroy(&in);
+        FAIL("output tensor create failed");
+        eai_accel_reset();
+        return;
+    }
     int in_idx[] = {0};
     int out_idx[] = {1};
     eai_op_t op = {
         .type = EAI_OP_RELU, .input_count = 1, .output_count = 1,
         .input_indices = in_idx, .output_indices = out_idx
     };
+    /* Deliberate shallow alias of in/out; ts must not be destroyed. */
     eai_tensor_t ts[] = {in, out};
     eai_compute_graph_t bad_g = {
         .ops = &op, .op_count = 1, .tensors = NULL, .tensor_count = 2

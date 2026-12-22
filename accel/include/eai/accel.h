@@ -42,6 +42,8 @@ typedef struct {
 
 eai_status_t eai_tensor_create(eai_tensor_t *t, eai_dtype_t dtype,
                                 const int64_t *shape, int ndim);
+/* Views require strictly positive source strides; zero-stride broadcast and
+ * negative-stride reversed views are not supported. */
 eai_status_t eai_tensor_create_view(eai_tensor_t *t, eai_tensor_t *src,
                                      const int64_t *offset, const int64_t *shape, int ndim);
 void         eai_tensor_destroy(eai_tensor_t *t);
@@ -97,6 +99,7 @@ typedef enum {
     EAI_BACKEND_COREML = 2,
     EAI_BACKEND_QNN    = 3,
     EAI_BACKEND_CUDA   = 4,
+    EAI_BACKEND__COUNT,
 } eai_backend_type_t;
 
 typedef struct {
@@ -131,12 +134,15 @@ struct eai_accel_backend_s {
 #define EAI_MAX_ACCEL_BACKENDS 8
 
 /* Registers ops; requires non-empty ops->name, valid ops->type, and non-NULL
- * init and execute callbacks (returns EAI_ERR_INVALID otherwise). */
+ * init and execute callbacks (returns EAI_ERR_INVALID otherwise). The backend
+ * registry is not thread-safe and must be populated before concurrent dispatch. */
 eai_status_t eai_accel_register(const eai_accel_backend_ops_t *ops);
 const eai_accel_backend_ops_t *eai_accel_find(const char *name);
 const eai_accel_backend_ops_t *eai_accel_find_by_type(eai_backend_type_t type);
 /* Writes up to max registered backends into out; returns 0 if out is NULL or max <= 0. */
 int          eai_accel_list(const eai_accel_backend_ops_t **out, int max);
+/* EAI_STATUS: EXPERIMENTAL — accelerator offload is not implemented yet; every
+ * graph executes on the registered CPU backend. */
 eai_status_t eai_accel_dispatch(eai_compute_graph_t *graph);
 
 /* Reset the backend registry (for testing only) */
