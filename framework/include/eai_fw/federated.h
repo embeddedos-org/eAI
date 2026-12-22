@@ -29,7 +29,7 @@ typedef enum {
 
 typedef struct {
     float epsilon;
-    float delta;
+    float delta; /* validated and reported; NOT used by the current experimental noise source */
     bool  enabled;
 } eai_differential_privacy_t;
 
@@ -82,7 +82,9 @@ eai_status_t eai_fw_fed_submit_update(eai_fw_federated_t *fed, const char *devic
                                        float loss, uint32_t samples);
 /* Aggregates active submitted updates in 64-bit sample/loss accumulators; logs
  * a warning and skips any participant with a non-finite or negative local_loss.
- * When privacy is enabled, charges cumulative_epsilon once per aggregated round. */
+ * Requires state EAI_FED_TRAINING (or EAI_FED_AGGREGATING); returns EAI_ERR_INVALID
+ * if called again before the next eai_fw_fed_start_round(). When privacy is
+ * enabled, charges cumulative_epsilon once per aggregated round. */
 eai_status_t eai_fw_fed_aggregate(eai_fw_federated_t *fed);
 /* EAI_STATUS: EXPERIMENTAL — the current noise source is unseeded libc rand()
  * and provides NO differential-privacy guarantee; do not use with real
@@ -92,6 +94,7 @@ eai_status_t eai_fw_fed_aggregate(eai_fw_federated_t *fed);
  * exhausted; budget is charged per round in eai_fw_fed_aggregate(). */
 eai_status_t eai_fw_fed_apply_privacy(eai_fw_federated_t *fed, float *weights, int count);
 bool         eai_fw_fed_round_complete(const eai_fw_federated_t *fed);
+/* Returns true for an invalid/unusable manager: no further rounds are possible. */
 bool         eai_fw_fed_training_complete(const eai_fw_federated_t *fed);
 void         eai_fw_fed_report(const eai_fw_federated_t *fed);
 

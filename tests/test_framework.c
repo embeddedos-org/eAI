@@ -222,12 +222,36 @@ static void test_fed_validation_privacy_and_overflow(void)
         return;
     }
 
+    /* Re-aggregating the same completed round must fail without double-charging epsilon. */
+    float eps_after_r1 = fed.cumulative_epsilon;
+    if (eai_fw_fed_aggregate(&fed) != EAI_ERR_INVALID ||
+        fed.cumulative_epsilon != eps_after_r1) {
+        FAIL("aggregate allowed re-aggregation or double-charged epsilon");
+        return;
+    }
+
     /* A corrupted NaN local_loss on one participant is skipped (with a warning)
      * and the round aggregates the remaining valid participant. */
-    fed.participants[0].local_loss = NAN;
-    if (eai_fw_fed_aggregate(&fed) != EAI_OK ||
-        fed.global_loss < 0.99f || fed.global_loss > 1.01f) {
+    eai_fw_federated_t skip_fed;
+    if (eai_fw_fed_init(&skip_fed, EAI_FED_COORDINATOR, &cfg) != EAI_OK ||
+        eai_fw_fed_add_participant(&skip_fed, "dev-a") != EAI_OK ||
+        eai_fw_fed_add_participant(&skip_fed, "dev-b") != EAI_OK ||
+        eai_fw_fed_start_round(&skip_fed) != EAI_OK ||
+        eai_fw_fed_submit_update(&skip_fed, "dev-a", 1.0f, UINT32_MAX) != EAI_OK ||
+        eai_fw_fed_submit_update(&skip_fed, "dev-b", 1.0f, 2U) != EAI_OK) {
+        FAIL("skip_fed setup failed");
+        return;
+    }
+    skip_fed.participants[0].local_loss = NAN;
+    if (eai_fw_fed_aggregate(&skip_fed) != EAI_OK ||
+        skip_fed.global_loss < 0.99f || skip_fed.global_loss > 1.01f) {
         FAIL("aggregate failed to skip NaN participant loss");
+        return;
+    }
+
+    /* Invalid/NULL manager must report training complete (fail closed). */
+    if (!eai_fw_fed_training_complete(NULL)) {
+        FAIL("training_complete did not fail closed on NULL");
         return;
     }
 

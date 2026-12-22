@@ -167,6 +167,8 @@ eai_status_t eai_fw_fed_submit_update(eai_fw_federated_t *fed, const char *devic
 
 eai_status_t eai_fw_fed_aggregate(eai_fw_federated_t *fed) {
     if (!fed_valid_state(fed)) return EAI_ERR_INVALID;
+    if (fed->state != EAI_FED_TRAINING && fed->state != EAI_FED_AGGREGATING)
+        return EAI_ERR_INVALID;
 
     fed->state = EAI_FED_AGGREGATING;
 
@@ -258,7 +260,7 @@ bool eai_fw_fed_round_complete(const eai_fw_federated_t *fed) {
 }
 
 bool eai_fw_fed_training_complete(const eai_fw_federated_t *fed) {
-    if (!fed_valid_state(fed)) return false;
+    if (!fed_valid_state(fed)) return true;
     if (fed->current_round >= fed->config.max_rounds) return true;
     if (fed->global_loss <= fed->config.target_loss) return true;
     if (fed->config.privacy.enabled && fed->cumulative_epsilon >= fed->privacy_budget) return true;
@@ -288,7 +290,7 @@ void eai_fw_fed_report(const eai_fw_federated_t *fed) {
     printf("Global loss: %.6f (target: %.6f)\n", fed->global_loss, fed->config.target_loss);
 
     if (fed->config.privacy.enabled) {
-        printf("Privacy:     epsilon=%.2f/%.2f delta=%.1e\n",
+        printf("Privacy:     epsilon=%.2f/%.2f delta=%.1e (unused)\n",
                fed->cumulative_epsilon, fed->privacy_budget, (double)fed->config.privacy.delta);
     }
 
