@@ -24,9 +24,10 @@ size_t eai_dtype_size(eai_dtype_t dtype)
 
 int64_t eai_tensor_numel(const eai_tensor_t *t)
 {
-    if (!t || t->ndim <= 0) return 0;
+    if (!t || t->ndim <= 0 || t->ndim > EAI_TENSOR_MAX_DIMS) return 0;
     int64_t n = 1;
     for (int i = 0; i < t->ndim; i++) {
+        if (t->shape[i] <= 0 || n > INT64_MAX / t->shape[i]) return 0;
         n *= t->shape[i];
     }
     return n;
@@ -100,8 +101,11 @@ eai_status_t eai_tensor_create_view(eai_tensor_t *t, eai_tensor_t *src,
     int64_t first = 0, last = 0;
     for (int i = 0; i < ndim; i++) {
         int64_t off = offset ? offset[i] : 0;
-        if (shape[i] <= 0 || off < 0) return EAI_ERR_INVALID;
+        if (shape[i] <= 0 || off < 0 || src->shape[i] <= 0 || src->strides[i] <= 0)
+            return EAI_ERR_INVALID;
         if (off > src->shape[i] - shape[i]) return EAI_ERR_INVALID;
+        if (off > (INT64_MAX - first) / src->strides[i]) return EAI_ERR_INVALID;
+        if ((shape[i] - 1) > (INT64_MAX - last) / src->strides[i]) return EAI_ERR_INVALID;
         first += off * src->strides[i];
         last  += (shape[i] - 1) * src->strides[i];
     }
