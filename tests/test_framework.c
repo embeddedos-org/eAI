@@ -160,9 +160,21 @@ static void test_fed_validation_privacy_and_overflow(void)
     eai_fw_federated_t fed;
 
     /* Invalid role and invalid DP / round configs must fail init cleanly. */
-    eai_fed_config_t nan_eps = { 0.001f, 5, 2, 10, 0.01f, { NAN, 1e-5f, true } };
-    eai_fed_config_t zero_eps = { 0.001f, 5, 2, 10, 0.01f, { 0.0f, 1e-5f, true } };
-    eai_fed_config_t zero_rounds = { 0.001f, 5, 2, 0, 0.01f, { 1.0f, 1e-5f, false } };
+    eai_fed_config_t nan_eps = {
+        .learning_rate = 0.001f, .local_epochs = 5, .min_participants = 2,
+        .max_rounds = 10, .target_loss = 0.01f,
+        .privacy = { .epsilon = NAN, .delta = 1e-5f, .enabled = true }
+    };
+    eai_fed_config_t zero_eps = {
+        .learning_rate = 0.001f, .local_epochs = 5, .min_participants = 2,
+        .max_rounds = 10, .target_loss = 0.01f,
+        .privacy = { .epsilon = 0.0f, .delta = 1e-5f, .enabled = true }
+    };
+    eai_fed_config_t zero_rounds = {
+        .learning_rate = 0.001f, .local_epochs = 5, .min_participants = 2,
+        .max_rounds = 0, .target_loss = 0.01f,
+        .privacy = { .epsilon = 1.0f, .delta = 1e-5f, .enabled = false }
+    };
     if (eai_fw_fed_init(&fed, (eai_fed_role_t)99, NULL) != EAI_ERR_INVALID ||
         eai_fw_fed_init(&fed, EAI_FED_COORDINATOR, &nan_eps) != EAI_ERR_INVALID ||
         eai_fw_fed_init(&fed, EAI_FED_COORDINATOR, &zero_eps) != EAI_ERR_INVALID ||
@@ -171,7 +183,11 @@ static void test_fed_validation_privacy_and_overflow(void)
         return;
     }
 
-    eai_fed_config_t cfg = { 0.001f, 5, 2, 1, 0.01f, { 1.0f, 1e-5f, true } };
+    eai_fed_config_t cfg = {
+        .learning_rate = 0.001f, .local_epochs = 5, .min_participants = 2,
+        .max_rounds = 1, .target_loss = 0.01f,
+        .privacy = { .epsilon = 1.0f, .delta = 1e-5f, .enabled = true }
+    };
     if (eai_fw_fed_init(&fed, EAI_FED_COORDINATOR, &cfg) != EAI_OK) {
         FAIL("valid fed_init failed");
         return;
@@ -206,9 +222,18 @@ static void test_fed_validation_privacy_and_overflow(void)
         return;
     }
 
+    /* A corrupted NaN local_loss on one participant is skipped (with a warning)
+     * and the round aggregates the remaining valid participant. */
+    fed.participants[0].local_loss = NAN;
+    if (eai_fw_fed_aggregate(&fed) != EAI_OK ||
+        fed.global_loss < 0.99f || fed.global_loss > 1.01f) {
+        FAIL("aggregate failed to skip NaN participant loss");
+        return;
+    }
+
     /* Round count must not advance past max_rounds (= 1). */
-    if (eai_fw_fed_start_round(&fed) != EAI_ERR_INVALID || fed.current_round != 1) {
-        FAIL("start_round exceeded max_rounds");
+    if (eai_fw_fed_start_round(&fed) != EAI_ERR_RESOURCE_BUDGET || fed.current_round != 1) {
+        FAIL("start_round did not return EAI_ERR_RESOURCE_BUDGET past max_rounds");
         return;
     }
 

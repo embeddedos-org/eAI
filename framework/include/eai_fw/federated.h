@@ -74,15 +74,22 @@ eai_status_t eai_fw_fed_set_runtime(eai_fw_federated_t *fed, eai_runtime_t *rt);
 eai_status_t eai_fw_fed_add_participant(eai_fw_federated_t *fed, const char *device_id);
 eai_status_t eai_fw_fed_remove_participant(eai_fw_federated_t *fed, const char *device_id);
 /* Starts the next round if active participants >= min_participants and
- * current_round < config.max_rounds. */
+ * current_round < config.max_rounds. Returns EAI_ERR_RESOURCE_BUDGET once
+ * max_rounds is reached and EAI_ERR_INVALID for invalid state/config. */
 eai_status_t eai_fw_fed_start_round(eai_fw_federated_t *fed);
 /* Records a round update; rejects non-finite/negative loss or samples == 0. */
 eai_status_t eai_fw_fed_submit_update(eai_fw_federated_t *fed, const char *device_id,
                                        float loss, uint32_t samples);
-/* Aggregates active submitted updates in 64-bit sample/loss accumulators. */
+/* Aggregates active submitted updates in 64-bit sample/loss accumulators; logs
+ * a warning and skips any participant with a non-finite or negative local_loss.
+ * When privacy is enabled, charges cumulative_epsilon once per aggregated round. */
 eai_status_t eai_fw_fed_aggregate(eai_fw_federated_t *fed);
-/* Applies Gaussian DP noise when privacy is enabled; rejects invalid epsilon or
- * non-finite weights with EAI_ERR_INVALID and exhausted budget with EAI_ERR_RESOURCE_BUDGET. */
+/* EAI_STATUS: EXPERIMENTAL — the current noise source is unseeded libc rand()
+ * and provides NO differential-privacy guarantee; do not use with real
+ * participant data. Rejects invalid epsilon, non-finite budget/state, or
+ * non-finite weights with EAI_ERR_INVALID. Checks (does not charge)
+ * cumulative_epsilon >= privacy_budget and returns EAI_ERR_RESOURCE_BUDGET if
+ * exhausted; budget is charged per round in eai_fw_fed_aggregate(). */
 eai_status_t eai_fw_fed_apply_privacy(eai_fw_federated_t *fed, float *weights, int count);
 bool         eai_fw_fed_round_complete(const eai_fw_federated_t *fed);
 bool         eai_fw_fed_training_complete(const eai_fw_federated_t *fed);
