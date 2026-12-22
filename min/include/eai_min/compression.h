@@ -46,11 +46,15 @@ typedef struct {
 eai_status_t eai_min_compress_init(eai_min_compression_t *comp);
 eai_quant_level_t eai_min_compress_recommend_quant(uint32_t available_ram_mb,
                                                     uint32_t param_count_m);
+/* Invalid quant values (< F32 or > IQ2) fall back to Q4_0 for size,
+ * 0.0f for quality, and 1.0f for speedup without out-of-bounds reads. */
 uint32_t     eai_min_compress_estimate_size(uint32_t param_count_m, eai_quant_level_t quant);
 float        eai_min_compress_estimate_quality(eai_quant_level_t quant);
 float        eai_min_compress_estimate_speedup(eai_quant_level_t quant);
 float        eai_min_compress_pruning_threshold(uint32_t available_ram_mb,
                                                  uint32_t model_ram_mb);
+/* Analyzes compression options; returns EAI_ERR_INVALID when comp is NULL,
+ * param_count_m == 0, or param_count_m * 4 exceeds UINT32_MAX. */
 eai_status_t eai_min_compress_analyze(eai_min_compression_t *comp,
                                        uint32_t param_count_m,
                                        uint32_t available_ram_mb,

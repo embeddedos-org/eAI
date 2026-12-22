@@ -7,6 +7,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 
 #define MOD "power"
 
@@ -30,8 +31,25 @@ static const char *power_source_str(eai_power_source_t src) {
     }
 }
 
+static bool power_source_valid(eai_power_source_t src) {
+    return src >= EAI_POWER_AC && src <= EAI_POWER_UNKNOWN_SRC;
+}
+
+static bool power_config_valid(const eai_power_config_t *c) {
+    return c &&
+           isfinite(c->thermal_limit_c) &&
+           isfinite(c->eco_threshold_pct) &&
+           isfinite(c->low_threshold_pct) &&
+           isfinite(c->critical_threshold_pct) &&
+           c->critical_threshold_pct >= 0.0f &&
+           c->critical_threshold_pct <= c->low_threshold_pct &&
+           c->low_threshold_pct <= c->eco_threshold_pct &&
+           c->eco_threshold_pct <= 100.0f;
+}
+
 eai_status_t eai_min_power_init(eai_min_power_t *pwr, const eai_power_config_t *cfg) {
     if (!pwr) return EAI_ERR_INVALID;
+    if (cfg && !power_config_valid(cfg)) return EAI_ERR_INVALID;
     memset(pwr, 0, sizeof(*pwr));
 
     if (cfg) {
@@ -61,7 +79,10 @@ eai_status_t eai_min_power_init(eai_min_power_t *pwr, const eai_power_config_t *
 }
 
 eai_status_t eai_min_power_update(eai_min_power_t *pwr) {
-    if (!pwr || !pwr->initialized) return EAI_ERR_INVALID;
+    if (!pwr || !pwr->initialized || !isfinite(pwr->battery_pct) ||
+        !isfinite(pwr->cpu_temp_c) || !power_source_valid(pwr->source) ||
+        !power_config_valid(&pwr->config))
+        return EAI_ERR_INVALID;
 
     eai_power_state_t prev_state = pwr->state;
 
@@ -124,25 +145,33 @@ eai_status_t eai_min_power_update(eai_min_power_t *pwr) {
 }
 
 eai_power_state_t eai_min_power_state(const eai_min_power_t *pwr) {
-    if (!pwr) return EAI_POWER_CRITICAL;
+    if (!pwr || !pwr->initialized) return EAI_POWER_CRITICAL;
     return pwr->state;
 }
 
 eai_status_t eai_min_power_set_battery(eai_min_power_t *pwr, float pct,
                                         eai_power_source_t source) {
-    if (!pwr) return EAI_ERR_INVALID;
+    if (!pwr || !pwr->initialized || !isfinite(pct) || !power_source_valid(source))
+        return EAI_ERR_INVALID;
+    float prev_battery = pwr->battery_pct;
+    eai_power_source_t prev_source = pwr->source;
     pwr->battery_pct = pct < 0.0f ? 0.0f : (pct > 100.0f ? 100.0f : pct);
     pwr->source = source;
-    return eai_min_power_update(pwr);
+    eai_status_t st = eai_min_power_update(pwr);
+    if (st != EAI_OK) {
+        pwr->battery_pct = prev_battery;
+        pwr->source = prev_source;
+    }
+    return st;
 }
 
 uint32_t eai_min_power_max_tokens(const eai_min_power_t *pwr) {
-    if (!pwr) return 32;
+    if (!pwr || !pwr->initialized) return 32;
     return pwr->max_tokens_override;
 }
 
 float eai_min_power_temperature(const eai_min_power_t *pwr) {
-    if (!pwr) return 0.1f;
+    if (!pwr || !pwr->initialized) return 0.1f;
     return pwr->temperature_override;
 }
 
@@ -156,9 +185,14 @@ bool eai_min_power_should_infer(const eai_min_power_t *pwr) {
 }
 
 eai_status_t eai_min_power_set_cpu_temp(eai_min_power_t *pwr, float temp_c) {
-    if (!pwr) return EAI_ERR_INVALID;
+    if (!pwr || !pwr->initialized || !isfinite(temp_c)) return EAI_ERR_INVALID;
+    float prev_temp = pwr->cpu_temp_c;
     pwr->cpu_temp_c = temp_c;
-    return eai_min_power_update(pwr);
+    eai_status_t st = eai_min_power_update(pwr);
+    if (st != EAI_OK) {
+        pwr->cpu_temp_c = prev_temp;
+    }
+    return st;
 }
 
 void eai_min_power_report(const eai_min_power_t *pwr) {

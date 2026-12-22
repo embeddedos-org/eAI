@@ -5,8 +5,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "eai/common.h"
 #include "eai_min/eai_min.h"
+#include "eai_min/compression.h"
+#include "eai_min/power.h"
 
 #ifdef __linux__
 #include <signal.h>
@@ -920,6 +923,97 @@ cleanup:
     PASS();
 }
 
+static void test_compression_and_power_guards(void)
+{
+    TEST(compression_and_power_guards);
+
+    /* Compression: out-of-range quant values (including negative on signed-enum
+     * toolchains such as MSVC) must fall back to Q4_0 / safe defaults. */
+#if !defined(_MSC_VER)
+    _Static_assert((eai_quant_level_t)-1 > 0,
+                   "quant enum is unsigned here; the >= F32 guard is for signed-enum toolchains such as MSVC");
+#endif
+    uint32_t expected_q4_sz = eai_min_compress_estimate_size(100, EAI_QUANT_LEVEL_Q4_0);
+    if (eai_min_compress_estimate_size(100, (eai_quant_level_t)-1) != expected_q4_sz ||
+        eai_min_compress_estimate_size(100, (eai_quant_level_t)99) != expected_q4_sz ||
+        eai_min_compress_estimate_quality((eai_quant_level_t)-1) != 0.0f ||
+        eai_min_compress_estimate_speedup((eai_quant_level_t)-1) != 1.0f) {
+        FAIL("out-of-range quant enum not handled safely");
+        return;
+    }
+
+    /* Zero params and >UINT32_MAX F32 MB must fail analyze; recommend_quant must not wrap. */
+    eai_min_compression_t comp;
+    if (eai_min_compress_init(&comp) != EAI_OK) {
+        FAIL("compress_init failed");
+        return;
+    }
+    if (eai_min_compress_analyze(&comp, 0, 512, 1024) != EAI_ERR_INVALID) {
+        FAIL("analyze accepted param_count_m == 0");
+        return;
+    }
+    if (eai_min_compress_recommend_quant(1, 1073741824U) != EAI_QUANT_LEVEL_IQ2) {
+        FAIL("recommend_quant wrapped uint32_t on large model");
+        return;
+    }
+    if (eai_min_compress_analyze(&comp, 1073741824U, 1, 1024) != EAI_ERR_INVALID) {
+        FAIL("analyze accepted param_count_m whose F32 size overflows uint32_t");
+        return;
+    }
+    if (eai_min_compress_analyze(&comp, 1000U, 512, 1024) != EAI_OK ||
+        comp.original_size_mb != 4000U ||
+        isnan(comp.stats.size_ratio) || isinf(comp.stats.size_ratio)) {
+        FAIL("analyze failed valid model");
+        return;
+    }
+
+    /* Power: reject invalid configs and NaN battery/temp without mutating or failing open */
+    eai_min_power_t pwr;
+    eai_power_config_t inv_cfg = {
+        .thermal_limit_c = 80.0f,
+        .eco_threshold_pct = 10.0f,
+        .low_threshold_pct = 50.0f,
+        .critical_threshold_pct = 5.0f,
+        .auto_throttle = true,
+    };
+    eai_power_config_t nan_cfg = {
+        .thermal_limit_c = NAN,
+        .eco_threshold_pct = 50.0f,
+        .low_threshold_pct = 20.0f,
+        .critical_threshold_pct = 5.0f,
+        .auto_throttle = true,
+    };
+    if (eai_min_power_init(&pwr, &inv_cfg) != EAI_ERR_INVALID ||
+        eai_min_power_init(&pwr, &nan_cfg) != EAI_ERR_INVALID) {
+        FAIL("power_init accepted invalid config");
+        return;
+    }
+
+    memset(&pwr, 0, sizeof(pwr));
+    if (eai_min_power_state(&pwr) != EAI_POWER_CRITICAL ||
+        eai_min_power_max_tokens(&pwr) != 32 ||
+        eai_min_power_temperature(&pwr) != 0.1f) {
+        FAIL("uninitialized power readers did not fail closed");
+        return;
+    }
+    if (eai_min_power_set_battery(&pwr, 50.0f, EAI_POWER_BATTERY) != EAI_ERR_INVALID ||
+        eai_min_power_set_cpu_temp(&pwr, 40.0f) != EAI_ERR_INVALID) {
+        FAIL("uninitialized power setters succeeded");
+        return;
+    }
+
+    if (eai_min_power_init(&pwr, NULL) != EAI_OK) { FAIL("power_init failed"); return; }
+    if (eai_min_power_set_battery(&pwr, NAN, EAI_POWER_BATTERY) != EAI_ERR_INVALID ||
+        eai_min_power_set_battery(&pwr, 50.0f, (eai_power_source_t)99) != EAI_ERR_INVALID ||
+        eai_min_power_set_cpu_temp(&pwr, NAN) != EAI_ERR_INVALID ||
+        pwr.state != EAI_POWER_FULL || isnan(pwr.battery_pct) || isnan(pwr.cpu_temp_c)) {
+        FAIL("power setters accepted NaN/invalid enum or mutated state on error");
+        return;
+    }
+
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Min Tests ===\n");
@@ -946,6 +1040,7 @@ int main(void)
 #endif
     test_min_runtime_infer_bounds_and_null_guards();
     test_min_runtime_reload_and_stub_ops_guards();
+    test_compression_and_power_guards();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;

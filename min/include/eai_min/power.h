@@ -43,14 +43,19 @@ typedef struct {
     bool               initialized;
 } eai_min_power_t;
 
+/* Initializes pwr with cfg (or defaults if NULL); rejects invalid or
+ * non-finite config thresholds with EAI_ERR_INVALID. */
 eai_status_t      eai_min_power_init(eai_min_power_t *pwr, const eai_power_config_t *cfg);
 eai_status_t      eai_min_power_update(eai_min_power_t *pwr);
 eai_power_state_t eai_min_power_state(const eai_min_power_t *pwr);
+/* Updates battery percentage (clamped to [0, 100]) and source; rejects
+ * uninitialized pwr, non-finite pct, or invalid source with EAI_ERR_INVALID. */
 eai_status_t      eai_min_power_set_battery(eai_min_power_t *pwr, float pct,
                                              eai_power_source_t source);
 uint32_t          eai_min_power_max_tokens(const eai_min_power_t *pwr);
 float             eai_min_power_temperature(const eai_min_power_t *pwr);
 bool              eai_min_power_should_infer(const eai_min_power_t *pwr);
+/* Updates CPU temperature; rejects uninitialized pwr or non-finite temp_c. */
 eai_status_t      eai_min_power_set_cpu_temp(eai_min_power_t *pwr, float temp_c);
 void              eai_min_power_report(const eai_min_power_t *pwr);
 
