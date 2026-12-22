@@ -29,7 +29,7 @@ typedef enum {
 
 typedef struct {
     float epsilon;
-    float delta;
+    float delta; /* validated and reported; NOT used by the current experimental noise source */
     bool  enabled;
 } eai_differential_privacy_t;
 
@@ -65,17 +65,36 @@ typedef struct {
     char                  model_id[64];
 } eai_fw_federated_t;
 
+/* Initializes fed; rejects invalid role or invalid/non-finite config fields with
+ * EAI_ERR_INVALID without mutating *fed. */
 eai_status_t eai_fw_fed_init(eai_fw_federated_t *fed, eai_fed_role_t role,
                               const eai_fed_config_t *config);
 eai_status_t eai_fw_fed_set_runtime(eai_fw_federated_t *fed, eai_runtime_t *rt);
+/* device_id must be non-empty and < EAI_FED_DEVICE_ID_MAX bytes. */
 eai_status_t eai_fw_fed_add_participant(eai_fw_federated_t *fed, const char *device_id);
 eai_status_t eai_fw_fed_remove_participant(eai_fw_federated_t *fed, const char *device_id);
+/* Starts the next round if active participants >= min_participants and
+ * current_round < config.max_rounds. Returns EAI_ERR_RESOURCE_BUDGET once
+ * max_rounds is reached and EAI_ERR_INVALID for invalid state/config. */
 eai_status_t eai_fw_fed_start_round(eai_fw_federated_t *fed);
+/* Records a round update; rejects non-finite/negative loss or samples == 0. */
 eai_status_t eai_fw_fed_submit_update(eai_fw_federated_t *fed, const char *device_id,
                                        float loss, uint32_t samples);
+/* Aggregates active submitted updates in 64-bit sample/loss accumulators; logs
+ * a warning and skips any participant with a non-finite or negative local_loss.
+ * Requires state EAI_FED_TRAINING (or EAI_FED_AGGREGATING); returns EAI_ERR_INVALID
+ * if called again before the next eai_fw_fed_start_round(). When privacy is
+ * enabled, charges cumulative_epsilon once per aggregated round. */
 eai_status_t eai_fw_fed_aggregate(eai_fw_federated_t *fed);
+/* EAI_STATUS: EXPERIMENTAL — the current noise source is unseeded libc rand()
+ * and provides NO differential-privacy guarantee; do not use with real
+ * participant data. Rejects invalid epsilon, non-finite budget/state, or
+ * non-finite weights with EAI_ERR_INVALID. Checks (does not charge)
+ * cumulative_epsilon >= privacy_budget and returns EAI_ERR_RESOURCE_BUDGET if
+ * exhausted; budget is charged per round in eai_fw_fed_aggregate(). */
 eai_status_t eai_fw_fed_apply_privacy(eai_fw_federated_t *fed, float *weights, int count);
 bool         eai_fw_fed_round_complete(const eai_fw_federated_t *fed);
+/* Returns true for an invalid/unusable manager: no further rounds are possible. */
 bool         eai_fw_fed_training_complete(const eai_fw_federated_t *fed);
 void         eai_fw_fed_report(const eai_fw_federated_t *fed);
 

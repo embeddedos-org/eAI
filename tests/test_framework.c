@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <math.h>
 #include "eai/common.h"
 #include "eai_fw/eai_framework.h"
 #include "test_net_util.h"
@@ -150,6 +151,123 @@ static void test_fed_aggregate_skips_removed_participant(void)
         FAIL(msg);
         return;
     }
+    PASS();
+}
+
+static void test_fed_validation_privacy_and_overflow(void)
+{
+    TEST(fed_validation_privacy_and_overflow);
+    eai_fw_federated_t fed;
+
+    /* Invalid role and invalid DP / round configs must fail init cleanly. */
+    eai_fed_config_t nan_eps = {
+        .learning_rate = 0.001f, .local_epochs = 5, .min_participants = 2,
+        .max_rounds = 10, .target_loss = 0.01f,
+        .privacy = { .epsilon = NAN, .delta = 1e-5f, .enabled = true }
+    };
+    eai_fed_config_t zero_eps = {
+        .learning_rate = 0.001f, .local_epochs = 5, .min_participants = 2,
+        .max_rounds = 10, .target_loss = 0.01f,
+        .privacy = { .epsilon = 0.0f, .delta = 1e-5f, .enabled = true }
+    };
+    eai_fed_config_t zero_rounds = {
+        .learning_rate = 0.001f, .local_epochs = 5, .min_participants = 2,
+        .max_rounds = 0, .target_loss = 0.01f,
+        .privacy = { .epsilon = 1.0f, .delta = 1e-5f, .enabled = false }
+    };
+    if (eai_fw_fed_init(&fed, (eai_fed_role_t)99, NULL) != EAI_ERR_INVALID ||
+        eai_fw_fed_init(&fed, EAI_FED_COORDINATOR, &nan_eps) != EAI_ERR_INVALID ||
+        eai_fw_fed_init(&fed, EAI_FED_COORDINATOR, &zero_eps) != EAI_ERR_INVALID ||
+        eai_fw_fed_init(&fed, EAI_FED_COORDINATOR, &zero_rounds) != EAI_ERR_INVALID) {
+        FAIL("fed_init accepted invalid role/config");
+        return;
+    }
+
+    eai_fed_config_t cfg = {
+        .learning_rate = 0.001f, .local_epochs = 5, .min_participants = 2,
+        .max_rounds = 1, .target_loss = 0.01f,
+        .privacy = { .epsilon = 1.0f, .delta = 1e-5f, .enabled = true }
+    };
+    if (eai_fw_fed_init(&fed, EAI_FED_COORDINATOR, &cfg) != EAI_OK) {
+        FAIL("valid fed_init failed");
+        return;
+    }
+
+    /* Empty / over-long participant IDs must be rejected; NaN/negative/0-sample updates rejected. */
+    char long_id[EAI_FED_DEVICE_ID_MAX + 8];
+    memset(long_id, 'd', sizeof(long_id) - 1);
+    long_id[sizeof(long_id) - 1] = '\0';
+    if (eai_fw_fed_add_participant(&fed, "") != EAI_ERR_INVALID ||
+        eai_fw_fed_add_participant(&fed, long_id) != EAI_ERR_INVALID ||
+        eai_fw_fed_add_participant(&fed, "dev-a") != EAI_OK ||
+        eai_fw_fed_add_participant(&fed, "dev-b") != EAI_OK) {
+        FAIL("participant validation failed");
+        return;
+    }
+
+    if (eai_fw_fed_start_round(&fed) != EAI_OK) { FAIL("round 1 failed"); return; }
+    if (eai_fw_fed_submit_update(&fed, "dev-a", NAN, 10) != EAI_ERR_INVALID ||
+        eai_fw_fed_submit_update(&fed, "dev-a", -0.5f, 10) != EAI_ERR_INVALID ||
+        eai_fw_fed_submit_update(&fed, "dev-a", 0.5f, 0) != EAI_ERR_INVALID) {
+        FAIL("submit_update accepted NaN, negative loss, or 0 samples");
+        return;
+    }
+
+    /* Large sample counts summing past UINT32_MAX must not wrap total_samples. */
+    if (eai_fw_fed_submit_update(&fed, "dev-a", 1.0f, UINT32_MAX) != EAI_OK ||
+        eai_fw_fed_submit_update(&fed, "dev-b", 1.0f, 2U) != EAI_OK ||
+        eai_fw_fed_aggregate(&fed) != EAI_OK ||
+        fed.global_loss < 0.99f || fed.global_loss > 1.01f) {
+        FAIL("aggregate wrapped uint32 total_samples");
+        return;
+    }
+
+    /* Re-aggregating the same completed round must fail without double-charging epsilon. */
+    float eps_after_r1 = fed.cumulative_epsilon;
+    if (eai_fw_fed_aggregate(&fed) != EAI_ERR_INVALID ||
+        fed.cumulative_epsilon != eps_after_r1) {
+        FAIL("aggregate allowed re-aggregation or double-charged epsilon");
+        return;
+    }
+
+    /* A corrupted NaN local_loss on one participant is skipped (with a warning)
+     * and the round aggregates the remaining valid participant. */
+    eai_fw_federated_t skip_fed;
+    if (eai_fw_fed_init(&skip_fed, EAI_FED_COORDINATOR, &cfg) != EAI_OK ||
+        eai_fw_fed_add_participant(&skip_fed, "dev-a") != EAI_OK ||
+        eai_fw_fed_add_participant(&skip_fed, "dev-b") != EAI_OK ||
+        eai_fw_fed_start_round(&skip_fed) != EAI_OK ||
+        eai_fw_fed_submit_update(&skip_fed, "dev-a", 1.0f, UINT32_MAX) != EAI_OK ||
+        eai_fw_fed_submit_update(&skip_fed, "dev-b", 1.0f, 2U) != EAI_OK) {
+        FAIL("skip_fed setup failed");
+        return;
+    }
+    skip_fed.participants[0].local_loss = NAN;
+    if (eai_fw_fed_aggregate(&skip_fed) != EAI_OK ||
+        skip_fed.global_loss < 0.99f || skip_fed.global_loss > 1.01f) {
+        FAIL("aggregate failed to skip NaN participant loss");
+        return;
+    }
+
+    /* Invalid/NULL manager must report training complete (fail closed). */
+    if (!eai_fw_fed_training_complete(NULL)) {
+        FAIL("training_complete did not fail closed on NULL");
+        return;
+    }
+
+    /* Round count must not advance past max_rounds (= 1). */
+    if (eai_fw_fed_start_round(&fed) != EAI_ERR_RESOURCE_BUDGET || fed.current_round != 1) {
+        FAIL("start_round did not return EAI_ERR_RESOURCE_BUDGET past max_rounds");
+        return;
+    }
+
+    /* DP noise application rejects corrupted NaN weight inputs cleanly without NaN output. */
+    float bad_w[2] = { 1.0f, NAN };
+    if (eai_fw_fed_apply_privacy(&fed, bad_w, 2) != EAI_ERR_INVALID || bad_w[0] != 1.0f) {
+        FAIL("apply_privacy mutated weights on NaN input");
+        return;
+    }
+
     PASS();
 }
 
@@ -1985,6 +2103,7 @@ int main(void)
     test_observability_long_span_name();
     test_observability_short_names_stay_distinct();
     test_fed_aggregate_skips_removed_participant();
+    test_fed_validation_privacy_and_overflow();
     test_fw_mem_update_to_no_ttl_is_saved();
     test_fw_mem_update_to_ttl_is_not_saved();
     test_fw_mem_long_namespace_and_key();
