@@ -162,12 +162,13 @@ CI builds and runs the suites on Ubuntu 22.04 with GCC 12
 (`.github/workflows/ci.yml`).
 
 Python suites live under `tests/unit`, `tests/functional`, `tests/performance`
-and `tests/simulation` and are run with pytest (CI installs `pytest` and
-`numpy`):
+and `tests/simulation` and are run with pytest (CI installs `pytest`,
+`pytest-cov` and `numpy`):
 
 ```bash
 python run_all_tests.py      # runs pytest on the four directories above
-python -m pytest tests/ -v   # what the CI "Python Tests" job runs
+python -m pytest tests/ -v --tb=short --cov=. --cov-report=xml
+                             # what the CI "Python Tests" job runs; writes coverage.xml
 ```
 
 Most of the Python tests check Python reference code, the Python BCI pipeline
