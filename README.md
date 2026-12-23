@@ -31,7 +31,7 @@ not ready for production or safety-relevant use.
 | Framework connectors | MQTT and Modbus TCP clients over host sockets. OPC UA covers only the HEL/ACK transport handshake; its Read and Write services are not implemented. CAN uses Linux SocketCAN and falls back to a loopback mode on other hosts. On targets without host sockets the MQTT, Modbus and OPC UA connectors register but report unsupported. |
 | Framework secure boot | Development stub that checks boot-chain structure only; it is not a cryptographic verification of firmware images. No real implementation is included; defining `EAI_SECBOOT_REAL` only removes the build warning. |
 | Built-in agent tools | `http.get` performs a real plain-HTTP request (HTTPS URLs are rejected). `mqtt.publish` only logs, and `device.read_sensor` returns simulated values. |
-| BCI | Signal processing, threshold and SNN decoders, pipeline, simulator device. OpenBCI adapter behind `-DEAI_BCI_OPENBCI=ON` (serial backend not implemented on Windows). Emotiv and Muse adapters are acquisition stubs and are not selectable. |
+| BCI | Signal processing, threshold and SNN decoders, pipeline, simulator device. OpenBCI adapter behind `-DEAI_BCI_OPENBCI=ON` (serial backend not implemented on Windows). Emotiv and Muse adapters are acquisition stubs and are not selectable through the BCI API, even when built with `-DEAI_BCI_EMOTIV=ON` or `-DEAI_BCI_MUSE=ON`. |
 | Platforms | See [Platform support](#platform-support). |
 | Python bindings | `ctypes` wrappers (`eai` and `eai_bci`) that expect shared libraries (`libeai`, `libeai_bci_shared`). The CMake build currently produces static libraries only (`EAI_BUILD_SHARED` is declared but not wired to a target). |
 
@@ -61,9 +61,14 @@ not ready for production or safety-relevant use.
 - **CLI** (`cli/`): `eai` with `run`, `serve`, `status`, `tools`, `profile`,
   `config`, `version`, `bench`, `convert` and `help`. `serve` requires
   `-DEAI_EIPC_ENABLED=ON`; `bench`, `convert` and `profiler` require
-  `-DEAI_BUILD_TOOLS=ON`.
-- **Deployment profiles** (`profiles/`): `adaptive-edge`, `bci-assistive`,
+  `-DEAI_BUILD_TOOLS=ON` together with the default `EAI_BUILD_ACCEL=ON` and
+  `EAI_BUILD_FORMATS=ON`.
+- **Deployment profiles**: `adaptive-edge`, `bci-assistive`,
   `industrial-gateway`, `mobile-edge`, `robot-controller`, `smart-camera`.
+  The profiles are compiled into `common/src/config.c` and chosen at run time
+  (`eai profile <name>`, `eai run --profile <name>`); `profiles/<name>/profile.yaml`
+  holds a YAML description of each. There is no CMake option that selects a
+  profile at build time.
 
 ## Where it fits in EoS
 
@@ -87,7 +92,7 @@ in [docs/track1/runtime-api.md](docs/track1/runtime-api.md). When built with
 | macOS | Uses the Linux/POSIX adapter as a fallback; a dedicated macOS HAL source exists but is not compiled. |
 | Android | Uses the Linux/POSIX adapter as a fallback; a dedicated Android HAL source exists but is not compiled. |
 | EoS | Optional adapter, `-DEAI_PLATFORM_EOS=ON`. |
-| Bare-metal (Cortex-M4/M7) | Cross presets and toolchain files exist. The CLI is always off for bare-metal (`Generic`) targets; the Cortex-M presets also turn off the BCI, framework and formats modules and the POSIX HAL. The bare-metal HAL source is not compiled. CI cross-compiles the static libraries for Cortex-M4. |
+| Bare-metal (Cortex-M4/M7) | Cross presets and toolchain files exist (`cmake/toolchains/` also has Cortex-M0+, Cortex-M33 and RISC-V 32 toolchain files without presets). The CLI is always off for bare-metal (`Generic`) targets; the Cortex-M presets also turn off the BCI, framework and formats modules and the POSIX HAL. The bare-metal HAL source is not compiled. CI cross-compiles the static libraries for Cortex-M4. |
 | iOS, Zephyr, FreeRTOS | HAL source files exist under `platform/src/hal/` but are not yet wired into the build (planned). |
 
 ## Build
@@ -101,9 +106,14 @@ cmake --build build --parallel
 ./build/cli/eai status
 ```
 
-`CMakePresets.json` defines host presets for Linux, Windows and macOS, plus
-`cortex-m4-release`, `cortex-m7-release` and `container-x64-release`, each
-writing to `build/<preset>`:
+`CMakePresets.json` defines configure presets for Linux (`linux-x64-debug`,
+`linux-x64-release`, `linux-arm64-release`), Windows (`windows-x64-debug`,
+`windows-x64-release`) and macOS (`macos-x64-release`, `macos-arm64-release`),
+plus `cortex-m4-release`, `cortex-m7-release` and `container-x64-release`, each
+writing to `build/<preset>`. Build presets exist only for `linux-x64-debug`,
+`linux-x64-release`, `windows-x64-debug`, `windows-x64-release`,
+`macos-arm64-release` and `cortex-m4-release`; for the others run
+`cmake --build build/<preset>`:
 
 ```bash
 cmake --preset linux-x64-release
@@ -120,7 +130,7 @@ cmake --build --preset linux-x64-release
 | `EAI_BUILD_ACCEL` | `ON` | Build the accelerator/tensor module |
 | `EAI_BUILD_FORMATS` | `ON` | Build model-format parsers |
 | `EAI_BUILD_CLI` | `ON` | Build the `eai` CLI (forced off for bare-metal targets) |
-| `EAI_BUILD_TOOLS` | `OFF` | Add `bench`, `convert` and `profiler` to the CLI |
+| `EAI_BUILD_TOOLS` | `OFF` | Add `bench`, `convert` and `profiler` to the CLI (also needs `EAI_BUILD_ACCEL` and `EAI_BUILD_FORMATS`) |
 | `EAI_BUILD_TESTS` | `OFF` | Build the C unit tests |
 | `EAI_LLAMA_CPP` | `OFF` | Use the llama.cpp runtime (needs llama.cpp; set `llama_DIR`) |
 | `EAI_EIPC_ENABLED` | `OFF` | EIPC integration; expects the eIPC C SDK at `../eipc/sdk/c` |
@@ -128,6 +138,11 @@ cmake --build --preset linux-x64-release
 | `EAI_BCI_OPENBCI` | `OFF` | OpenBCI hardware adapter |
 | `EAI_PLATFORM_EOS` | `OFF` | EoS platform adapter |
 | `EAI_HAL_THREAD` / `EAI_HAL_FS` / `EAI_HAL_NET` | `ON` | POSIX HAL subsystems |
+
+`CMakeLists.txt` also declares `EAI_BUILD_SHARED`, `EAI_BUILD_ADAPTIVE` and
+per-platform `EAI_PLATFORM_*` options other than `EAI_PLATFORM_EOS`; these are
+currently not used by any target (the platform adapter is chosen from the
+host or toolchain).
 
 ## Test
 
@@ -137,18 +152,23 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-With the default options on a macOS (Apple Silicon) host this registers 31
-CTest suites covering common, platform/HAL, accel/tensor, formats, EAI-Min,
-EAI-Framework (including EKF, sensor fusion, Modbus and MQTT), models,
-adaptive, BCI and the CLI `run` options; all 31 passed when this README was
-last updated. The exact count depends on which modules are enabled.
+With the default options this registers 31 CTest suites covering common,
+platform/HAL, accel/tensor, formats, EAI-Min, EAI-Framework (including EKF,
+sensor fusion, Modbus and MQTT), models, adaptive, BCI and the CLI `run`
+options. All 31 passed on a macOS (Apple Silicon) host and on a Windows host
+with MinGW-w64 GCC 16.2 and Ninja when this README was last updated. The exact
+count depends on which modules are enabled and on the host. On pull requests,
+CI builds and runs the suites on Ubuntu 22.04 with GCC 12
+(`.github/workflows/ci.yml`).
 
 Python suites live under `tests/unit`, `tests/functional`, `tests/performance`
-and `tests/simulation` and are run with pytest (CI installs `pytest` and
-`numpy`):
+and `tests/simulation` and are run with pytest (CI installs `pytest`,
+`pytest-cov` and `numpy`):
 
 ```bash
-python run_all_tests.py
+python run_all_tests.py      # runs pytest on the four directories above
+python -m pytest tests/ -v --tb=short --cov=. --cov-report=xml
+                             # what the CI "Python Tests" job runs; writes coverage.xml
 ```
 
 Most of the Python tests check Python reference code, the Python BCI pipeline
