@@ -1,28 +1,71 @@
 # Getting Started
 
-## Repository purpose
+## Requirements
 
-[](https://github.com/embeddedos-org/eAI/actions/workflows/ci.yml) [](https://github.com/embeddedos-org/eAI/actions/workflows/codeql.yml) [](https://github.com/embeddedos-org/eAI/actions/workflows/scorecard.yml) [](https://github.com/embeddedos-org/eAI/actions/workflows/release.yml) [](LICENSE)
+- CMake 3.16 or newer
+- A C11 compiler (GCC, Clang or MSVC)
+- No external libraries for the default build. Optional features need extra
+  inputs: llama.cpp for `-DEAI_LLAMA_CPP=ON`, and the eIPC C SDK checked out
+  at `../eipc/sdk/c` (beside this repository) for `-DEAI_EIPC_ENABLED=ON`.
+- Python 3 with `pytest` and `numpy` only if you want to run the Python suites.
 
-## First steps
-
-1. Read the [README](https://github.com/embeddedos-org/eAI/blob/master/README.md) for the project's supported setup and usage path.
-2. Clone the repository and enter its directory:
+## Clone and build
 
 ```bash
 git clone https://github.com/embeddedos-org/eAI.git
 cd eAI
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+./build/cli/eai status
 ```
 
-3. Check the root project inputs below before installing dependencies or selecting a build tool.
-4. Review [Development](Development) before changing code, and [Security](Security) before reporting a vulnerability.
+With a multi-config generator (Visual Studio) the binary is under
+`build/cli/<Config>/eai.exe`.
 
-## Root project inputs
+Or use a preset from `CMakePresets.json`:
 
-- `CMakeLists.txt`: CMake build definition.
-- `Dockerfile`: Container build definition.
-- `docker-compose.yml`: Docker Compose definition.
+```bash
+cmake --preset linux-x64-release
+cmake --build --preset linux-x64-release
+```
 
-## Scope note
+## Run the tests
 
-The default branch inspected for this page was `master` at [`abd678b6c627`](https://github.com/embeddedos-org/eAI/commit/abd678b6c627f8e960657d03fa6309d1448c7c37). This page intentionally does not invent a universal build command when the repository's own documentation does not provide one.
+```bash
+cmake -B build -DEAI_BUILD_TESTS=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+With default options this registers 31 CTest suites; the count changes with
+the enabled modules and the host. The Python suites run with
+`python -m pytest tests/ -v`.
+
+## Try the CLI
+
+```bash
+./build/cli/eai help                      # list commands and profiles
+./build/cli/eai profile smart-camera      # show a built-in deployment profile
+./build/cli/eai run --profile industrial-gateway
+```
+
+Profiles (`smart-camera`, `industrial-gateway`, `robot-controller`,
+`mobile-edge`, `adaptive-edge`, `bci-assistive`) are built into the library
+and chosen at run time; there is no build-time profile option. `serve` needs
+`-DEAI_EIPC_ENABLED=ON`, and `bench`, `convert` and `profiler` need
+`-DEAI_BUILD_TOOLS=ON`.
+
+Without `-DEAI_LLAMA_CPP=ON` model inference uses a development stub that
+returns placeholder output for anything other than small dense test models.
+
+## Other project inputs
+
+- `Dockerfile` and `docker-compose.yml`: containerized build and test images
+  (the Dockerfile's `test-runner` target builds with `EAI_BUILD_TESTS=ON`).
+- `ci/`: helper build/test scripts per host and for cross builds.
+- `cmake/toolchains/`: cross-compilation toolchain files (Cortex-M0+/M4/M7/M33,
+  RISC-V 32, Cortex-A Linux, Android NDK, iOS).
+
+## Next steps
+
+Review [Development](Development) before changing code, and [Security](Security) before reporting a vulnerability. The [README](https://github.com/embeddedos-org/eAI/blob/master/README.md) has the full option table and platform support matrix.
