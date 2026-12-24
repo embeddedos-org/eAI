@@ -16,7 +16,29 @@ static uint64_t fusion_now_ms(void) {
     return (uint64_t)time(NULL) * 1000;
 }
 
+static bool fusion_valid_state(const eai_fw_sensor_fusion_t *sf) {
+    return sf && sf->group_count >= 0 && sf->group_count <= EAI_FUSION_MAX_GROUPS;
+}
+
+static bool fusion_valid_group(const eai_fusion_group_t *g) {
+    return g && g->source_count >= 0 && g->source_count <= EAI_FUSION_MAX_SOURCES;
+}
+
+static bool fusion_algo_valid(eai_fusion_algorithm_t algo) {
+    return algo == EAI_FUSION_WEIGHTED_AVG ||
+           algo == EAI_FUSION_KALMAN ||
+           algo == EAI_FUSION_VOTE_MAJORITY ||
+           algo == EAI_FUSION_VOTE_UNANIMOUS ||
+           algo == EAI_FUSION_MAX_VALUE ||
+           algo == EAI_FUSION_MIN_VALUE;
+}
+
+static bool fusion_name_valid(const char *name) {
+    return name && name[0] != '\0' && strlen(name) < EAI_FUSION_NAME_MAX;
+}
+
 static eai_fusion_group_t *find_group(eai_fw_sensor_fusion_t *sf, const char *name) {
+    if (!fusion_valid_state(sf) || !name) return NULL;
     for (int i = 0; i < sf->group_count; i++) {
         if (strcmp(sf->groups[i].name, name) == 0) return &sf->groups[i];
     }
@@ -24,6 +46,7 @@ static eai_fusion_group_t *find_group(eai_fw_sensor_fusion_t *sf, const char *na
 }
 
 static const eai_fusion_group_t *find_group_const(const eai_fw_sensor_fusion_t *sf, const char *name) {
+    if (!fusion_valid_state(sf) || !name) return NULL;
     for (int i = 0; i < sf->group_count; i++) {
         if (strcmp(sf->groups[i].name, name) == 0) return &sf->groups[i];
     }
@@ -31,6 +54,7 @@ static const eai_fusion_group_t *find_group_const(const eai_fw_sensor_fusion_t *
 }
 
 static eai_fusion_source_t *find_source(eai_fusion_group_t *g, const char *name) {
+    if (!fusion_valid_group(g) || !name) return NULL;
     for (int i = 0; i < g->source_count; i++) {
         if (strcmp(g->sources[i].name, name) == 0) return &g->sources[i];
     }
@@ -46,13 +70,15 @@ eai_status_t eai_fw_fusion_init(eai_fw_sensor_fusion_t *sf) {
 
 eai_status_t eai_fw_fusion_create_group(eai_fw_sensor_fusion_t *sf, const char *name,
                                          eai_fusion_algorithm_t algo) {
-    if (!sf || !name) return EAI_ERR_INVALID;
+    if (!fusion_valid_state(sf) || !fusion_name_valid(name) || !fusion_algo_valid(algo))
+        return EAI_ERR_INVALID;
     if (sf->group_count >= EAI_FUSION_MAX_GROUPS) return EAI_ERR_NOMEM;
     if (find_group(sf, name)) return EAI_ERR_INVALID;
 
     eai_fusion_group_t *g = &sf->groups[sf->group_count];
     memset(g, 0, sizeof(*g));
     strncpy(g->name, name, EAI_FUSION_NAME_MAX - 1);
+    g->name[EAI_FUSION_NAME_MAX - 1] = '\0';
     g->algorithm = algo;
     g->active = true;
     g->kalman.error_covariance = 1.0f;
@@ -66,16 +92,21 @@ eai_status_t eai_fw_fusion_create_group(eai_fw_sensor_fusion_t *sf, const char *
 
 eai_status_t eai_fw_fusion_add_source(eai_fw_sensor_fusion_t *sf, const char *group,
                                        const char *source_name, float weight) {
-    if (!sf || !group || !source_name) return EAI_ERR_INVALID;
+    if (!fusion_valid_state(sf) || !group || !fusion_name_valid(source_name) ||
+        !isfinite(weight) || weight <= 0.0f)
+        return EAI_ERR_INVALID;
 
     eai_fusion_group_t *g = find_group(sf, group);
     if (!g) return EAI_ERR_NOT_FOUND;
+    if (!fusion_valid_group(g)) return EAI_ERR_INVALID;
+    if (find_source(g, source_name)) return EAI_ERR_INVALID;
     if (g->source_count >= EAI_FUSION_MAX_SOURCES) return EAI_ERR_NOMEM;
 
     eai_fusion_source_t *s = &g->sources[g->source_count];
     memset(s, 0, sizeof(*s));
     strncpy(s->name, source_name, EAI_FUSION_NAME_MAX - 1);
-    s->weight = weight > 0.0f ? weight : 1.0f;
+    s->name[EAI_FUSION_NAME_MAX - 1] = '\0';
+    s->weight = weight;
     s->stale_timeout_ms = 5000;
     s->status = EAI_FUSION_SRC_OK;
     s->active = true;
@@ -88,7 +119,8 @@ eai_status_t eai_fw_fusion_add_source(eai_fw_sensor_fusion_t *sf, const char *gr
 
 eai_status_t eai_fw_fusion_update_source(eai_fw_sensor_fusion_t *sf, const char *group,
                                           const char *source_name, float value) {
-    if (!sf || !group || !source_name) return EAI_ERR_INVALID;
+    if (!fusion_valid_state(sf) || !group || !source_name || !isfinite(value))
+        return EAI_ERR_INVALID;
 
     eai_fusion_group_t *g = find_group(sf, group);
     if (!g) return EAI_ERR_NOT_FOUND;
@@ -138,7 +170,9 @@ static float fuse_kalman(eai_fusion_group_t *g) {
     for (int i = 0; i < g->source_count; i++) {
         if (source_usable(&g->sources[i])) {
             float predicted_cov = k->error_covariance + k->process_noise;
-            k->kalman_gain = predicted_cov / (predicted_cov + k->measurement_noise);
+            float denom = predicted_cov + k->measurement_noise;
+            if (!isfinite(denom) || denom <= 0.0f) continue;
+            k->kalman_gain = predicted_cov / denom;
             k->estimate = k->estimate + k->kalman_gain * (g->sources[i].last_value - k->estimate);
             k->error_covariance = (1.0f - k->kalman_gain) * predicted_cov;
         }
@@ -180,10 +214,12 @@ static float fuse_vote(eai_fusion_group_t *g, bool require_unanimous) {
 }
 
 eai_status_t eai_fw_fusion_fuse(eai_fw_sensor_fusion_t *sf, const char *group) {
-    if (!sf || !group) return EAI_ERR_INVALID;
+    if (!fusion_valid_state(sf) || !group) return EAI_ERR_INVALID;
 
     eai_fusion_group_t *g = find_group(sf, group);
     if (!g) return EAI_ERR_NOT_FOUND;
+    if (!fusion_valid_group(g)) return EAI_ERR_INVALID;
+    if (!fusion_algo_valid(g->algorithm)) return EAI_ERR_INVALID;
 
     check_stale_sources(g);
 
@@ -260,10 +296,10 @@ eai_status_t eai_fw_fusion_set_stale_timeout(eai_fw_sensor_fusion_t *sf, const c
 }
 
 int eai_fw_fusion_active_sources(const eai_fw_sensor_fusion_t *sf, const char *group) {
-    if (!sf || !group) return 0;
+    if (!fusion_valid_state(sf) || !group) return 0;
 
     const eai_fusion_group_t *g = find_group_const(sf, group);
-    if (!g) return 0;
+    if (!g || !fusion_valid_group(g)) return 0;
 
     int count = 0;
     for (int i = 0; i < g->source_count; i++) {

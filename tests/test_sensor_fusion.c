@@ -11,6 +11,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 static int tests_run = 0;
 static int tests_passed = 0;
@@ -80,6 +81,55 @@ static int test_no_reported_source_is_not_fused(void)
     return 0;
 }
 
+static int test_validation_and_nan_guards(void)
+{
+    eai_fw_sensor_fusion_t sf;
+    char long_name[EAI_FUSION_NAME_MAX + 8];
+    memset(long_name, 's', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+
+    CHECK(eai_fw_fusion_init(&sf) == EAI_OK, "init");
+    CHECK(eai_fw_fusion_create_group(&sf, "", EAI_FUSION_WEIGHTED_AVG) == EAI_ERR_INVALID,
+          "empty group name rejected");
+    CHECK(eai_fw_fusion_create_group(&sf, long_name, EAI_FUSION_WEIGHTED_AVG) == EAI_ERR_INVALID,
+          "over-long group name rejected");
+    CHECK(eai_fw_fusion_create_group(&sf, "bad", (eai_fusion_algorithm_t)99) == EAI_ERR_INVALID,
+          "invalid algorithm rejected");
+    CHECK(eai_fw_fusion_create_group(&sf, "k", EAI_FUSION_KALMAN) == EAI_OK, "valid group");
+
+    CHECK(eai_fw_fusion_add_source(&sf, "k", "", 1.0f) == EAI_ERR_INVALID,
+          "empty source name rejected");
+    CHECK(eai_fw_fusion_add_source(&sf, "k", long_name, 1.0f) == EAI_ERR_INVALID,
+          "over-long source name rejected");
+    CHECK(eai_fw_fusion_add_source(&sf, "k", "s1", NAN) == EAI_ERR_INVALID,
+          "NaN weight rejected");
+    CHECK(eai_fw_fusion_add_source(&sf, "k", "s1", INFINITY) == EAI_ERR_INVALID,
+          "Inf weight rejected");
+    CHECK(eai_fw_fusion_add_source(&sf, "k", "s1", 0.0f) == EAI_ERR_INVALID,
+          "zero weight rejected");
+    CHECK(eai_fw_fusion_add_source(&sf, "k", "s1", -2.0f) == EAI_ERR_INVALID,
+          "negative weight rejected");
+    CHECK(eai_fw_fusion_add_source(&sf, "k", "s1", 1.0f) == EAI_OK, "valid source");
+    CHECK(eai_fw_fusion_add_source(&sf, "k", "s1", 2.0f) == EAI_ERR_INVALID,
+          "duplicate source rejected");
+
+    CHECK(eai_fw_fusion_update_source(&sf, "k", "s1", 10.0f) == EAI_OK, "valid update");
+    CHECK(eai_fw_fusion_update_source(&sf, "k", "s1", NAN) == EAI_ERR_INVALID,
+          "NaN reading rejected");
+    CHECK(eai_fw_fusion_update_source(&sf, "k", "s1", INFINITY) == EAI_ERR_INVALID,
+          "Inf reading rejected");
+    CHECK(eai_fw_fusion_fuse(&sf, "k") == EAI_OK, "fuse after rejected NaN succeeds");
+    float val = 0.0f;
+    CHECK(eai_fw_fusion_get(&sf, "k", &val, NULL) == EAI_OK && isfinite(val),
+          "fused Kalman estimate remains finite");
+
+    /* Corrupt group_count must fail closed. */
+    sf.group_count = -1;
+    CHECK(eai_fw_fusion_active_sources(&sf, "k") == 0, "corrupt count returns 0 active");
+    CHECK(eai_fw_fusion_fuse(&sf, "k") == EAI_ERR_INVALID, "corrupt count rejected on fuse");
+    return 0;
+}
+
 int main(void)
 {
     int failed = 0;
@@ -88,6 +138,7 @@ int main(void)
     failed |= test_weighted_avg_ignores_unreported_source();
     failed |= test_min_value_ignores_unreported_source();
     failed |= test_no_reported_source_is_not_fused();
+    failed |= test_validation_and_nan_guards();
 
     printf("=== Results: %d/%d checks passed ===\n", tests_passed, tests_run);
     return failed ? 1 : 0;
