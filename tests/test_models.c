@@ -5,6 +5,9 @@
  * @file test_models.c
  * @brief Unit tests for the compiled EAI model catalog (eai_models)
  */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
@@ -176,17 +179,27 @@ static void test_model_find_all_case_sensitive(void)
     PASS();
 }
 
+/* Independent oracle: sort a local copy of catalog pointers by param_count_m
+ * descending (preserving catalog order on ties) and pick the first fit. */
 static const eai_model_info_t *ref_best_fit(uint32_t ram_mb, uint32_t storage_mb)
 {
-    const eai_model_info_t *best = NULL;
-    for (int i = 0; i < EAI_MODEL_COUNT; i++) {
-        if (EAI_MODELS[i].ram_mb <= ram_mb && EAI_MODELS[i].storage_mb <= storage_mb) {
-            if (!best || EAI_MODELS[i].param_count_m > best->param_count_m) {
-                best = &EAI_MODELS[i];
-            }
+    const eai_model_info_t *sorted[64];
+    int count = EAI_MODEL_COUNT < 64 ? EAI_MODEL_COUNT : 64;
+    for (int i = 0; i < count; i++) {
+        const eai_model_info_t *cur = &EAI_MODELS[i];
+        int pos = i;
+        while (pos > 0 && sorted[pos - 1]->param_count_m < cur->param_count_m) {
+            sorted[pos] = sorted[pos - 1];
+            pos--;
+        }
+        sorted[pos] = cur;
+    }
+    for (int i = 0; i < count; i++) {
+        if (sorted[i]->ram_mb <= ram_mb && sorted[i]->storage_mb <= storage_mb) {
+            return sorted[i];
         }
     }
-    return best;
+    return NULL;
 }
 
 static void test_model_best_fit_all_catalog_boundaries(void)
@@ -202,7 +215,7 @@ static void test_model_best_fit_all_catalog_boundaries(void)
                 const eai_model_info_t *got  = eai_model_find_best_fit(ram_pts[ri], sto_pts[si]);
                 const eai_model_info_t *want = ref_best_fit(ram_pts[ri], sto_pts[si]);
                 if (got != want) {
-                    FAIL("best_fit disagreed with independent search at catalog boundary");
+                    FAIL("best_fit disagreed with sort-then-first-fit oracle");
                     return;
                 }
             }
@@ -211,16 +224,23 @@ static void test_model_best_fit_all_catalog_boundaries(void)
     PASS();
 }
 
-static const char *expected_tier_label(eai_model_tier_t t)
+static const char *const k_tier_labels[] = {
+    "micro", "tiny", "small", "medium", "large"
+};
+
+static const char *find_model_row(const char *buf, const char *name)
 {
-    switch (t) {
-    case EAI_MODEL_TIER_MICRO:  return "micro";
-    case EAI_MODEL_TIER_TINY:   return "tiny";
-    case EAI_MODEL_TIER_SMALL:  return "small";
-    case EAI_MODEL_TIER_MEDIUM: return "medium";
-    case EAI_MODEL_TIER_LARGE:  return "large";
-    default:                    return "?";
+    size_t name_len = strlen(name);
+    const char *p = buf;
+    while (p && *p != '\0') {
+        if (strncmp(p, name, name_len) == 0 &&
+            (p[name_len] == ' ' || p[name_len] == '\t')) {
+            return p;
+        }
+        const char *nl = strchr(p, '\n');
+        p = nl ? nl + 1 : NULL;
     }
+    return NULL;
 }
 
 static void test_model_list_output(void)
@@ -243,8 +263,13 @@ static void test_model_list_output(void)
     eai_model_list();
     fflush(stderr);
 
-    eai_dup2(saved_fd, eai_fileno(stderr));
+    int restore_rc = eai_dup2(saved_fd, eai_fileno(stderr));
     eai_close(saved_fd);
+    if (restore_rc < 0) {
+        fclose(tmp);
+        FAIL("restore stderr failed");
+        return;
+    }
 
     char buf[8192];
     fseek(tmp, 0, SEEK_SET);
@@ -254,15 +279,19 @@ static void test_model_list_output(void)
 
     char header[64];
     snprintf(header, sizeof(header), "EAI Model Registry (%d models)", EAI_MODEL_COUNT);
-    if (!strstr(buf, header) || !strstr(buf, "Hardware") || !strstr(buf, "LoRA")) {
+    if (!strstr(buf, header) ||
+        !strstr(buf, "Model") || !strstr(buf, "Family") ||
+        !strstr(buf, "Params") || !strstr(buf, "RAM") ||
+        !strstr(buf, "Storage") || !strstr(buf, "Tier") ||
+        !strstr(buf, "LoRA") || !strstr(buf, "Hardware")) {
         FAIL("eai_model_list missing header or columns");
         return;
     }
 
     for (int i = 0; i < EAI_MODEL_COUNT; i++) {
         const eai_model_info_t *m = &EAI_MODELS[i];
-        const char *line = strstr(buf, m->name);
-        if (!line) { FAIL("eai_model_list missing model name"); return; }
+        const char *line = find_model_row(buf, m->name);
+        if (!line) { FAIL("eai_model_list missing model row"); return; }
         const char *eol = strchr(line, '\n');
         size_t line_len = eol ? (size_t)(eol - line) : strlen(line);
         char row[512];
@@ -270,15 +299,30 @@ static void test_model_list_output(void)
         memcpy(row, line, line_len);
         row[line_len] = '\0';
 
-        char ram_tok[32], sto_tok[32];
-        snprintf(ram_tok, sizeof(ram_tok), "%uMB", m->ram_mb);
-        snprintf(sto_tok, sizeof(sto_tok), "%uMB", m->storage_mb);
-        if (!strstr(row, m->family) ||
-            !strstr(row, ram_tok) ||
-            !strstr(row, sto_tok) ||
-            !strstr(row, expected_tier_label(m->tier)) ||
-            !strstr(row, m->lora_supported ? "yes" : "no")) {
-            FAIL("eai_model_list row missing expected field");
+        char col_name[64], col_family[64], col_tier[32], col_lora[16];
+        unsigned col_params = 0, col_ram = 0, col_sto = 0;
+        int hw_offset = 0;
+        int parsed = sscanf(row, "%63s %63s %uM %uMB %uMB %31s %15s %n",
+                            col_name, col_family, &col_params, &col_ram,
+                            &col_sto, col_tier, col_lora, &hw_offset);
+        if (parsed != 7 || hw_offset <= 0) {
+            FAIL("eai_model_list row failed column parse");
+            return;
+        }
+        const char *col_hw = row + hw_offset;
+        const char *want_tier =
+            ((unsigned)m->tier < (sizeof(k_tier_labels) / sizeof(k_tier_labels[0])))
+                ? k_tier_labels[m->tier] : "?";
+        if (strcmp(col_name, m->name) != 0 ||
+            strcmp(col_family, m->family) != 0 ||
+            col_params != m->param_count_m ||
+            col_ram != m->ram_mb ||
+            col_sto != m->storage_mb ||
+            strcmp(col_tier, want_tier) != 0 ||
+            strcmp(col_lora, m->lora_supported ? "yes" : "no") != 0 ||
+            col_hw[0] == '\0' ||
+            strcmp(col_hw, m->target_hardware) != 0) {
+            FAIL("eai_model_list row column mismatch");
             return;
         }
     }
