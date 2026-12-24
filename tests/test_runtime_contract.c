@@ -15,6 +15,13 @@ static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-44s ", #name); } while (0)
 #define PASS()     do { tests_passed++; printf("[PASS]\n"); } while (0)
 #define FAIL(msg)  do { tests_failed++; printf("[FAIL] %s\n", msg); } while (0)
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        tests_failed++; \
+        printf("[FAIL] line %d: %s\n", __LINE__, msg); \
+        return; \
+    } \
+} while (0)
 
 typedef struct {
     int          init_calls;
@@ -160,36 +167,28 @@ static void test_init_and_shutdown(void)
     TEST(init_and_shutdown);
     eai_runtime_t rt;
 
-    if (eai_runtime_init(NULL, &g_full_ops) != EAI_ERR_INVALID ||
-        eai_runtime_init(&rt, NULL) != EAI_ERR_INVALID) {
-        FAIL("NULL init args not rejected");
-        return;
-    }
+    CHECK(eai_runtime_init(NULL, &g_full_ops) == EAI_ERR_INVALID, "NULL rt init");
+    CHECK(eai_runtime_init(&rt, NULL) == EAI_ERR_INVALID, "NULL ops init");
 
     spy_reset(EAI_OK);
-    if (eai_runtime_init(&rt, &g_empty_ops) != EAI_OK || rt.ops != &g_empty_ops || rt.loaded) {
-        FAIL("init with NULL ops->init failed");
-        return;
-    }
+    CHECK(eai_runtime_init(&rt, &g_empty_ops) == EAI_OK, "init with NULL ops->init");
+    CHECK(rt.ops == &g_empty_ops, "rt.ops set on empty init");
+    CHECK(!rt.loaded, "rt.loaded false after init");
     eai_runtime_shutdown(NULL);
     eai_runtime_shutdown(&rt);
 
+    /* Backend init error leaves rt.ops assigned and rt.loaded false. */
     spy_reset(EAI_ERR_HW_UNAVAILABLE);
-    if (eai_runtime_init(&rt, &g_full_ops) != EAI_ERR_HW_UNAVAILABLE || g_spy.init_calls != 1) {
-        FAIL("backend init status not propagated");
-        return;
-    }
+    CHECK(eai_runtime_init(&rt, &g_full_ops) == EAI_ERR_HW_UNAVAILABLE, "backend init status propagated");
+    CHECK(g_spy.init_calls == 1, "init callback called once");
+    CHECK(rt.ops == &g_full_ops, "rt.ops retained after failed backend init");
+    CHECK(!rt.loaded, "rt.loaded false after failed backend init");
 
     spy_reset(EAI_OK);
-    if (eai_runtime_init(&rt, &g_full_ops) != EAI_OK || g_spy.init_calls != 1) {
-        FAIL("full init failed");
-        return;
-    }
+    CHECK(eai_runtime_init(&rt, &g_full_ops) == EAI_OK, "full init succeeded");
+    CHECK(g_spy.init_calls == 1, "full init called once");
     eai_runtime_shutdown(&rt);
-    if (g_spy.shutdown_calls != 1) {
-        FAIL("shutdown callback not called");
-        return;
-    }
+    CHECK(g_spy.shutdown_calls == 1, "shutdown callback called once");
     PASS();
 }
 
@@ -204,69 +203,52 @@ static void test_load_infer_unload(void)
     strncpy(m.name, "model-a", sizeof(m.name) - 1);
 
     /* NULL and empty-vtable cases */
-    eai_runtime_init(&rt, &g_empty_ops);
-    if (eai_runtime_load(NULL, &m, "a") != EAI_ERR_INVALID ||
-        eai_runtime_load(&rt, NULL, "a") != EAI_ERR_INVALID ||
-        eai_runtime_load(&rt, &m, NULL) != EAI_ERR_INVALID ||
-        eai_runtime_load(&rt, &m, "a") != EAI_ERR_UNSUPPORTED) {
-        FAIL("load NULL/unsupported checks failed");
-        return;
-    }
-    if (eai_runtime_infer(NULL, &in, &out) != EAI_ERR_INVALID ||
-        eai_runtime_infer(&rt, NULL, &out) != EAI_ERR_INVALID ||
-        eai_runtime_infer(&rt, &in, NULL) != EAI_ERR_INVALID ||
-        eai_runtime_infer(&rt, &in, &out) != EAI_ERR_RUNTIME) {
-        FAIL("infer NULL/not-loaded checks failed");
-        return;
-    }
+    CHECK(eai_runtime_init(&rt, &g_empty_ops) == EAI_OK, "setup empty init");
+    CHECK(eai_runtime_load(NULL, &m, "a") == EAI_ERR_INVALID, "load NULL rt");
+    CHECK(eai_runtime_load(&rt, NULL, "a") == EAI_ERR_INVALID, "load NULL manifest");
+    CHECK(eai_runtime_load(&rt, &m, NULL) == EAI_ERR_INVALID, "load NULL path");
+    CHECK(eai_runtime_load(&rt, &m, "a") == EAI_ERR_UNSUPPORTED, "load NULL callback");
+
+    CHECK(eai_runtime_infer(NULL, &in, &out) == EAI_ERR_INVALID, "infer NULL rt");
+    CHECK(eai_runtime_infer(&rt, NULL, &out) == EAI_ERR_INVALID, "infer NULL in");
+    CHECK(eai_runtime_infer(&rt, &in, NULL) == EAI_ERR_INVALID, "infer NULL out");
+    CHECK(eai_runtime_infer(&rt, &in, &out) == EAI_ERR_RUNTIME, "infer not loaded");
+
     rt.loaded = true;
-    if (eai_runtime_infer(&rt, &in, &out) != EAI_ERR_UNSUPPORTED ||
-        eai_runtime_unload(&rt) != EAI_OK || rt.loaded) {
-        FAIL("infer unsupported or unload with NULL op failed");
-        return;
-    }
-    if (eai_runtime_unload(NULL) != EAI_ERR_INVALID ||
-        eai_runtime_unload(&rt) != EAI_OK) {
-        FAIL("unload NULL/already-unloaded failed");
-        return;
-    }
+    CHECK(eai_runtime_infer(&rt, &in, &out) == EAI_ERR_UNSUPPORTED, "infer NULL callback");
+    CHECK(eai_runtime_unload(&rt) == EAI_OK, "unload NULL callback succeeds");
+    CHECK(!rt.loaded, "unload cleared loaded");
+    CHECK(eai_runtime_unload(NULL) == EAI_ERR_INVALID, "unload NULL rt");
+    CHECK(eai_runtime_unload(&rt) == EAI_OK, "unload already unloaded");
 
     /* Full backend pass-through and error preservation */
-    spy_reset(EAI_ERR_FORMAT);
-    eai_runtime_init(&rt, &g_full_ops);
+    spy_reset(EAI_OK);
+    CHECK(eai_runtime_init(&rt, &g_full_ops) == EAI_OK, "setup full init");
     g_spy.next_status = EAI_ERR_FORMAT;
-    if (eai_runtime_load(&rt, &m, "bad.bin") != EAI_ERR_FORMAT || rt.loaded) {
-        FAIL("failed load should not mark runtime loaded");
-        return;
-    }
+    CHECK(eai_runtime_load(&rt, &m, "bad.bin") == EAI_ERR_FORMAT, "failed load status");
+    CHECK(!rt.loaded, "failed load keeps loaded false");
 
     g_spy.next_status = EAI_OK;
-    if (eai_runtime_load(&rt, &m, "ok.bin") != EAI_OK || !rt.loaded ||
-        strcmp(rt.manifest.name, "model-a") != 0 || strcmp(g_spy.last_path, "ok.bin") != 0) {
-        FAIL("successful load state mismatch");
-        return;
-    }
+    CHECK(eai_runtime_load(&rt, &m, "ok.bin") == EAI_OK, "successful load");
+    CHECK(rt.loaded, "rt.loaded true after load");
+    CHECK(strcmp(rt.manifest.name, "model-a") == 0, "manifest copied on load");
+    CHECK(strcmp(g_spy.last_path, "ok.bin") == 0, "model path forwarded");
 
     memset(&out, 0, sizeof(out));
-    if (eai_runtime_infer(&rt, &in, &out) != EAI_OK ||
-        strcmp(out.text, "echo:ping") != 0 || out.tokens_used != 7) {
-        FAIL("infer output pass-through mismatch");
-        return;
-    }
+    CHECK(eai_runtime_infer(&rt, &in, &out) == EAI_OK, "infer pass-through");
+    CHECK(strcmp(out.text, "echo:ping") == 0, "infer output text");
+    CHECK(out.tokens_used == 7, "infer tokens_used");
 
-    /* Failing unload keeps loaded and manifest intact. */
+    /* Failing unload keeps loaded and manifest intact for retry. */
     g_spy.next_status = EAI_ERR_IO;
-    if (eai_runtime_unload(&rt) != EAI_ERR_IO || !rt.loaded ||
-        strcmp(rt.manifest.name, "model-a") != 0) {
-        FAIL("failed unload corrupted loaded/manifest state");
-        return;
-    }
+    CHECK(eai_runtime_unload(&rt) == EAI_ERR_IO, "failed unload status");
+    CHECK(rt.loaded, "failed unload keeps loaded true");
+    CHECK(strcmp(rt.manifest.name, "model-a") == 0, "failed unload keeps manifest");
 
     g_spy.next_status = EAI_OK;
-    if (eai_runtime_unload(&rt) != EAI_OK || rt.loaded || rt.manifest.name[0] != '\0') {
-        FAIL("unload did not clear loaded/manifest");
-        return;
-    }
+    CHECK(eai_runtime_unload(&rt) == EAI_OK, "retry unload succeeds");
+    CHECK(!rt.loaded, "unload clears loaded");
+    CHECK(rt.manifest.name[0] == '\0', "unload clears manifest");
     PASS();
 }
 
@@ -281,64 +263,68 @@ static void test_adaptive_ops(void)
     memset(&m, 0, sizeof(m));
     strncpy(m.name, "adapt-m", sizeof(m.name) - 1);
 
-    /* NULL / not-loaded / unsupported paths */
-    eai_runtime_init(&rt, &g_empty_ops);
-    if (eai_runtime_load_adapter(NULL, "a") != EAI_ERR_INVALID ||
-        eai_runtime_load_adapter(&rt, NULL) != EAI_ERR_INVALID ||
-        eai_runtime_load_adapter(&rt, "a") != EAI_ERR_RUNTIME ||
-        eai_runtime_unload_adapter(NULL) != EAI_ERR_INVALID ||
-        eai_runtime_unload_adapter(&rt) != EAI_ERR_UNSUPPORTED ||
-        eai_runtime_train_step(NULL, &tin, &tout) != EAI_ERR_INVALID ||
-        eai_runtime_train_step(&rt, NULL, &tout) != EAI_ERR_INVALID ||
-        eai_runtime_train_step(&rt, &tin, NULL) != EAI_ERR_INVALID ||
-        eai_runtime_train_step(&rt, &tin, &tout) != EAI_ERR_RUNTIME ||
-        eai_runtime_save_checkpoint(NULL, "c") != EAI_ERR_INVALID ||
-        eai_runtime_save_checkpoint(&rt, NULL) != EAI_ERR_INVALID ||
-        eai_runtime_save_checkpoint(&rt, "c") != EAI_ERR_UNSUPPORTED ||
-        eai_runtime_get_training_state(NULL, &tstate) != EAI_ERR_INVALID ||
-        eai_runtime_get_training_state(&rt, NULL) != EAI_ERR_INVALID ||
-        eai_runtime_get_training_state(&rt, &tstate) != EAI_ERR_UNSUPPORTED) {
-        FAIL("adaptive NULL/not-loaded/unsupported checks failed");
-        return;
-    }
+    /* Per runtime_contract.h, only load_adapter and train_step check rt->loaded;
+     * unload_adapter, save_checkpoint, and get_training_state forward directly
+     * to the backend callback (or return EAI_ERR_UNSUPPORTED when NULL). */
+    CHECK(eai_runtime_init(&rt, &g_empty_ops) == EAI_OK, "setup empty init");
+    CHECK(eai_runtime_load_adapter(NULL, "a") == EAI_ERR_INVALID, "load_adapter NULL rt");
+    CHECK(eai_runtime_load_adapter(&rt, NULL) == EAI_ERR_INVALID, "load_adapter NULL path");
+    CHECK(eai_runtime_load_adapter(&rt, "a") == EAI_ERR_RUNTIME, "load_adapter not loaded");
+    CHECK(eai_runtime_unload_adapter(NULL) == EAI_ERR_INVALID, "unload_adapter NULL rt");
+    CHECK(eai_runtime_unload_adapter(&rt) == EAI_ERR_UNSUPPORTED, "unload_adapter NULL callback");
+    CHECK(eai_runtime_train_step(NULL, &tin, &tout) == EAI_ERR_INVALID, "train_step NULL rt");
+    CHECK(eai_runtime_train_step(&rt, NULL, &tout) == EAI_ERR_INVALID, "train_step NULL in");
+    CHECK(eai_runtime_train_step(&rt, &tin, NULL) == EAI_ERR_INVALID, "train_step NULL out");
+    CHECK(eai_runtime_train_step(&rt, &tin, &tout) == EAI_ERR_RUNTIME, "train_step not loaded");
+    CHECK(eai_runtime_save_checkpoint(NULL, "c") == EAI_ERR_INVALID, "save_checkpoint NULL rt");
+    CHECK(eai_runtime_save_checkpoint(&rt, NULL) == EAI_ERR_INVALID, "save_checkpoint NULL path");
+    CHECK(eai_runtime_save_checkpoint(&rt, "c") == EAI_ERR_UNSUPPORTED, "save_checkpoint NULL callback");
+    CHECK(eai_runtime_get_training_state(NULL, &tstate) == EAI_ERR_INVALID, "get_training_state NULL rt");
+    CHECK(eai_runtime_get_training_state(&rt, NULL) == EAI_ERR_INVALID, "get_training_state NULL state");
+    CHECK(eai_runtime_get_training_state(&rt, &tstate) == EAI_ERR_UNSUPPORTED, "get_training_state NULL callback");
 
     rt.loaded = true;
-    if (eai_runtime_load_adapter(&rt, "a") != EAI_ERR_UNSUPPORTED ||
-        eai_runtime_train_step(&rt, &tin, &tout) != EAI_ERR_UNSUPPORTED) {
-        FAIL("loaded adaptive ops with NULL callbacks should return UNSUPPORTED");
-        return;
-    }
+    CHECK(eai_runtime_load_adapter(&rt, "a") == EAI_ERR_UNSUPPORTED, "load_adapter NULL callback");
+    CHECK(eai_runtime_train_step(&rt, &tin, &tout) == EAI_ERR_UNSUPPORTED, "train_step NULL callback");
 
-    /* Full backend pass-through */
+    /* Callback-present + rt.loaded == false: verify the documented forwarding
+     * for unload_adapter, save_checkpoint, and get_training_state. */
     spy_reset(EAI_OK);
-    eai_runtime_init(&rt, &g_full_ops);
-    eai_runtime_load(&rt, &m, "m.bin");
+    CHECK(eai_runtime_init(&rt, &g_full_ops) == EAI_OK, "setup full init");
+    CHECK(!rt.loaded, "rt not loaded after init");
+    CHECK(eai_runtime_unload_adapter(&rt) == EAI_OK && g_spy.unload_adapter_calls == 1,
+          "unload_adapter forwards while unloaded");
+    CHECK(eai_runtime_save_checkpoint(&rt, "unloaded.ckpt") == EAI_OK &&
+          g_spy.save_checkpoint_calls == 1,
+          "save_checkpoint forwards while unloaded");
+    CHECK(eai_runtime_get_training_state(&rt, &tstate) == EAI_OK &&
+          g_spy.get_training_state_calls == 1,
+          "get_training_state forwards while unloaded");
+
+    /* Full backend pass-through with loaded model */
+    spy_reset(EAI_OK);
+    CHECK(eai_runtime_init(&rt, &g_full_ops) == EAI_OK, "setup full init for loaded");
+    CHECK(eai_runtime_load(&rt, &m, "m.bin") == EAI_OK, "setup model load");
 
     memset(&tout, 0, sizeof(tout));
     memset(&tstate, 0, sizeof(tstate));
-    if (eai_runtime_load_adapter(&rt, "lora.bin") != EAI_OK ||
-        strcmp(g_spy.last_path, "lora.bin") != 0 ||
-        eai_runtime_train_step(&rt, &tin, &tout) != EAI_OK ||
-        tout.step_number != 5 || tout.tokens_processed != 64 ||
-        eai_runtime_save_checkpoint(&rt, "ckpt.bin") != EAI_OK ||
-        strcmp(g_spy.last_path, "ckpt.bin") != 0 ||
-        eai_runtime_get_training_state(&rt, &tstate) != EAI_OK ||
-        tstate.total_steps != 12 || !tstate.adapter_loaded ||
-        eai_runtime_unload_adapter(&rt) != EAI_OK) {
-        FAIL("adaptive success pass-through failed");
-        return;
-    }
+    CHECK(eai_runtime_load_adapter(&rt, "lora.bin") == EAI_OK, "load_adapter ok");
+    CHECK(strcmp(g_spy.last_path, "lora.bin") == 0, "adapter path forwarded");
+    CHECK(eai_runtime_train_step(&rt, &tin, &tout) == EAI_OK, "train_step ok");
+    CHECK(tout.step_number == 5 && tout.tokens_processed == 64, "train_step output");
+    CHECK(eai_runtime_save_checkpoint(&rt, "ckpt.bin") == EAI_OK, "save_checkpoint ok");
+    CHECK(strcmp(g_spy.last_path, "ckpt.bin") == 0, "checkpoint path forwarded");
+    CHECK(eai_runtime_get_training_state(&rt, &tstate) == EAI_OK, "get_training_state ok");
+    CHECK(tstate.total_steps == 12 && tstate.adapter_loaded, "training state output");
+    CHECK(eai_runtime_unload_adapter(&rt) == EAI_OK, "unload_adapter ok");
 
     /* Error status pass-through */
     g_spy.next_status = EAI_ERR_ADAPTER;
-    if (eai_runtime_load_adapter(&rt, "bad.bin") != EAI_ERR_ADAPTER ||
-        eai_runtime_unload_adapter(&rt) != EAI_ERR_ADAPTER ||
-        eai_runtime_train_step(&rt, &tin, &tout) != EAI_ERR_ADAPTER ||
-        eai_runtime_save_checkpoint(&rt, "bad.ckpt") != EAI_ERR_ADAPTER ||
-        eai_runtime_get_training_state(&rt, &tstate) != EAI_ERR_ADAPTER) {
-        FAIL("adaptive error pass-through failed");
-        return;
-    }
+    CHECK(eai_runtime_load_adapter(&rt, "bad.bin") == EAI_ERR_ADAPTER, "load_adapter err");
+    CHECK(eai_runtime_unload_adapter(&rt) == EAI_ERR_ADAPTER, "unload_adapter err");
+    CHECK(eai_runtime_train_step(&rt, &tin, &tout) == EAI_ERR_ADAPTER, "train_step err");
+    CHECK(eai_runtime_save_checkpoint(&rt, "bad.ckpt") == EAI_ERR_ADAPTER, "save_checkpoint err");
+    CHECK(eai_runtime_get_training_state(&rt, &tstate) == EAI_ERR_ADAPTER, "get_training_state err");
 
     PASS();
 }
