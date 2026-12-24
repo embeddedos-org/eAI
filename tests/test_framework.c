@@ -10,6 +10,7 @@
 #include "eai_fw/eai_framework.h"
 #include "test_net_util.h"
 #include "eai_fw/connector.h"
+#include "eai_fw/guardrails.h"
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
@@ -1974,6 +1975,59 @@ static void test_fw_record_feedback_reports_rejected_sample(void)
     PASS();
 }
 
+static void test_guardrails_validation_and_rate_clock(void)
+{
+    TEST(guardrails_validation_and_rate_clock);
+    eai_fw_guardrails_t gr;
+    memset(&gr, 0, sizeof(gr));
+    char reason[EAI_GUARD_REASON_MAX];
+
+    /* Uninitialized guardrails must fail closed on check and rate calls. */
+    if (eai_fw_guard_check_input(&gr, "hi", reason, sizeof(reason)) != EAI_ERR_INVALID ||
+        eai_fw_guard_check_output(&gr, "hi", reason, sizeof(reason)) != EAI_ERR_INVALID ||
+        eai_fw_guard_check_rate(&gr) != false ||
+        eai_fw_guard_is_operational(&gr) != false) {
+        FAIL("uninitialized guardrails did not fail closed");
+        return;
+    }
+
+    if (eai_fw_guard_init(&gr) != EAI_OK) { FAIL("guard init failed"); return; }
+
+    /* Empty/over-long patterns and invalid enums must be rejected. */
+    char long_pat[EAI_GUARD_PATTERN_MAX + 8];
+    memset(long_pat, 'x', sizeof(long_pat) - 1);
+    long_pat[sizeof(long_pat) - 1] = '\0';
+    if (eai_fw_guard_add_rule(&gr, "", EAI_GUARD_CAT_CUSTOM, EAI_GUARD_BLOCK, true, false) != EAI_ERR_INVALID ||
+        eai_fw_guard_add_rule(&gr, long_pat, EAI_GUARD_CAT_CUSTOM, EAI_GUARD_BLOCK, true, false) != EAI_ERR_INVALID ||
+        eai_fw_guard_add_rule(&gr, "bad", (eai_guard_category_t)99, EAI_GUARD_BLOCK, true, false) != EAI_ERR_INVALID ||
+        eai_fw_guard_add_rule(&gr, "bad", EAI_GUARD_CAT_CUSTOM, (eai_guard_action_t)99, true, false) != EAI_ERR_INVALID ||
+        eai_fw_guard_set_autonomy(&gr, (eai_autonomy_level_t)99) != EAI_ERR_INVALID ||
+        eai_fw_guard_set_rate_limit(&gr, 5, 0) != EAI_ERR_INVALID) {
+        FAIL("invalid rule/autonomy/rate_limit args were accepted");
+        return;
+    }
+
+    /* Rate limiter must not reset when window_start_ts is in the future (clock step back). */
+    if (eai_fw_guard_set_rate_limit(&gr, 1, 60000) != EAI_OK) {
+        FAIL("valid set_rate_limit failed");
+        return;
+    }
+    if (!eai_fw_guard_check_rate(&gr)) { FAIL("first rate check failed"); return; }
+    gr.rate_limiter.window_start_ts = UINT64_MAX;
+    if (eai_fw_guard_check_rate(&gr)) {
+        FAIL("rate limiter wrapped on backwards clock step");
+        return;
+    }
+
+    /* Corrupt rule_count must fail closed. */
+    gr.rule_count = -1;
+    if (eai_fw_guard_check_input(&gr, "hi", reason, sizeof(reason)) != EAI_ERR_INVALID) {
+        FAIL("corrupt rule_count not rejected");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -2014,6 +2068,7 @@ int main(void)
     test_sc_validation_bounds_and_license();
     test_fw_modbus_ops_linkage();
     test_fw_record_feedback_reports_rejected_sample();
+    test_guardrails_validation_and_rate_clock();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
