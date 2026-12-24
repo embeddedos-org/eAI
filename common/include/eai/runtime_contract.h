@@ -115,10 +115,38 @@ eai_status_t eai_runtime_unload(eai_runtime_t *rt);
 void         eai_runtime_shutdown(eai_runtime_t *rt);
 
 /* Adaptive runtime operations */
+/**
+ * @brief Load an adapter from @p adapter_path into a loaded runtime.
+ * @return EAI_ERR_INVALID on NULL args, EAI_ERR_RUNTIME if not loaded,
+ *         EAI_ERR_UNSUPPORTED if @c ops->load_adapter is NULL, or backend status.
+ */
 eai_status_t eai_runtime_load_adapter(eai_runtime_t *rt, const char *adapter_path);
+/**
+ * @brief Unload any active adapter via @c ops->unload_adapter.
+ * @note Does not check @c rt->loaded; forwards directly to the backend callback.
+ * @return EAI_ERR_INVALID on NULL @p rt/@c rt->ops, EAI_ERR_UNSUPPORTED if
+ *         @c ops->unload_adapter is NULL, or backend status.
+ */
 eai_status_t eai_runtime_unload_adapter(eai_runtime_t *rt);
+/**
+ * @brief Run one adaptive training step on a loaded runtime.
+ * @return EAI_ERR_INVALID on NULL args, EAI_ERR_RUNTIME if not loaded,
+ *         EAI_ERR_UNSUPPORTED if @c ops->train_step is NULL, or backend status.
+ */
 eai_status_t eai_runtime_train_step(eai_runtime_t *rt, const eai_training_input_t *in, eai_training_output_t *out);
+/**
+ * @brief Save a training checkpoint to @p path via @c ops->save_checkpoint.
+ * @note Does not check @c rt->loaded; forwards directly to the backend callback.
+ * @return EAI_ERR_INVALID on NULL args, EAI_ERR_UNSUPPORTED if
+ *         @c ops->save_checkpoint is NULL, or backend status.
+ */
 eai_status_t eai_runtime_save_checkpoint(eai_runtime_t *rt, const char *path);
+/**
+ * @brief Query current training state into @p state via @c ops->get_training_state.
+ * @note Does not check @c rt->loaded; forwards directly to the backend callback.
+ * @return EAI_ERR_INVALID on NULL args, EAI_ERR_UNSUPPORTED if
+ *         @c ops->get_training_state is NULL, or backend status.
+ */
 eai_status_t eai_runtime_get_training_state(eai_runtime_t *rt, eai_training_state_t *state);
 
 #endif /* EAI_RUNTIME_CONTRACT_H */
