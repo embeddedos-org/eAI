@@ -314,6 +314,7 @@ typedef struct {
     char            req[1024];
     int             req_len;
     const char     *reply;
+    bool            hold_silent;
 } http_mock_t;
 
 static EAI_TEST_THREAD_RET_TYPE EAI_TEST_THREAD_CALL http_mock_server(void *arg)
@@ -322,12 +323,27 @@ static EAI_TEST_THREAD_RET_TYPE EAI_TEST_THREAD_CALL http_mock_server(void *arg)
     eai_test_sock_t cli = eai_test_wait_accept(m->listen_fd, 5000, &m->stop);
     if (cli == EAI_TEST_SOCK_INVALID) return EAI_TEST_THREAD_RET;
 
-    int n = recv(cli, m->req, (int)sizeof(m->req) - 1, 0);
-    if (n > 0) {
-        m->req[n] = '\0';
-        m->req_len = n;
+    /* Loop recv until the end-of-headers terminator arrives or buffer fills. */
+    int total = 0;
+    while (total < (int)sizeof(m->req) - 1) {
+        int n = recv(cli, m->req + total, (int)sizeof(m->req) - 1 - total, 0);
+        if (n <= 0) break;
+        total += n;
+        m->req[total] = '\0';
+        if (strstr(m->req, "\r\n\r\n")) break;
     }
-    if (m->reply) {
+    m->req_len = total;
+
+    if (m->hold_silent) {
+        /* Hold open without replying until stopped (bounded safety cap ~5 s). */
+        for (int i = 0; i < 250 && !eai_test_stop_load(&m->stop); i++) {
+#ifdef _WIN32
+            Sleep(20);
+#else
+            usleep(20000);
+#endif
+        }
+    } else if (m->reply) {
         send(cli, m->reply, (int)strlen(m->reply), 0);
     }
     eai_test_sock_close(cli);
@@ -377,9 +393,11 @@ static void test_http_get_loopback(void)
     eai_test_thread_join(th);
     eai_test_sock_close(mock.listen_fd);
 
+    char expected_host[64];
+    snprintf(expected_host, sizeof(expected_host), "Host: 127.0.0.1:%d\r\n", port);
     if (st != EAI_OK ||
         strncmp(mock.req, "GET /status?ok=1 HTTP/1.1\r\n", 27) != 0 ||
-        !strstr(mock.req, "Host: 127.0.0.1\r\n") ||
+        !strstr(mock.req, expected_host) ||
         !strstr(res.data, "\"status\":200") ||
         !strstr(res.data, "\"body_len\":5") ||
         !strstr(res.data, "\"body\":\"hello\"")) {
@@ -415,17 +433,47 @@ static void test_http_get_loopback(void)
         return;
     }
 
-    /* 4. Connection failure on an unbound loopback port returns EAI_ERR_CONNECT. */
+    /* 4. Silent peer times out cleanly when timeout param is specified. */
+    memset(&mock, 0, sizeof(mock));
+    mock.hold_silent = true;
+    mock.listen_fd = eai_test_start_loopback_listener(&port, 200);
+    if (mock.listen_fd == EAI_TEST_SOCK_INVALID) { FAIL("listener 3 failed"); return; }
+    if (eai_test_thread_start(&th, http_mock_server, &mock) != 0) {
+        eai_test_sock_close(mock.listen_fd);
+        FAIL("thread 3 start failed");
+        return;
+    }
+
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/hang", port);
+    eai_kv_t timeout_args[2] = {
+        { .key = "url", .value = url },
+        { .key = "timeout", .value = "200" },
+    };
+    memset(&res, 0, sizeof(res));
+    st = eai_tool_exec(http, timeout_args, 2, &res);
+
+    eai_test_stop_set(&mock.stop);
+    eai_test_thread_join(th);
+    eai_test_sock_close(mock.listen_fd);
+
+    if (st != EAI_ERR_CONNECT) {
+        FAIL("silent peer did not time out with EAI_ERR_CONNECT");
+        return;
+    }
+
+    /* 5. Connection failure on an unbound loopback port returns EAI_ERR_CONNECT. */
     eai_test_sock_t probe = eai_test_start_loopback_listener(&port, 50);
-    if (probe != EAI_TEST_SOCK_INVALID) {
-        eai_test_sock_close(probe);
-        snprintf(url, sizeof(url), "http://127.0.0.1:%d/closed", port);
-        url_arg.value = url;
-        memset(&res, 0, sizeof(res));
-        if (eai_tool_exec(http, &url_arg, 1, &res) != EAI_ERR_CONNECT) {
-            FAIL("closed port should return EAI_ERR_CONNECT");
-            return;
-        }
+    if (probe == EAI_TEST_SOCK_INVALID) {
+        FAIL("probe listener for closed port failed");
+        return;
+    }
+    eai_test_sock_close(probe);
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/closed", port);
+    url_arg.value = url;
+    memset(&res, 0, sizeof(res));
+    if (eai_tool_exec(http, &url_arg, 1, &res) != EAI_ERR_CONNECT) {
+        FAIL("closed port should return EAI_ERR_CONNECT");
+        return;
     }
     PASS();
 }

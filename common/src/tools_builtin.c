@@ -18,6 +18,7 @@ typedef SOCKET sock_t;
 #define sock_close closesocket
 #elif defined(EAI_HAS_HOST_SOCKETS)
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -140,7 +141,7 @@ static eai_status_t tool_http_get_exec(const eai_kv_t *args, int arg_count,
     }
 
     int timeout = timeout_str ? atoi(timeout_str) : 5000;
-    (void)timeout;
+    if (timeout <= 0) timeout = 5000;
 
     EAI_LOG_INFO(LOG_MOD, "http.get url='%s'", url);
 
@@ -220,6 +221,26 @@ static eai_status_t tool_http_get_exec(const eai_kv_t *args, int arg_count,
     }
     freeaddrinfo(res);
 
+#ifdef _WIN32
+    DWORD tv_ms = (DWORD)timeout;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_ms, sizeof(tv_ms));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv_ms, sizeof(tv_ms));
+#else
+    struct timeval tv = {
+        .tv_sec = timeout / 1000,
+        .tv_usec = (timeout % 1000) * 1000,
+    };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+
+    /* RFC 9110 §7.2: include non-default port in Host header. */
+    char host_hdr[280];
+    if (port != 80)
+        snprintf(host_hdr, sizeof(host_hdr), "%s:%d", host, port);
+    else
+        snprintf(host_hdr, sizeof(host_hdr), "%s", host);
+
     /* Send HTTP GET request */
     char request[1024];
     int req_len = snprintf(request, sizeof(request),
@@ -229,20 +250,34 @@ static eai_status_t tool_http_get_exec(const eai_kv_t *args, int arg_count,
         "Accept: */*\r\n"
         "Connection: close\r\n"
         "\r\n",
-        path, host);
+        path, host_hdr);
 
-    send(sock, request, req_len, 0);
+    if (send(sock, request, req_len, 0) < 0) {
+        sock_close(sock);
+        snprintf(result->data, sizeof(result->data),
+                 "{\"status\":0,\"error\":\"send failed or timed out\"}");
+        result->len = strlen(result->data);
+        return EAI_ERR_CONNECT;
+    }
 
     /* Read response */
     char response[4096];
     int total = 0;
+    int last_n = 0;
     while (total < (int)sizeof(response) - 1) {
-        int n = recv(sock, response + total, (int)(sizeof(response) - 1 - total), 0);
-        if (n <= 0) break;
-        total += n;
+        last_n = recv(sock, response + total, (int)(sizeof(response) - 1 - total), 0);
+        if (last_n <= 0) break;
+        total += last_n;
     }
     response[total] = '\0';
     sock_close(sock);
+
+    if (total == 0 && last_n < 0) {
+        snprintf(result->data, sizeof(result->data),
+                 "{\"status\":0,\"error\":\"receive failed or timed out\"}");
+        result->len = strlen(result->data);
+        return EAI_ERR_CONNECT;
+    }
 
     /* Parse HTTP status code */
     int status_code = 0;
