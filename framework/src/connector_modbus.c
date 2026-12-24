@@ -13,7 +13,12 @@
 /* Bare-metal target: no host socket APIs (BSD sockets / Winsock).
  * The connector still registers, but every op reports UNSUPPORTED
  * so the framework links and runs without network support. */
-static eai_status_t modbus_unsupported(eai_fw_connector_t *conn,
+/* One stub per slot: the vtable's four operations have four different
+ * signatures, so a single shared function cannot fill them. Assigning one
+ * to all four is a constraint violation that GCC 14 and later reject
+ * outright, and calling through a mismatched function pointer is undefined
+ * behaviour on any compiler that accepts it. */
+static eai_status_t modbus_unsupported_connect(eai_fw_connector_t *conn,
                                 const eai_kv_t *params, int param_count)
 {
     (void)conn;
@@ -22,13 +27,42 @@ static eai_status_t modbus_unsupported(eai_fw_connector_t *conn,
     return EAI_ERR_UNSUPPORTED;
 }
 
+static eai_status_t modbus_unsupported_disconnect(eai_fw_connector_t *conn)
+{
+    (void)conn;
+    return EAI_ERR_UNSUPPORTED;
+}
+
+static eai_status_t modbus_unsupported_read(eai_fw_connector_t *conn,
+                                const char *address, void *buf,
+                                size_t buf_size, size_t *bytes_read)
+{
+    (void)conn;
+    (void)address;
+    (void)buf;
+    (void)buf_size;
+    if (bytes_read) *bytes_read = 0;
+    return EAI_ERR_UNSUPPORTED;
+}
+
+static eai_status_t modbus_unsupported_write(eai_fw_connector_t *conn,
+                                const char *address, const void *data,
+                                size_t data_len)
+{
+    (void)conn;
+    (void)address;
+    (void)data;
+    (void)data_len;
+    return EAI_ERR_UNSUPPORTED;
+}
+
 const eai_connector_ops_t eai_connector_modbus_ops = {
     .name = "modbus",
     .type = EAI_CONN_MODBUS,
-    .connect = modbus_unsupported,
-    .disconnect = modbus_unsupported,
-    .read = modbus_unsupported,
-    .write = modbus_unsupported,
+    .connect = modbus_unsupported_connect,
+    .disconnect = modbus_unsupported_disconnect,
+    .read = modbus_unsupported_read,
+    .write = modbus_unsupported_write,
     .subscribe = NULL,
 };
 #else
