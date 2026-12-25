@@ -48,6 +48,18 @@ typedef struct {
 eai_status_t eai_min_update_init(eai_min_update_t *upd);
 eai_status_t eai_min_update_prepare(eai_min_update_t *upd, eai_update_type_t type,
                                      const char *new_path, const char *expected_hash);
+/* Verification return contract (issue #150):
+ *   EAI_OK             - computed SHA-256 matches expected_hash; sets
+ *                        signature_valid = true and state = EAI_UPDATE_APPLYING.
+ *   EAI_ERR_INVALID    - upd is NULL.
+ *   EAI_ERR_SIGNATURE  - no expected_hash was supplied (empty string); sets
+ *                        state = EAI_UPDATE_FAILED.
+ *   EAI_ERR_NOT_FOUND  - pending_path could not be opened; sets
+ *                        state = EAI_UPDATE_FAILED.
+ *   EAI_ERR_PERMISSION - expected_hash is set but does not match the computed
+ *                        SHA-256 digest (security refusal convention, matching
+ *                        security_lite.h and update_manager.c); sets
+ *                        signature_valid = false and state = EAI_UPDATE_FAILED. */
 eai_status_t eai_min_update_verify(eai_min_update_t *upd);
 eai_status_t eai_min_update_apply(eai_min_update_t *upd, const char *target_path);
 eai_status_t eai_min_update_rollback(eai_min_update_t *upd);
