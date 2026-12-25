@@ -2,9 +2,11 @@
 // Copyright (c) 2026 EoS Project
 // ISO/IEC 25000 | ISO/IEC/IEEE 15288:2023
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "eai/common.h"
 #include "eai_min/eai_min.h"
 
@@ -925,14 +927,44 @@ cleanup:
 #define UPDATE_TEST_ABC_SHA256 \
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
-static bool write_test_update_file(const char *path, const char *data, size_t len)
+/* Create a uniquely named test fixture using C11 exclusive-create ("wbx")
+ * so concurrent runs cannot collide and pre-existing files are never
+ * truncated. Matches the convention in test_formats_extended.c and
+ * test_convert.c. On success, out holds the created path that the caller owns
+ * and must remove(); on failure, out[0] is set to '\0'. */
+static bool write_unique_update_fixture(const char *tag, char *out, size_t outsz,
+                                        const char *data, size_t len)
 {
-    FILE *f = fopen(path, "wb");
-    if (!f) return false;
-    bool ok = (fwrite(data, 1, len, f) == len);
-    if (fclose(f) != 0) ok = false;
-    if (!ok) remove(path);
-    return ok;
+    static unsigned counter = 0;
+    for (int attempt = 0; attempt < 1000; attempt++) {
+        int n = snprintf(out, outsz, "%s.%llu.%u.tmp", tag,
+                         (unsigned long long)time(NULL), counter++);
+        if (n < 0 || (size_t)n >= outsz) {
+            out[0] = '\0';
+            return false;
+        }
+        FILE *f = fopen(out, "wbx");
+        if (!f) continue;
+        bool ok = (len == 0 || fwrite(data, 1, len, f) == len);
+        if (fclose(f) != 0) ok = false;
+        if (!ok) {
+            remove(out);
+            out[0] = '\0';
+        }
+        return ok;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+static void test_update_verify_null(void)
+{
+    TEST(update_verify_null);
+    if (eai_min_update_verify(NULL) != EAI_ERR_INVALID) {
+        FAIL("verify(NULL) did not return EAI_ERR_INVALID");
+        return;
+    }
+    PASS();
 }
 
 static void test_update_verify_empty_hash(void)
@@ -968,10 +1000,19 @@ static void test_update_verify_empty_hash(void)
 static void test_update_verify_missing_file(void)
 {
     TEST(update_verify_missing_file);
-    const char *path = "test_min_update_does_not_exist.bin";
+    char path[256];
     eai_min_update_t upd;
 
-    remove(path);
+    /* Reserve a unique path via "wbx" and immediately remove it so we test a
+     * guaranteed-absent path without removing any unrelated file. */
+    if (!write_unique_update_fixture("test_min_update_missing", path, sizeof(path), "", 0)) {
+        FAIL("could not reserve unique missing-file path");
+        return;
+    }
+    if (remove(path) != 0) {
+        FAIL("could not remove reserved temp path");
+        return;
+    }
     if (eai_min_update_init(&upd) != EAI_OK ||
         eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, path, UPDATE_TEST_ABC_SHA256) != EAI_OK) {
         FAIL("init/prepare for missing file failed");
@@ -989,13 +1030,13 @@ static void test_update_verify_missing_file(void)
 static void test_update_verify_hash_mismatch(void)
 {
     TEST(update_verify_hash_mismatch);
-    const char *path = "test_min_update_mismatch.bin";
+    char path[256] = {0};
     const char *wrong_hash =
         "0000000000000000000000000000000000000000000000000000000000000000";
     const char *fail_msg = NULL;
     eai_min_update_t upd;
 
-    if (!write_test_update_file(path, "abc", 3)) {
+    if (!write_unique_update_fixture("test_min_update_mismatch", path, sizeof(path), "abc", 3)) {
         fail_msg = "could not create temp update fixture";
         goto cleanup;
     }
@@ -1004,10 +1045,12 @@ static void test_update_verify_hash_mismatch(void)
         fail_msg = "init/prepare failed";
         goto cleanup;
     }
+    /* Prove verify() actively clears signature_valid rather than relying on prepare(). */
+    upd.signature_valid = true;
     if (eai_min_update_verify(&upd) != EAI_ERR_PERMISSION ||
         upd.state != EAI_UPDATE_FAILED ||
         upd.signature_valid) {
-        fail_msg = "hash mismatch did not return EAI_ERR_PERMISSION with FAILED state";
+        fail_msg = "hash mismatch did not return EAI_ERR_PERMISSION and clear signature_valid";
         goto cleanup;
     }
     if (strcmp(upd.computed_hash, UPDATE_TEST_ABC_SHA256) != 0) {
@@ -1016,7 +1059,7 @@ static void test_update_verify_hash_mismatch(void)
     }
 
 cleanup:
-    remove(path);
+    if (path[0] != '\0') remove(path);
     if (fail_msg) { FAIL(fail_msg); return; }
     PASS();
 }
@@ -1024,11 +1067,11 @@ cleanup:
 static void test_update_verify_hash_match(void)
 {
     TEST(update_verify_hash_match);
-    const char *path = "test_min_update_match.bin";
+    char path[256] = {0};
     const char *fail_msg = NULL;
     eai_min_update_t upd;
 
-    if (!write_test_update_file(path, "abc", 3)) {
+    if (!write_unique_update_fixture("test_min_update_match", path, sizeof(path), "abc", 3)) {
         fail_msg = "could not create temp update fixture";
         goto cleanup;
     }
@@ -1049,7 +1092,85 @@ static void test_update_verify_hash_match(void)
     }
 
 cleanup:
-    remove(path);
+    if (path[0] != '\0') remove(path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
+static void test_update_verify_reverify_missing_clears_flag(void)
+{
+    TEST(update_verify_reverify_missing_clears_flag);
+    char path[256] = {0};
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_update_reverify_missing", path, sizeof(path),
+                                     "abc", 3)) {
+        fail_msg = "could not create temp update fixture";
+        goto cleanup;
+    }
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, path, UPDATE_TEST_ABC_SHA256) != EAI_OK) {
+        fail_msg = "init/prepare failed";
+        goto cleanup;
+    }
+    if (eai_min_update_verify(&upd) != EAI_OK ||
+        upd.state != EAI_UPDATE_APPLYING ||
+        !upd.signature_valid) {
+        fail_msg = "initial verification did not succeed with signature_valid == true";
+        goto cleanup;
+    }
+    if (remove(path) != 0) {
+        fail_msg = "could not remove temp update fixture before re-verification";
+        goto cleanup;
+    }
+    path[0] = '\0';
+    if (eai_min_update_verify(&upd) != EAI_ERR_NOT_FOUND ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        fail_msg = "re-verify on missing file did not return EAI_ERR_NOT_FOUND and clear signature_valid";
+        goto cleanup;
+    }
+
+cleanup:
+    if (path[0] != '\0') remove(path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
+static void test_update_verify_reverify_empty_hash_clears_flag(void)
+{
+    TEST(update_verify_reverify_empty_hash_clears_flag);
+    char path[256] = {0};
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_update_reverify_empty", path, sizeof(path),
+                                     "abc", 3)) {
+        fail_msg = "could not create temp update fixture";
+        goto cleanup;
+    }
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, path, UPDATE_TEST_ABC_SHA256) != EAI_OK) {
+        fail_msg = "init/prepare failed";
+        goto cleanup;
+    }
+    if (eai_min_update_verify(&upd) != EAI_OK ||
+        upd.state != EAI_UPDATE_APPLYING ||
+        !upd.signature_valid) {
+        fail_msg = "initial verification did not succeed with signature_valid == true";
+        goto cleanup;
+    }
+    upd.expected_hash[0] = '\0';
+    if (eai_min_update_verify(&upd) != EAI_ERR_SIGNATURE ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        fail_msg = "re-verify with empty hash did not return EAI_ERR_SIGNATURE and clear signature_valid";
+        goto cleanup;
+    }
+
+cleanup:
+    if (path[0] != '\0') remove(path);
     if (fail_msg) { FAIL(fail_msg); return; }
     PASS();
 }
@@ -1080,10 +1201,13 @@ int main(void)
 #endif
     test_min_runtime_infer_bounds_and_null_guards();
     test_min_runtime_reload_and_stub_ops_guards();
+    test_update_verify_null();
     test_update_verify_empty_hash();
     test_update_verify_missing_file();
     test_update_verify_hash_mismatch();
     test_update_verify_hash_match();
+    test_update_verify_reverify_missing_clears_flag();
+    test_update_verify_reverify_empty_hash_clears_flag();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
