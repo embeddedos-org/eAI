@@ -6,6 +6,9 @@
 #if defined(EAI_ACCEL_VULKAN)
 
 #include "eai/log.h"
+
+#include <string.h>   /* strncpy() in vulkan_get_info() */
+
 #define LOG_MOD "accel-vulkan"
 
 static eai_status_t vulkan_init(eai_accel_backend_t *b, const eai_kv_t *cfg, int n)
