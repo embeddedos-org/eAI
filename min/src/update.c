@@ -80,6 +80,7 @@ eai_status_t eai_min_update_prepare(eai_min_update_t *upd, eai_update_type_t typ
 
 eai_status_t eai_min_update_verify(eai_min_update_t *upd) {
     if (!upd) return EAI_ERR_INVALID;
+    upd->signature_valid = false;
 
     upd->state = EAI_UPDATE_VERIFYING;
     EAI_LOG_INFO(MOD, "verifying update: %s", upd->pending_path);
