@@ -80,10 +80,14 @@ eai_status_t eai_fw_guard_check_output(eai_fw_guardrails_t *gr, const char *outp
                                         char *reason, size_t reason_size);
 /* Sets autonomy level; rejects invalid eai_autonomy_level_t with EAI_ERR_INVALID. */
 eai_status_t eai_fw_guard_set_autonomy(eai_fw_guardrails_t *gr, eai_autonomy_level_t level);
-/* Configures the rate limiter; requires window_ms > 0. */
+/* Configures the rate limiter; requires window_ms > 0. max_per_window == 0 is
+ * supported as an explicit deny-all mode. */
 eai_status_t eai_fw_guard_set_rate_limit(eai_fw_guardrails_t *gr,
                                           uint32_t max_per_window, uint32_t window_ms);
-/* Returns false if gr is NULL/uninitialized or the rate limit is reached. */
+/* Returns false if gr is NULL/uninitialized or the rate limit is reached.
+ * On a backwards wall-clock step (now < window_start_ts), the window fails
+ * closed and does not reset until time catches up or eai_fw_guard_set_rate_limit()
+ * is called to re-anchor it. */
 bool         eai_fw_guard_check_rate(eai_fw_guardrails_t *gr);
 eai_status_t eai_fw_guard_kill_switch(eai_fw_guardrails_t *gr, bool activate);
 bool         eai_fw_guard_is_operational(const eai_fw_guardrails_t *gr);
