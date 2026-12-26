@@ -17,6 +17,7 @@ typedef SOCKET sock_t;
 #define SOCK_INVALID INVALID_SOCKET
 #define sock_close closesocket
 #elif defined(EAI_HAS_HOST_SOCKETS)
+#include <errno.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
@@ -123,6 +124,18 @@ eai_status_t eai_tool_device_read_sensor_register(eai_tool_registry_t *reg)
 /* ========== http.get ========== */
 
 #ifdef EAI_HAS_HOST_SOCKETS
+#ifdef _WIN32
+static bool sock_last_was_timeout(void)
+{
+    return WSAGetLastError() == WSAETIMEDOUT;
+}
+#else
+static bool sock_last_was_timeout(void)
+{
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+}
+#endif
+
 static eai_status_t tool_http_get_exec(const eai_kv_t *args, int arg_count,
                                         eai_tool_result_t *result)
 {
@@ -223,15 +236,19 @@ static eai_status_t tool_http_get_exec(const eai_kv_t *args, int arg_count,
 
 #ifdef _WIN32
     DWORD tv_ms = (DWORD)timeout;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_ms, sizeof(tv_ms));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv_ms, sizeof(tv_ms));
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_ms, sizeof(tv_ms)) != 0)
+        EAI_LOG_WARN(LOG_MOD, "failed to set SO_RCVTIMEO=%d ms", timeout);
+    if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv_ms, sizeof(tv_ms)) != 0)
+        EAI_LOG_WARN(LOG_MOD, "failed to set SO_SNDTIMEO=%d ms", timeout);
 #else
     struct timeval tv = {
         .tv_sec = timeout / 1000,
         .tv_usec = (timeout % 1000) * 1000,
     };
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0)
+        EAI_LOG_WARN(LOG_MOD, "failed to set SO_RCVTIMEO=%d ms", timeout);
+    if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0)
+        EAI_LOG_WARN(LOG_MOD, "failed to set SO_SNDTIMEO=%d ms", timeout);
 #endif
 
     /* RFC 9110 §7.2: include non-default port in Host header. */
@@ -253,11 +270,13 @@ static eai_status_t tool_http_get_exec(const eai_kv_t *args, int arg_count,
         path, host_hdr);
 
     if (send(sock, request, req_len, 0) < 0) {
+        bool timed_out = sock_last_was_timeout();
         sock_close(sock);
         snprintf(result->data, sizeof(result->data),
-                 "{\"status\":0,\"error\":\"send failed or timed out\"}");
+                 "{\"status\":0,\"error\":\"%s\"}",
+                 timed_out ? "send timed out" : "send failed");
         result->len = strlen(result->data);
-        return EAI_ERR_CONNECT;
+        return timed_out ? EAI_ERR_TIMEOUT : EAI_ERR_CONNECT;
     }
 
     /* Read response */
@@ -269,12 +288,20 @@ static eai_status_t tool_http_get_exec(const eai_kv_t *args, int arg_count,
         if (last_n <= 0) break;
         total += last_n;
     }
+    bool recv_timed_out = (last_n < 0) && sock_last_was_timeout();
     response[total] = '\0';
     sock_close(sock);
 
-    if (total == 0 && last_n < 0) {
+    if (last_n < 0) {
         snprintf(result->data, sizeof(result->data),
-                 "{\"status\":0,\"error\":\"receive failed or timed out\"}");
+                 "{\"status\":0,\"error\":\"%s\"}",
+                 recv_timed_out ? "receive timed out" : "receive failed");
+        result->len = strlen(result->data);
+        return recv_timed_out ? EAI_ERR_TIMEOUT : EAI_ERR_CONNECT;
+    }
+    if (total == 0) {
+        snprintf(result->data, sizeof(result->data),
+                 "{\"status\":0,\"error\":\"empty response\"}");
         result->len = strlen(result->data);
         return EAI_ERR_CONNECT;
     }
@@ -306,7 +333,7 @@ eai_status_t eai_tool_http_get_register(eai_tool_registry_t *reg)
 {
     eai_tool_t tool = {0};
     strncpy(tool.name, "http.get", EAI_TOOL_NAME_MAX - 1);
-    tool.description = "Perform an HTTP GET request";
+    tool.description = "Perform an HTTP GET request (timeout applies to send/recv, not connect/DNS)";
     tool.params[0] = (eai_tool_param_t){"url",     EAI_PARAM_STRING, true};
     tool.params[1] = (eai_tool_param_t){"timeout", EAI_PARAM_INT,    false};
     tool.param_count = 2;

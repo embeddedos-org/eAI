@@ -232,6 +232,22 @@ static void test_builtins_register_errors(void)
         return;
     }
 
+    /* One slot short of full must also fail with EAI_ERR_NOMEM. */
+    eai_tool_registry_init(&reg);
+    for (int i = 0; i < EAI_TOOL_REGISTRY_MAX - 1; i++) {
+        eai_tool_t t = {0};
+        snprintf(t.name, sizeof(t.name), "filler_%d", i);
+        t.exec = mock_exec;
+        if (eai_tool_register(&reg, &t) != EAI_OK) {
+            FAIL("failed to fill registry to capacity - 1");
+            return;
+        }
+    }
+    if (eai_tools_register_builtins(&reg) != EAI_ERR_NOMEM) {
+        FAIL("registry one slot short of full should return EAI_ERR_NOMEM");
+        return;
+    }
+
     /* Full registry must fail with EAI_ERR_NOMEM. */
     eai_tool_registry_init(&reg);
     for (int i = 0; i < EAI_TOOL_REGISTRY_MAX; i++) {
@@ -264,20 +280,23 @@ static void test_builtins_contracts_and_missing_args(void)
         const char *name;
         const char *perm;
         int         required_params;
+        const char *req_names[2];
         const char *partial_key;
         const char *partial_val;
+        const char *partial_key2;
+        const char *partial_val2;
     } builtin_expect_t;
 
     static const builtin_expect_t cases[] = {
-        { "mqtt.publish",       "mqtt:write",       2, "topic", "t/1" },
-        { "device.read_sensor", "sensor:read",      1, "type",  "temp" },
+        { "mqtt.publish",       "mqtt:write",       2, { "topic", "payload" }, "topic",   "t/1",   "payload", "hi" },
+        { "device.read_sensor", "sensor:read",      1, { "sensor_id", NULL },  "type",    "temp",  NULL,      NULL },
 #ifdef EAI_HAS_HOST_SOCKETS
-        { "http.get",           "network:http",     1, "timeout", "1000" },
+        { "http.get",           "network:http",     1, { "url", NULL },        "timeout", "1000",  NULL,      NULL },
 #endif
-        { "preference.set",     "preference:write", 2, "key",   "theme" },
-        { "preference.get",     "preference:read",  1, "other", "x" },
-        { "feedback.record",    "feedback:write",   1, "context", "c" },
-        { "model.status",       "model:read",       0, NULL,    NULL },
+        { "preference.set",     "preference:write", 2, { "key", "value" },     "key",     "theme", "value",   "dark" },
+        { "preference.get",     "preference:read",  1, { "key", NULL },        "other",   "x",     NULL,      NULL },
+        { "feedback.record",    "feedback:write",   1, { "score", NULL },      "context", "c",     NULL,      NULL },
+        { "model.status",       "model:read",       0, { NULL, NULL },         NULL,      NULL,    NULL,      NULL },
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -289,7 +308,14 @@ static void test_builtins_contracts_and_missing_args(void)
         }
         int req_count = 0;
         for (int p = 0; p < t->param_count; p++) {
-            if (t->params[p].required) req_count++;
+            if (t->params[p].required) {
+                if (req_count >= 2 || !cases[i].req_names[req_count] ||
+                    strcmp(t->params[p].name, cases[i].req_names[req_count]) != 0) {
+                    FAIL("builtin required param name mismatch");
+                    return;
+                }
+                req_count++;
+            }
         }
         if (req_count != cases[i].required_params) {
             FAIL("builtin required param count mismatch");
@@ -300,6 +326,14 @@ static void test_builtins_contracts_and_missing_args(void)
             eai_kv_t partial = { .key = cases[i].partial_key, .value = cases[i].partial_val };
             if (eai_tool_exec((eai_tool_t *)t, &partial, 1, &res) != EAI_ERR_INVALID) {
                 FAIL("missing required arg did not return EAI_ERR_INVALID");
+                return;
+            }
+        }
+        if (cases[i].partial_key2) {
+            eai_tool_result_t res = {0};
+            eai_kv_t partial2 = { .key = cases[i].partial_key2, .value = cases[i].partial_val2 };
+            if (eai_tool_exec((eai_tool_t *)t, &partial2, 1, &res) != EAI_ERR_INVALID) {
+                FAIL("second missing required arg combo did not return EAI_ERR_INVALID");
                 return;
             }
         }
@@ -433,7 +467,34 @@ static void test_http_get_loopback(void)
         return;
     }
 
-    /* 4. Silent peer times out cleanly when timeout param is specified. */
+    /* 3b. Loopback 404 response is parsed cleanly. */
+    memset(&mock, 0, sizeof(mock));
+    mock.reply = "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope";
+    mock.listen_fd = eai_test_start_loopback_listener(&port, 200);
+    if (mock.listen_fd == EAI_TEST_SOCK_INVALID) { FAIL("listener 404 failed"); return; }
+    if (eai_test_thread_start(&th, http_mock_server, &mock) != 0) {
+        eai_test_sock_close(mock.listen_fd);
+        FAIL("thread 404 start failed");
+        return;
+    }
+
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/missing", port);
+    url_arg.value = url;
+    memset(&res, 0, sizeof(res));
+    st = eai_tool_exec(http, &url_arg, 1, &res);
+
+    eai_test_stop_set(&mock.stop);
+    eai_test_thread_join(th);
+    eai_test_sock_close(mock.listen_fd);
+
+    if (st != EAI_OK ||
+        !strstr(res.data, "\"status\":404") ||
+        !strstr(res.data, "\"body\":\"nope\"")) {
+        FAIL("loopback 404 response check failed");
+        return;
+    }
+
+    /* 4. Silent peer times out cleanly with EAI_ERR_TIMEOUT when timeout=200. */
     memset(&mock, 0, sizeof(mock));
     mock.hold_silent = true;
     mock.listen_fd = eai_test_start_loopback_listener(&port, 200);
@@ -456,8 +517,8 @@ static void test_http_get_loopback(void)
     eai_test_thread_join(th);
     eai_test_sock_close(mock.listen_fd);
 
-    if (st != EAI_ERR_CONNECT) {
-        FAIL("silent peer did not time out with EAI_ERR_CONNECT");
+    if (st != EAI_ERR_TIMEOUT) {
+        FAIL("silent peer did not time out with EAI_ERR_TIMEOUT");
         return;
     }
 
