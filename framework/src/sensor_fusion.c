@@ -72,8 +72,8 @@ eai_status_t eai_fw_fusion_create_group(eai_fw_sensor_fusion_t *sf, const char *
                                          eai_fusion_algorithm_t algo) {
     if (!fusion_valid_state(sf) || !fusion_name_valid(name) || !fusion_algo_valid(algo))
         return EAI_ERR_INVALID;
-    if (sf->group_count >= EAI_FUSION_MAX_GROUPS) return EAI_ERR_NOMEM;
     if (find_group(sf, name)) return EAI_ERR_INVALID;
+    if (sf->group_count >= EAI_FUSION_MAX_GROUPS) return EAI_ERR_NOMEM;
 
     eai_fusion_group_t *g = &sf->groups[sf->group_count];
     memset(g, 0, sizeof(*g));
@@ -146,7 +146,7 @@ static void check_stale_sources(eai_fusion_group_t *g) {
     for (int i = 0; i < g->source_count; i++) {
         eai_fusion_source_t *s = &g->sources[i];
         if (s->active && s->last_update_ts > 0 && s->stale_timeout_ms > 0) {
-            if ((now - s->last_update_ts) > s->stale_timeout_ms) {
+            if (now >= s->last_update_ts && (now - s->last_update_ts) > s->stale_timeout_ms) {
                 s->status = EAI_FUSION_SRC_STALE;
             }
         }
@@ -271,7 +271,7 @@ eai_status_t eai_fw_fusion_fuse(eai_fw_sensor_fusion_t *sf, const char *group) {
 
 eai_status_t eai_fw_fusion_get(const eai_fw_sensor_fusion_t *sf, const char *group,
                                 float *value, float *confidence) {
-    if (!sf || !group) return EAI_ERR_INVALID;
+    if (!fusion_valid_state(sf) || !group) return EAI_ERR_INVALID;
 
     const eai_fusion_group_t *g = find_group_const(sf, group);
     if (!g) return EAI_ERR_NOT_FOUND;
@@ -283,7 +283,7 @@ eai_status_t eai_fw_fusion_get(const eai_fw_sensor_fusion_t *sf, const char *gro
 
 eai_status_t eai_fw_fusion_set_stale_timeout(eai_fw_sensor_fusion_t *sf, const char *group,
                                               const char *source_name, uint32_t timeout_ms) {
-    if (!sf || !group || !source_name) return EAI_ERR_INVALID;
+    if (!fusion_valid_state(sf) || !group || !source_name) return EAI_ERR_INVALID;
 
     eai_fusion_group_t *g = find_group(sf, group);
     if (!g) return EAI_ERR_NOT_FOUND;

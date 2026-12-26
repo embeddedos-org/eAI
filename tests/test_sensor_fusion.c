@@ -123,10 +123,30 @@ static int test_validation_and_nan_guards(void)
     CHECK(eai_fw_fusion_get(&sf, "k", &val, NULL) == EAI_OK && isfinite(val),
           "fused Kalman estimate remains finite");
 
+    /* Backwards clock step (last_update_ts in the future) must not mark source stale. */
+    sf.groups[0].sources[0].last_update_ts = UINT64_MAX;
+    CHECK(eai_fw_fusion_fuse(&sf, "k") == EAI_OK, "future timestamp not marked stale");
+    CHECK(sf.groups[0].sources[0].status == EAI_FUSION_SRC_OK,
+          "source status stays OK on backwards clock step");
+
+    /* Duplicate group on a full registry must return EAI_ERR_INVALID, not EAI_ERR_NOMEM. */
+    for (int i = 1; i < EAI_FUSION_MAX_GROUPS; i++) {
+        char gname[16];
+        snprintf(gname, sizeof(gname), "g%d", i);
+        CHECK(eai_fw_fusion_create_group(&sf, gname, EAI_FUSION_WEIGHTED_AVG) == EAI_OK,
+              "fill fusion groups");
+    }
+    CHECK(eai_fw_fusion_create_group(&sf, "k", EAI_FUSION_KALMAN) == EAI_ERR_INVALID,
+          "duplicate group on full table returns EAI_ERR_INVALID");
+
     /* Corrupt group_count must fail closed. */
     sf.group_count = -1;
     CHECK(eai_fw_fusion_active_sources(&sf, "k") == 0, "corrupt count returns 0 active");
     CHECK(eai_fw_fusion_fuse(&sf, "k") == EAI_ERR_INVALID, "corrupt count rejected on fuse");
+    CHECK(eai_fw_fusion_get(&sf, "k", &val, NULL) == EAI_ERR_INVALID,
+          "corrupt count rejected on get");
+    CHECK(eai_fw_fusion_set_stale_timeout(&sf, "k", "s1", 1000) == EAI_ERR_INVALID,
+          "corrupt count rejected on set_stale_timeout");
     return 0;
 }
 
