@@ -76,10 +76,8 @@ void eai_fw_rtmgr_shutdown(eai_fw_runtime_manager_t *mgr)
     if (!mgr) return;
     int n = mgr->count;
     if (n < 0 || n > EAI_FW_MAX_RUNTIMES) {
-        int clamped = (n < 0) ? 0 : EAI_FW_MAX_RUNTIMES;
-        EAI_LOG_WARN(LOG_MOD, "corrupted runtime count %d clamped to %d on shutdown",
-                     n, clamped);
-        n = clamped;
+        EAI_LOG_WARN(LOG_MOD, "corrupted runtime count %d on shutdown; skipping slot cleanup", n);
+        n = 0;
     }
     for (int i = 0; i < n; i++) {
         if (mgr->runtimes[i].loaded) {
