@@ -9,6 +9,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <ctype.h>
 #ifdef _WIN32
@@ -80,36 +81,35 @@ static void test_model_find_null_and_missing(void)
     if (eai_model_find(NULL) != NULL) { FAIL("NULL should return NULL"); return; }
     if (eai_model_find("") != NULL) { FAIL("empty string should return NULL"); return; }
     if (eai_model_find("gpt-4") != NULL) { FAIL("unknown model should return NULL"); return; }
+    /* Prefix and longer names must not match. */
+    if (eai_model_find("phi-mini") != NULL) { FAIL("prefix name should return NULL"); return; }
+    if (eai_model_find("phi-mini-q4-extra") != NULL) { FAIL("longer name should return NULL"); return; }
     PASS();
 }
 
 static void test_model_find_by_tier(void)
 {
     TEST(model_find_by_tier);
-    const eai_model_info_t *micro = eai_model_find_by_tier(EAI_MODEL_TIER_MICRO);
-    if (!micro || micro->tier != EAI_MODEL_TIER_MICRO ||
-        strcmp(micro->name, "tinyllama-1.1b-q2k") != 0) {
-        FAIL("wrong MICRO tier model"); return;
-    }
-
-    const eai_model_info_t *tiny = eai_model_find_by_tier(EAI_MODEL_TIER_TINY);
-    if (!tiny || tiny->tier != EAI_MODEL_TIER_TINY) {
-        FAIL("wrong TINY tier model"); return;
-    }
-
-    const eai_model_info_t *small_m = eai_model_find_by_tier(EAI_MODEL_TIER_SMALL);
-    if (!small_m || small_m->tier != EAI_MODEL_TIER_SMALL) {
-        FAIL("wrong SMALL tier model"); return;
-    }
-
-    const eai_model_info_t *med = eai_model_find_by_tier(EAI_MODEL_TIER_MEDIUM);
-    if (!med || med->tier != EAI_MODEL_TIER_MEDIUM) {
-        FAIL("wrong MEDIUM tier model"); return;
-    }
-
-    const eai_model_info_t *large = eai_model_find_by_tier(EAI_MODEL_TIER_LARGE);
-    if (!large || large->tier != EAI_MODEL_TIER_LARGE) {
-        FAIL("wrong LARGE tier model"); return;
+    static const eai_model_tier_t tiers[] = {
+        EAI_MODEL_TIER_MICRO,
+        EAI_MODEL_TIER_TINY,
+        EAI_MODEL_TIER_SMALL,
+        EAI_MODEL_TIER_MEDIUM,
+        EAI_MODEL_TIER_LARGE,
+    };
+    for (size_t t = 0; t < sizeof(tiers) / sizeof(tiers[0]); t++) {
+        const eai_model_info_t *expected_first = NULL;
+        for (int i = 0; i < EAI_MODEL_COUNT; i++) {
+            if (EAI_MODELS[i].tier == tiers[t]) {
+                expected_first = &EAI_MODELS[i];
+                break;
+            }
+        }
+        const eai_model_info_t *got = eai_model_find_by_tier(tiers[t]);
+        if (!got || got != expected_first) {
+            FAIL("find_by_tier did not return the first row of its tier");
+            return;
+        }
     }
 
     if (eai_model_find_by_tier((eai_model_tier_t)99) != NULL) {
@@ -124,6 +124,17 @@ static void test_model_best_fit_boundaries(void)
     const eai_model_info_t *m = eai_model_find_best_fit(8192, 8192);
     if (!m || strcmp(m->name, "llama-3.2-8b-q4") != 0) {
         FAIL("expected llama-3.2-8b-q4 for 8GB/8GB"); return;
+    }
+
+    /* UINT32_MAX budgets select the largest model in the catalog. */
+    const eai_model_info_t *largest = &EAI_MODELS[0];
+    for (int i = 1; i < EAI_MODEL_COUNT; i++) {
+        if (EAI_MODELS[i].param_count_m > largest->param_count_m)
+            largest = &EAI_MODELS[i];
+    }
+    m = eai_model_find_best_fit(UINT32_MAX, UINT32_MAX);
+    if (!m || m != largest) {
+        FAIL("expected largest model for UINT32_MAX budgets"); return;
     }
 
     /* phi-mini-q4 needs 2048 MB RAM and 2300 MB storage (3800M params). */
@@ -144,7 +155,8 @@ static void test_model_best_fit_boundaries(void)
         FAIL("expected tinyllama-1.1b-q2k at 80/60 boundary"); return;
     }
 
-    if (eai_model_find_best_fit(79, 60) != NULL ||
+    if (eai_model_find_best_fit(0, 0) != NULL ||
+        eai_model_find_best_fit(79, 60) != NULL ||
         eai_model_find_best_fit(80, 59) != NULL ||
         eai_model_find_best_fit(10, 10) != NULL) {
         FAIL("expected NULL when below minimum RAM or storage"); return;
