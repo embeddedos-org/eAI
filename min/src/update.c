@@ -282,18 +282,29 @@ eai_status_t eai_min_update_apply(eai_min_update_t *upd, const char *target_path
 
         char copy_buf[4096];
         size_t n;
+        bool write_err = false;
         while ((n = fread(copy_buf, 1, sizeof(copy_buf), src)) > 0) {
             if (fwrite(copy_buf, 1, n, dst) != n) {
-                fclose(src);
-                fclose(dst);
-                remove(tmp_path);
-                EAI_LOG_ERROR(MOD, "write error during update copy");
-                upd->state = EAI_UPDATE_FAILED;
-                return EAI_ERR_IO;
+                write_err = true;
+                break;
             }
         }
-        fclose(src);
-        fclose(dst);
+        bool read_err = !write_err && ferror(src) != 0;
+        bool src_close_err = (fclose(src) != 0);
+        bool dst_close_err = (fclose(dst) != 0);
+        if (write_err || read_err || src_close_err || dst_close_err) {
+            remove(tmp_path);
+            if (write_err) {
+                EAI_LOG_ERROR(MOD, "write error during update copy");
+            } else if (read_err) {
+                EAI_LOG_ERROR(MOD, "read error during update copy");
+            } else {
+                EAI_LOG_ERROR(MOD, "close error during update copy (src=%d dst=%d)",
+                              src_close_err ? 1 : 0, dst_close_err ? 1 : 0);
+            }
+            upd->state = EAI_UPDATE_FAILED;
+            return EAI_ERR_IO;
+        }
 
         /* Rename temp to target (atomic on same filesystem) */
         remove(target_path); /* Remove old file first (required on Windows) */

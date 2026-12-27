@@ -10,6 +10,12 @@
 #include "eai/common.h"
 #include "eai_min/eai_min.h"
 
+#if defined(__unix__) || defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+#include <sys/stat.h>
+#include <unistd.h>
+#define EAI_TEST_MIN_POSIX 1
+#endif
+
 #ifdef __linux__
 #include <signal.h>
 #include <sys/ptrace.h>
@@ -1388,6 +1394,94 @@ cleanup:
     PASS();
 }
 
+#ifdef EAI_TEST_MIN_POSIX
+/* Issue #150 / PR #416: verify the cross-filesystem copy fallback in
+ * eai_min_update_apply() checks ferror(src) instead of installing an empty
+ * temp file over the target. Using a directory as pending_path against an
+ * existing regular target file makes rename() fail into the copy fallback;
+ * on POSIX, fopen(dir, "rb") succeeds and fread() fails with EISDIR. */
+static void test_update_apply_copy_read_error_preserves_target(void)
+{
+    TEST(update_apply_copy_read_error_preserves_target);
+    char dir_path[256] = {0};
+    char target_path[256] = {0};
+    char tmp_path[EAI_UPDATE_PATH_MAX + 8] = {0};
+    const char *target_data = "existing-target";
+    const char *fail_msg = NULL;
+    bool dir_created = false;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_apply_readerr_d", dir_path, sizeof(dir_path), "", 0)) {
+        fail_msg = "could not reserve unique directory path";
+        goto cleanup;
+    }
+    if (remove(dir_path) != 0) {
+        fail_msg = "could not replace reserved file with temporary directory";
+        goto cleanup;
+    }
+    if (mkdir(dir_path, 0700) != 0) {
+        dir_path[0] = '\0';
+        fail_msg = "could not create temporary directory fixture";
+        goto cleanup;
+    }
+    dir_created = true;
+
+    FILE *probe = fopen(dir_path, "rb");
+    if (!probe) {
+        printf("(skipped: fopen on dir refused) ");
+        goto cleanup;
+    }
+    unsigned char byte;
+    size_t pn = fread(&byte, 1, 1, probe);
+    int perr = ferror(probe);
+    fclose(probe);
+    if (pn != 0 || perr == 0) {
+        printf("(skipped: fread on dir did not set ferror) ");
+        goto cleanup;
+    }
+
+    if (!write_unique_update_fixture("test_min_apply_readerr_t", target_path, sizeof(target_path),
+                                     target_data, strlen(target_data))) {
+        fail_msg = "could not create target fixture";
+        goto cleanup;
+    }
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+
+    if (eai_min_update_init(&upd) != EAI_OK) {
+        fail_msg = "init failed";
+        goto cleanup;
+    }
+    strncpy(upd.pending_path, dir_path, EAI_UPDATE_PATH_MAX - 1);
+    upd.pending_path[EAI_UPDATE_PATH_MAX - 1] = '\0';
+    upd.state = EAI_UPDATE_APPLYING;
+    upd.signature_valid = true;
+
+    if (eai_min_update_apply(&upd, target_path) != EAI_ERR_IO ||
+        upd.state != EAI_UPDATE_FAILED) {
+        fail_msg = "copy read error did not return EAI_ERR_IO with FAILED state";
+        goto cleanup;
+    }
+    if (!file_equals_bytes(target_path, target_data, strlen(target_data))) {
+        fail_msg = "target file was modified after copy read error";
+        goto cleanup;
+    }
+    FILE *leftover = fopen(tmp_path, "rb");
+    if (leftover) {
+        fclose(leftover);
+        fail_msg = "temp file was not removed after copy read error";
+        goto cleanup;
+    }
+
+cleanup:
+    if (tmp_path[0] != '\0') remove(tmp_path);
+    if (target_path[0] != '\0') remove(target_path);
+    if (dir_created) rmdir(dir_path);
+    else if (dir_path[0] != '\0') remove(dir_path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+#endif
+
 int main(void)
 {
     printf("=== EAI Min Tests ===\n");
@@ -1425,6 +1519,9 @@ int main(void)
     test_update_apply_rejected_after_failed_verify();
     test_update_apply_rejects_unverified_and_bad_states();
     test_update_verify_and_apply_valid();
+#ifdef EAI_TEST_MIN_POSIX
+    test_update_apply_copy_read_error_preserves_target();
+#endif
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;
