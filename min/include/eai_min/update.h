@@ -52,7 +52,9 @@ eai_status_t eai_min_update_prepare(eai_min_update_t *upd, eai_update_type_t typ
  *
  * Computes a lowercase hex SHA-256 digest of upd->pending_path, stores it in
  * upd->computed_hash (when the file is readable), and compares it to
- * upd->expected_hash with strcmp(). This checks file integrity against a
+ * upd->expected_hash with case-sensitive strcmp(). Expected hashes must use
+ * lowercase hexadecimal; uppercase hex digests are not normalized and fail
+ * with EAI_ERR_PERMISSION. This checks file integrity against a
  * caller-supplied digest only; it does NOT verify a cryptographic signature
  * or prove publisher authenticity. The legacy field name signature_valid
  * reflects digest equality, not asymmetric signature verification.
@@ -65,7 +67,7 @@ eai_status_t eai_min_update_prepare(eai_min_update_t *upd, eai_update_type_t typ
  *   Every non-NULL call resets signature_valid = false before any check, so a
  *   prior successful verification cannot leave signature_valid == true after a
  *   subsequent failure.
- *   EAI_OK             - computed SHA-256 matches expected_hash (exact
+ *   EAI_OK             - computed SHA-256 matches expected_hash (case-sensitive
  *                        lowercase hex); sets signature_valid = true and
  *                        state = EAI_UPDATE_APPLYING.
  *   EAI_ERR_INVALID    - upd is NULL (no state changes).
@@ -77,10 +79,11 @@ eai_status_t eai_min_update_prepare(eai_min_update_t *upd, eai_update_type_t typ
  *                        state = EAI_UPDATE_FAILED. Does not clear
  *                        computed_hash if set by a prior call.
  *   EAI_ERR_PERMISSION - expected_hash is non-empty but does not match the
- *                        computed SHA-256 digest (security refusal
+ *                        computed lowercase SHA-256 digest (including
+ *                        uppercase hex); sets signature_valid = false and
+ *                        state = EAI_UPDATE_FAILED (security refusal
  *                        convention, matching security_lite.h and
- *                        update_manager.c); sets signature_valid = false and
- *                        state = EAI_UPDATE_FAILED.
+ *                        update_manager.c).
  *
  * Example:
  *     eai_min_update_t upd;
@@ -92,6 +95,45 @@ eai_status_t eai_min_update_prepare(eai_min_update_t *upd, eai_update_type_t typ
  *     }
  */
 eai_status_t eai_min_update_verify(eai_min_update_t *upd);
+/* Apply a verified pending update from upd->pending_path to target_path.
+ *
+ * Requires both upd->state == EAI_UPDATE_APPLYING and
+ * upd->signature_valid == true (from a prior eai_min_update_verify() SHA-256
+ * digest match; this does NOT verify a cryptographic signature or prove
+ * publisher authenticity). Guard failures do not modify upd->state or touch
+ * either file. Note: eai_fw_updmgr_apply() in framework/src/update_manager.c
+ * uses EAI_ERR_PERMISSION for unverified applies; EAI-Min uses
+ * EAI_ERR_SIGNATURE to match eai_min_update_verify()'s missing-verification
+ * error code.
+ *
+ * Parameters:
+ *   upd          update context after eai_min_update_verify() returned EAI_OK.
+ *   target_path  destination file path to replace.
+ *
+ * Returns and state changes (issue #150):
+ *   EAI_OK             - update moved/copied into target_path; sets
+ *                        current_path, completed_ts, and
+ *                        state = EAI_UPDATE_DONE.
+ *   EAI_ERR_INVALID    - upd or target_path is NULL, or upd->state is not
+ *                        EAI_UPDATE_APPLYING (including IDLE, DOWNLOADING,
+ *                        DONE, ROLLING_BACK, and VERIFYING/FAILED when
+ *                        signature_valid is true). No state or file changes.
+ *   EAI_ERR_SIGNATURE  - upd->signature_valid is false while upd->state is
+ *                        EAI_UPDATE_APPLYING, EAI_UPDATE_FAILED, or
+ *                        EAI_UPDATE_VERIFYING. No state or file changes.
+ *   EAI_ERR_NOT_FOUND / EAI_ERR_PERMISSION / EAI_ERR_IO -
+ *                        copy/rename fallback failure after guards pass; sets
+ *                        state = EAI_UPDATE_FAILED.
+ *
+ * Example:
+ *     eai_min_update_t upd;
+ *     eai_min_update_init(&upd);
+ *     eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, "update.bin",
+ *         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+ *     if (eai_min_update_verify(&upd) == EAI_OK) {
+ *         eai_min_update_apply(&upd, "active.bin");
+ *     }
+ */
 eai_status_t eai_min_update_apply(eai_min_update_t *upd, const char *target_path);
 eai_status_t eai_min_update_rollback(eai_min_update_t *upd);
 eai_status_t eai_min_update_set_current(eai_min_update_t *upd, const char *path);

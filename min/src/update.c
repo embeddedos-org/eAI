@@ -231,7 +231,15 @@ eai_status_t eai_min_update_verify(eai_min_update_t *upd) {
 
 eai_status_t eai_min_update_apply(eai_min_update_t *upd, const char *target_path) {
     if (!upd || !target_path) return EAI_ERR_INVALID;
-    if (upd->state != EAI_UPDATE_APPLYING && upd->state != EAI_UPDATE_VERIFYING) {
+    if (!upd->signature_valid &&
+        (upd->state == EAI_UPDATE_APPLYING ||
+         upd->state == EAI_UPDATE_FAILED ||
+         upd->state == EAI_UPDATE_VERIFYING)) {
+        EAI_LOG_ERROR(MOD, "cannot apply unverified update (state=%s)",
+                      update_state_str(upd->state));
+        return EAI_ERR_SIGNATURE;
+    }
+    if (upd->state != EAI_UPDATE_APPLYING) {
         EAI_LOG_ERROR(MOD, "cannot apply update in state=%s",
                       update_state_str(upd->state));
         return EAI_ERR_INVALID;
