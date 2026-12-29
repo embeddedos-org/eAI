@@ -1560,7 +1560,121 @@ cleanup:
     if (fail_msg) { FAIL(fail_msg); return; }
     PASS();
 }
+
+/* PR #416 audit fix: verify eai_min_update_verify() returns EAI_ERR_IO on
+ * read errors instead of looping forever on while (!feof(f)). Using a
+ * directory as pending_path triggers ferror() with feof() == 0 on POSIX. */
+static void test_update_verify_read_error_returns_io(void)
+{
+    TEST(update_verify_read_error_returns_io);
+    char dir_path[256] = {0};
+    const char *fail_msg = NULL;
+    const char *skip_msg = NULL;
+    bool dir_created = false;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_verify_readerr_d", dir_path, sizeof(dir_path), "", 0)) {
+        fail_msg = "could not reserve unique directory path";
+        goto cleanup;
+    }
+    if (remove(dir_path) != 0) {
+        fail_msg = "could not replace reserved file with temporary directory";
+        goto cleanup;
+    }
+    if (mkdir(dir_path, 0700) != 0) {
+        dir_path[0] = '\0';
+        fail_msg = "could not create temporary directory fixture";
+        goto cleanup;
+    }
+    dir_created = true;
+
+    FILE *probe = fopen(dir_path, "rb");
+    if (!probe) {
+        skip_msg = "fopen on dir refused";
+        goto cleanup;
+    }
+    unsigned char byte;
+    size_t pn = fread(&byte, 1, 1, probe);
+    int perr = ferror(probe);
+    fclose(probe);
+    if (pn != 0 || perr == 0) {
+        skip_msg = "fread on dir did not set ferror";
+        goto cleanup;
+    }
+
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, dir_path, UPDATE_TEST_ABC_SHA256) != EAI_OK) {
+        fail_msg = "init/prepare failed";
+        goto cleanup;
+    }
+    upd.signature_valid = true;
+
+    if (eai_min_update_verify(&upd) != EAI_ERR_IO ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        fail_msg = "verify read error did not return EAI_ERR_IO with FAILED state and cleared signature_valid";
+        goto cleanup;
+    }
+
+cleanup:
+    if (dir_created) rmdir(dir_path);
+    else if (dir_path[0] != '\0') remove(dir_path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    if (skip_msg) { SKIP(skip_msg); return; }
+    PASS();
+}
 #endif
+
+/* PR #416 audit fix: verify eai_min_update_apply() rejects an overlong
+ * target_path in the copy fallback instead of truncating tmp_path. */
+static void test_update_apply_overlong_target_path_rejected(void)
+{
+    TEST(update_apply_overlong_target_path_rejected);
+    char pending_path[256] = {0};
+    char long_target[EAI_UPDATE_PATH_MAX + 32];
+    const char *pending_data = "new-payload";
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_apply_longt_p", pending_path, sizeof(pending_path),
+                                     pending_data, strlen(pending_data))) {
+        fail_msg = "could not create pending fixture";
+        goto cleanup;
+    }
+
+    /* Build a target path whose ".tmp" companion exceeds EAI_UPDATE_PATH_MAX + 4
+     * and whose parent directory does not exist, so rename() fails into the
+     * copy fallback where tmp_path formatting is checked. */
+    const char *prefix = "nonexistent_dir_for_long_path_test/";
+    size_t plen = strlen(prefix);
+    memcpy(long_target, prefix, plen);
+    memset(long_target + plen, 'a', sizeof(long_target) - 1 - plen);
+    long_target[sizeof(long_target) - 1] = '\0';
+
+    if (eai_min_update_init(&upd) != EAI_OK) {
+        fail_msg = "init failed";
+        goto cleanup;
+    }
+    strncpy(upd.pending_path, pending_path, EAI_UPDATE_PATH_MAX - 1);
+    upd.pending_path[EAI_UPDATE_PATH_MAX - 1] = '\0';
+    upd.state = EAI_UPDATE_APPLYING;
+    upd.signature_valid = true;
+
+    if (eai_min_update_apply(&upd, long_target) != EAI_ERR_INVALID ||
+        upd.state != EAI_UPDATE_FAILED) {
+        fail_msg = "overlong target_path did not return EAI_ERR_INVALID with FAILED state";
+        goto cleanup;
+    }
+    if (!file_equals_bytes(pending_path, pending_data, strlen(pending_data))) {
+        fail_msg = "pending file was modified or removed after overlong target rejection";
+        goto cleanup;
+    }
+
+cleanup:
+    if (pending_path[0] != '\0') remove(pending_path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
 
 int main(void)
 {
@@ -1602,7 +1716,9 @@ int main(void)
 #ifdef EAI_TEST_MIN_POSIX
     test_update_apply_copy_read_error_preserves_target();
     test_update_apply_copy_replace_failure_preserves_target();
+    test_update_verify_read_error_returns_io();
 #endif
+    test_update_apply_overlong_target_path_rejected();
 
     printf("\nResults: %d/%d passed, %d failed, %d skipped\n",
            tests_passed, tests_run, tests_failed, tests_skipped);

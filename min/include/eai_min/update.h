@@ -78,6 +78,10 @@ eai_status_t eai_min_update_prepare(eai_min_update_t *upd, eai_update_type_t typ
  *                        sets signature_valid = false and
  *                        state = EAI_UPDATE_FAILED. Does not clear
  *                        computed_hash if set by a prior call.
+ *   EAI_ERR_IO         - read or close error while hashing upd->pending_path;
+ *                        sets signature_valid = false and
+ *                        state = EAI_UPDATE_FAILED. Does not clear
+ *                        computed_hash if set by a prior call.
  *   EAI_ERR_PERMISSION - expected_hash is non-empty but does not match the
  *                        computed lowercase SHA-256 digest (including
  *                        uppercase hex); sets signature_valid = false and
@@ -121,8 +125,9 @@ eai_status_t eai_min_update_verify(eai_min_update_t *upd);
  *   EAI_ERR_SIGNATURE  - upd->signature_valid is false while upd->state is
  *                        EAI_UPDATE_APPLYING, EAI_UPDATE_FAILED, or
  *                        EAI_UPDATE_VERIFYING. No state or file changes.
- *   EAI_ERR_NOT_FOUND / EAI_ERR_PERMISSION / EAI_ERR_IO -
- *                        copy/rename fallback failure after guards pass; sets
+ *   EAI_ERR_NOT_FOUND / EAI_ERR_PERMISSION / EAI_ERR_IO / EAI_ERR_INVALID -
+ *                        copy/rename fallback failure after guards pass (e.g.,
+ *                        temp path exceeds buffer capacity); sets
  *                        state = EAI_UPDATE_FAILED.
  *
  * Example:

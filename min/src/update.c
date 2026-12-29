@@ -134,8 +134,8 @@ eai_status_t eai_min_update_verify(eai_min_update_t *upd) {
     size_t total_bytes = 0;
     size_t block_pos = 0;
 
-    while (!feof(f)) {
-        size_t n = fread(buf, 1, sizeof(buf), f);
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
         for (size_t i = 0; i < n; i++) {
             block[block_pos++] = buf[i];
             total_bytes++;
@@ -161,7 +161,17 @@ eai_status_t eai_min_update_verify(eai_min_update_t *upd) {
             }
         }
     }
-    fclose(f);
+    if (ferror(f)) {
+        fclose(f);
+        EAI_LOG_ERROR(MOD, "read error while verifying update file: %s", upd->pending_path);
+        upd->state = EAI_UPDATE_FAILED;
+        return EAI_ERR_IO;
+    }
+    if (fclose(f) != 0) {
+        EAI_LOG_ERROR(MOD, "close error while verifying update file: %s", upd->pending_path);
+        upd->state = EAI_UPDATE_FAILED;
+        return EAI_ERR_IO;
+    }
 
     /* Padding */
     block[block_pos++] = 0x80;
@@ -272,8 +282,14 @@ eai_status_t eai_min_update_apply(eai_min_update_t *upd, const char *target_path
             return EAI_ERR_NOT_FOUND;
         }
 
-        char tmp_path[EAI_UPDATE_PATH_MAX];
-        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+        char tmp_path[EAI_UPDATE_PATH_MAX + 4];
+        int tmp_len = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+        if (tmp_len < 0 || (size_t)tmp_len >= sizeof(tmp_path)) {
+            fclose(src);
+            EAI_LOG_ERROR(MOD, "temp path too long for target: %s", target_path);
+            upd->state = EAI_UPDATE_FAILED;
+            return EAI_ERR_INVALID;
+        }
         FILE *dst = fopen(tmp_path, "wb");
         if (!dst) {
             fclose(src);
