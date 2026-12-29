@@ -920,6 +920,82 @@ cleanup:
     PASS();
 }
 
+/* A 2x2 identity layer without bias: the answer is the larger input. */
+static int write_identity_model(const char *path)
+{
+    const uint32_t head[] = {
+        0x4D494145u, 1, 1, 2, 2, 6, 0, 0,   /* magic, version, layers, in, out, params */
+        2, 2, 2, 0                          /* rows, cols, bias count, no activation */
+    };
+    const float params[] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int ok = fwrite(head, sizeof(head), 1, f) == 1 && fwrite(params, sizeof(params), 1, f) == 1;
+    return (fclose(f) == 0 && ok) ? 0 : -1;
+}
+
+/* The dense runtime read only the text of an input, so every sensor reading
+ * got the answer for an all-zero one, with EAI_OK (#424). */
+static void test_min_runtime_binary_input(void)
+{
+    TEST(min_runtime_binary_input);
+    const char *path = "test_min_binary_input.eaim";
+    const char *fail_msg = NULL;
+    const float a[] = { 9.0f, -9.0f }, b[] = { -3.0f, 4.0f };
+    /* An odd address: the caller's buffer need not be aligned for float. */
+    unsigned char raw[sizeof(b) + 1];
+    memcpy(raw + 1, b, sizeof(b));
+
+    eai_model_manifest_t manifest;
+    memset(&manifest, 0, sizeof(manifest));
+    snprintf(manifest.name, sizeof(manifest.name), "identity");
+    eai_min_runtime_t rt;
+    if (write_identity_model(path) != 0 ||
+        eai_min_runtime_create(&rt, EAI_RUNTIME_CUSTOM) != EAI_OK) {
+        remove(path);
+        FAIL("could not set up the identity model"); return;
+    }
+    if (eai_min_runtime_load(&rt, path, &manifest) != EAI_OK || rt.base.ctx == NULL) {
+        fail_msg = "identity model did not load"; goto cleanup;
+    }
+
+    eai_inference_input_t in = { .binary = a, .binary_len = sizeof(a) };
+    static eai_inference_output_t out;
+    if (eai_runtime_infer(&rt.base, &in, &out) != EAI_OK ||
+        strcmp(out.text, "class=0 confidence=9.0000") != 0) {
+        fail_msg = "first reading: wrong answer"; goto cleanup;
+    }
+    in.binary = raw + 1;
+    in.text = "zz";        /* binary input is used instead of text */
+    in.text_len = 2;
+    if (eai_runtime_infer(&rt.base, &in, &out) != EAI_OK ||
+        strcmp(out.text, "class=1 confidence=4.0000") != 0) {
+        fail_msg = "second reading: wrong answer"; goto cleanup;
+    }
+    const size_t bad[] = { 0, 1, sizeof(float), sizeof(a) - 1, sizeof(a) + 1, 3 * sizeof(float) };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        in.binary_len = bad[i];
+        if (eai_runtime_infer(&rt.base, &in, &out) != EAI_ERR_INVALID || out.text_len != 0) {
+            fail_msg = "a wrong input size was accepted"; goto cleanup;
+        }
+    }
+    in.binary = NULL;
+    in.text = "\xFF";
+    in.text_len = 1;
+    if (eai_runtime_infer(&rt.base, &in, &out) != EAI_OK ||
+        strcmp(out.text, "class=0 confidence=1.0000") != 0) {
+        fail_msg = "text input changed"; goto cleanup;
+    }
+
+cleanup:
+    eai_min_runtime_destroy(&rt);
+    remove(path);
+    if (fail_msg) {
+        FAIL(fail_msg); return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Min Tests ===\n");
@@ -946,6 +1022,7 @@ int main(void)
 #endif
     test_min_runtime_infer_bounds_and_null_guards();
     test_min_runtime_reload_and_stub_ops_guards();
+    test_min_runtime_binary_input();
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
     return tests_failed > 0 ? 1 : 0;

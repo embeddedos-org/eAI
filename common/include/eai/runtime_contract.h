@@ -11,6 +11,9 @@
 typedef struct {
     const char *text;
     size_t      text_len;
+    /* Raw input, NULL if there is none. The built-in dense runtime takes one
+     * native float per model input here, uses it instead of text, and returns
+     * EAI_ERR_INVALID for any other binary_len (in bytes). */
     const void *binary;
     size_t      binary_len;
 } eai_inference_input_t;
