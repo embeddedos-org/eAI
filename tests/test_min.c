@@ -295,7 +295,8 @@ static int cloud_exchange(const char *body, eai_status_t *st, eai_inference_outp
     eai_inference_input_t in = {0};
     in.text = "hi";
     in.text_len = 2;
-    memset(out, 0, sizeof(*out));
+    /* Not zeroed: a caller may reuse the struct, so every field must be set. */
+    memset(out, 0x5A, sizeof(*out));
     *st = eai_min_router_infer_cloud(&router, &in, out);
 
     eai_test_thread_join(th);
@@ -358,7 +359,9 @@ static void test_cloud_reply_malformed_falls_back_to_raw_body(void)
         eai_status_t st;
         eai_inference_output_t out;
         if (cloud_exchange(bodies[i], &st, &out) != 0) { FAIL("server setup"); return; }
-        if (st != EAI_OK || strcmp(out.text, bodies[i]) != 0 || out.confidence != 0.5f) {
+        if (st != EAI_OK || strcmp(out.text, bodies[i]) != 0 ||
+            out.text_len != strlen(bodies[i]) || out.confidence != 0.5f ||
+            out.tokens_used != 0) {
             FAIL("malformed content should return the raw body at confidence 0.5");
             return;
         }
@@ -383,7 +386,8 @@ static void test_cloud_reply_truncates_on_an_escape(void)
 
     eai_status_t st;
     if (cloud_exchange(body, &st, &out) != 0) { FAIL("server setup"); return; }
-    if (st != EAI_OK || out.text_len != cap - 2 || strlen(out.text) != cap - 2) {
+    if (st != EAI_OK || out.text_len != cap - 2 || strspn(out.text, "a") != cap - 2 ||
+        out.text[cap - 2] != '\0') {
         FAIL("expected the text cut before the escape that does not fit");
         return;
     }

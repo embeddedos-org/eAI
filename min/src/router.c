@@ -393,6 +393,7 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
     out->text[raw_len] = '\0';
     out->text_len = raw_len;
     out->confidence = 0.5f;
+    out->tokens_used = 0;
 
     return EAI_OK;
 }
