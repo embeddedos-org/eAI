@@ -22,7 +22,8 @@
 #define OPENBCI_HEADER_BYTE  0xA0
 #define OPENBCI_FOOTER_BYTE  0xC0
 #define OPENBCI_NUM_CHANNELS 8
-#define OPENBCI_SCALE_UV     (187.5f / 8388607.0f)  /* 24-bit ADC to uV */
+/* 24-bit ADC count to uV: 4.5 V reference / 24x default gain = 187500 uV full scale */
+#define OPENBCI_SCALE_UV     (187500.0f / 8388607.0f)
 
 typedef struct {
     char     port[64];

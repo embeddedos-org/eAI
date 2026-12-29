@@ -2,10 +2,21 @@
 // Copyright (c) 2026 EoS Project
 // ISO/IEC 25000 | ISO/IEC/IEEE 15288:2023
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE  /* posix_openpt() and friends */
+#endif
+
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "eai/common.h"
 #include "eai_bci/eai_bci.h"
+
+#if defined(EAI_BCI_OPENBCI_ENABLED) && !defined(_WIN32)
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+#endif
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
@@ -224,6 +235,79 @@ static void test_openbci_invalid_params_fail_cleanly(void)
     }
     PASS();
 }
+
+#ifndef _WIN32
+/* Cyton counts are 4.5 V / gain 24 / (2^23 - 1), about 0.02235 uV each. A
+ * pseudo-terminal stands in for the serial port and delivers one packet. */
+static void test_openbci_read_reports_microvolts(void)
+{
+    TEST(openbci_read_reports_microvolts);
+    static const struct { int32_t counts; float uv; } cases[] = {
+        {        0,       0.0f },
+        {    44739,    1000.0f },
+        {   -44739,   -1000.0f },
+        {  8388607,  187500.0f },
+        { -8388607, -187500.0f },
+    };
+    const int num_cases = (int)(sizeof(cases) / sizeof(cases[0]));
+
+    int board = posix_openpt(O_RDWR | O_NOCTTY);
+    const char *port = NULL;
+    if (board >= 0 && grantpt(board) == 0 && unlockpt(board) == 0)
+        port = ptsname(board);
+    if (!port) {
+        if (board >= 0) close(board);
+        FAIL("could not open a pseudo-terminal");
+        return;
+    }
+
+    eai_kv_t params[] = { {"port", port} };
+    eai_bci_device_t dev;
+    if (eai_bci_device_init(&dev, &eai_bci_device_openbci_ops, params, 1) != EAI_OK) {
+        close(board);
+        FAIL("init failed");
+        return;
+    }
+    if (eai_bci_device_start(&dev) != EAI_OK) {
+        eai_bci_device_shutdown(&dev);
+        close(board);
+        FAIL("start failed");
+        return;
+    }
+
+    uint8_t packet[33] = {0};
+    packet[0]  = 0xA0;
+    packet[32] = 0xC0;
+    for (int ch = 0; ch < num_cases; ch++) {
+        uint32_t raw = (uint32_t)cases[ch].counts;
+        packet[2 + ch * 3] = (uint8_t)(raw >> 16);
+        packet[3 + ch * 3] = (uint8_t)(raw >> 8);
+        packet[4 + ch * 3] = (uint8_t)raw;
+    }
+    ssize_t written = write(board, packet, sizeof(packet));
+
+    eai_bci_sample_t sample;
+    int nread = 0;
+    eai_status_t st = eai_bci_device_read(&dev, &sample, 1, &nread);
+    eai_bci_device_shutdown(&dev);
+    close(board);
+
+    if (written != (ssize_t)sizeof(packet)) { FAIL("short write to the port"); return; }
+    if (st != EAI_OK || nread != 1) { FAIL("expected one sample"); return; }
+    for (int ch = 0; ch < num_cases; ch++) {
+        float tolerance = 0.001f * fabsf(cases[ch].uv);
+        if (fabsf(sample.channels[ch] - cases[ch].uv) > tolerance) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "%d counts: expected %.1f uV, got %.4f uV",
+                     (int)cases[ch].counts, (double)cases[ch].uv,
+                     (double)sample.channels[ch]);
+            FAIL(msg);
+            return;
+        }
+    }
+    PASS();
+}
+#endif
 #endif
 
 int main(void)
@@ -239,6 +323,9 @@ int main(void)
 #ifdef EAI_BCI_OPENBCI_ENABLED
     test_openbci_independent_contexts();
     test_openbci_invalid_params_fail_cleanly();
+#ifndef _WIN32
+    test_openbci_read_reports_microvolts();
+#endif
 #endif
 
     printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
