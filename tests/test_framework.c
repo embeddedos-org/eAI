@@ -930,6 +930,48 @@ static void test_updmgr_rollback_and_reentrancy(void)
     PASS();
 }
 
+static void test_updmgr_rollback_restores_version(void)
+{
+    TEST(updmgr_rollback_restores_version);
+    eai_fw_update_manager_t mgr;
+    eai_updmgr_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ab_partition_enabled = true;
+    cfg.require_signature = false;
+
+    eai_fw_updmgr_init(&mgr, &cfg);
+    strncpy(mgr.current_version, "1.0.0", sizeof(mgr.current_version) - 1);
+
+    if (eai_fw_updmgr_check_update(&mgr, "2.0.0", NULL) != EAI_OK ||
+        eai_fw_updmgr_stage(&mgr, "pkg_2.0.0.bin") != EAI_OK ||
+        eai_fw_updmgr_verify(&mgr) != EAI_OK ||
+        eai_fw_updmgr_apply(&mgr) != EAI_OK) {
+        FAIL("check/stage/verify/apply failed");
+        return;
+    }
+    if (strcmp(mgr.current_version, "2.0.0") != 0) {
+        FAIL("apply did not set current_version to 2.0.0");
+        return;
+    }
+
+    if (eai_fw_updmgr_rollback(&mgr) != EAI_OK) {
+        FAIL("rollback failed");
+        return;
+    }
+    if (strcmp(mgr.current_version, "1.0.0") != 0) {
+        FAIL("rollback did not restore current_version to 1.0.0");
+        return;
+    }
+
+    /* check_update with the rolled-back version should detect it as current. */
+    if (eai_fw_updmgr_check_update(&mgr, "2.0.0", NULL) != EAI_OK ||
+        mgr.pending_version[0] == '\0') {
+        FAIL("check_update rejected re-applying 2.0.0 after rollback");
+        return;
+    }
+    PASS();
+}
+
 #ifdef EAI_HAS_HOST_SOCKETS
 typedef struct {
     eai_test_sock_t listen_sock;
@@ -1998,6 +2040,7 @@ int main(void)
     test_updmgr_history_overflow_tracks_drops();
     test_updmgr_retains_rejection_and_requires_staging();
     test_updmgr_rollback_and_reentrancy();
+    test_updmgr_rollback_restores_version();
     test_opcua_refuses_unimplemented_read_and_write();
     test_opcua_rejects_bad_ack_length();
     test_opcua_times_out_on_stalling_peer();

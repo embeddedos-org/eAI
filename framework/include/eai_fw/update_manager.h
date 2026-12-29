@@ -79,6 +79,7 @@ typedef struct {
     char                 pending_version[EAI_UPDMGR_VERSION_MAX];
     char                 pending_hash[EAI_UPDMGR_HASH_MAX];
     char                 current_version[EAI_UPDMGR_VERSION_MAX];
+    char                 previous_version[EAI_UPDMGR_VERSION_MAX];
     uint32_t             consecutive_failures;
     eai_update_history_t history[EAI_UPDMGR_HISTORY_MAX];
     int                  history_count;

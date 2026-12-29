@@ -237,6 +237,7 @@ eai_status_t eai_fw_updmgr_apply(eai_fw_update_manager_t *mgr) {
         mgr->dropped_history++;
     }
 
+    memcpy(mgr->previous_version, mgr->current_version, sizeof(mgr->previous_version));
     strncpy(mgr->current_version, mgr->pending_version, sizeof(mgr->current_version) - 1);
     mgr->current_version[sizeof(mgr->current_version) - 1] = '\0';
     mgr->pending_version[0] = '\0';
@@ -271,8 +272,12 @@ eai_status_t eai_fw_updmgr_rollback(eai_fw_update_manager_t *mgr) {
     mgr->verified = false;
     mgr->verify_generation++;
 
-    EAI_LOG_WARN(MOD, "rolled back to partition %c",
-                 mgr->active_partition == EAI_PARTITION_A ? 'A' : 'B');
+    memcpy(mgr->current_version, mgr->previous_version, sizeof(mgr->current_version));
+    mgr->previous_version[0] = '\0';
+
+    EAI_LOG_WARN(MOD, "rolled back to partition %c (version %s)",
+                 mgr->active_partition == EAI_PARTITION_A ? 'A' : 'B',
+                 mgr->current_version);
     mgr->state = EAI_UPDMGR_DONE;
     return EAI_OK;
 }
