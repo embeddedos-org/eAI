@@ -2,11 +2,19 @@
 // Copyright (c) 2026 EoS Project
 // ISO/IEC 25000 | ISO/IEC/IEEE 15288:2023
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "eai/common.h"
 #include "eai_min/eai_min.h"
+
+#if defined(__unix__) || defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+#include <sys/stat.h>
+#include <unistd.h>
+#define EAI_TEST_MIN_POSIX 1
+#endif
 
 #ifdef __linux__
 #include <signal.h>
@@ -17,10 +25,11 @@
 #include <unistd.h>
 #endif
 
-static int tests_run = 0, tests_passed = 0, tests_failed = 0;
+static int tests_run = 0, tests_passed = 0, tests_failed = 0, tests_skipped = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
 #define PASS() do { tests_passed++; printf("[PASS]\n"); } while(0)
 #define FAIL(msg) do { tests_failed++; printf("[FAIL] %s\n", msg); } while(0)
+#define SKIP(msg) do { tests_skipped++; printf("[SKIP] %s\n", msg); } while(0)
 
 static void test_memory_lite(void)
 {
@@ -920,6 +929,753 @@ cleanup:
     PASS();
 }
 
+/* Issue #150: lock down eai_min_update_verify() return-code contract.
+ * NIST FIPS 180-4 SHA-256("abc"). */
+#define UPDATE_TEST_ABC_SHA256 \
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+#define UPDATE_TEST_ABC_SHA256_UPPER \
+    "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+
+static bool file_equals_bytes(const char *path, const char *expected, size_t len)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char buf[64];
+    bool ok = (len <= sizeof(buf) && fread(buf, 1, len, f) == len &&
+               memcmp(buf, expected, len) == 0 && fgetc(f) == EOF && !ferror(f));
+    fclose(f);
+    return ok;
+}
+
+/* Create a uniquely named test fixture using C11 exclusive-create ("wbx")
+ * so concurrent runs cannot collide and pre-existing files are never
+ * truncated. Matches the convention in test_formats_extended.c and
+ * test_convert.c. On success, out holds the created path that the caller owns
+ * and must remove(); on failure, out[0] is set to '\0'. */
+static bool write_unique_update_fixture(const char *tag, char *out, size_t outsz,
+                                        const char *data, size_t len)
+{
+    static unsigned counter = 0;
+    for (int attempt = 0; attempt < 1000; attempt++) {
+        int n = snprintf(out, outsz, "%s.%llu.%u.tmp", tag,
+                         (unsigned long long)time(NULL), counter++);
+        if (n < 0 || (size_t)n >= outsz) {
+            out[0] = '\0';
+            return false;
+        }
+        FILE *f = fopen(out, "wbx");
+        if (!f) continue;
+        bool ok = (len == 0 || fwrite(data, 1, len, f) == len);
+        if (fclose(f) != 0) ok = false;
+        if (!ok) {
+            remove(out);
+            out[0] = '\0';
+        }
+        return ok;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+static void test_update_verify_null(void)
+{
+    TEST(update_verify_null);
+    if (eai_min_update_verify(NULL) != EAI_ERR_INVALID) {
+        FAIL("verify(NULL) did not return EAI_ERR_INVALID");
+        return;
+    }
+    PASS();
+}
+
+static void test_update_verify_empty_hash(void)
+{
+    TEST(update_verify_empty_hash);
+    eai_min_update_t upd;
+
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, "missing_unused.bin", "") != EAI_OK) {
+        FAIL("init/prepare with empty hash failed");
+        return;
+    }
+    if (eai_min_update_verify(&upd) != EAI_ERR_SIGNATURE ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        FAIL("empty hash did not return EAI_ERR_SIGNATURE with FAILED state");
+        return;
+    }
+
+    if (eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, "missing_unused.bin", NULL) != EAI_OK) {
+        FAIL("prepare with NULL hash failed");
+        return;
+    }
+    if (eai_min_update_verify(&upd) != EAI_ERR_SIGNATURE ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        FAIL("NULL hash did not return EAI_ERR_SIGNATURE with FAILED state");
+        return;
+    }
+    PASS();
+}
+
+static void test_update_verify_missing_file(void)
+{
+    TEST(update_verify_missing_file);
+    char path[256];
+    eai_min_update_t upd;
+
+    /* Reserve a unique path via "wbx" and immediately remove it so we test a
+     * guaranteed-absent path without removing any unrelated file. */
+    if (!write_unique_update_fixture("test_min_update_missing", path, sizeof(path), "", 0)) {
+        FAIL("could not reserve unique missing-file path");
+        return;
+    }
+    if (remove(path) != 0) {
+        FAIL("could not remove reserved temp path");
+        return;
+    }
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, path, UPDATE_TEST_ABC_SHA256) != EAI_OK) {
+        FAIL("init/prepare for missing file failed");
+        return;
+    }
+    if (eai_min_update_verify(&upd) != EAI_ERR_NOT_FOUND ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        FAIL("missing file did not return EAI_ERR_NOT_FOUND with FAILED state");
+        return;
+    }
+    PASS();
+}
+
+static void test_update_verify_hash_mismatch(void)
+{
+    TEST(update_verify_hash_mismatch);
+    char path[256] = {0};
+    const char *wrong_hash =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_update_mismatch", path, sizeof(path), "abc", 3)) {
+        fail_msg = "could not create temp update fixture";
+        goto cleanup;
+    }
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, path, wrong_hash) != EAI_OK) {
+        fail_msg = "init/prepare failed";
+        goto cleanup;
+    }
+    /* Prove verify() actively clears signature_valid rather than relying on prepare(). */
+    upd.signature_valid = true;
+    if (eai_min_update_verify(&upd) != EAI_ERR_PERMISSION ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        fail_msg = "hash mismatch did not return EAI_ERR_PERMISSION and clear signature_valid";
+        goto cleanup;
+    }
+    if (strcmp(upd.computed_hash, UPDATE_TEST_ABC_SHA256) != 0) {
+        fail_msg = "computed SHA-256 did not match expected digest for 'abc'";
+        goto cleanup;
+    }
+
+cleanup:
+    if (path[0] != '\0') remove(path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
+static void test_update_verify_hash_match(void)
+{
+    TEST(update_verify_hash_match);
+    char path[256] = {0};
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_update_match", path, sizeof(path), "abc", 3)) {
+        fail_msg = "could not create temp update fixture";
+        goto cleanup;
+    }
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, path, UPDATE_TEST_ABC_SHA256) != EAI_OK) {
+        fail_msg = "init/prepare failed";
+        goto cleanup;
+    }
+    if (eai_min_update_verify(&upd) != EAI_OK ||
+        upd.state != EAI_UPDATE_APPLYING ||
+        !upd.signature_valid) {
+        fail_msg = "matching hash did not return EAI_OK with APPLYING state";
+        goto cleanup;
+    }
+    if (strcmp(upd.computed_hash, UPDATE_TEST_ABC_SHA256) != 0) {
+        fail_msg = "computed SHA-256 did not match expected digest for 'abc'";
+        goto cleanup;
+    }
+
+cleanup:
+    if (path[0] != '\0') remove(path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
+static void test_update_verify_reverify_missing_clears_flag(void)
+{
+    TEST(update_verify_reverify_missing_clears_flag);
+    char path[256] = {0};
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_update_reverify_missing", path, sizeof(path),
+                                     "abc", 3)) {
+        fail_msg = "could not create temp update fixture";
+        goto cleanup;
+    }
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, path, UPDATE_TEST_ABC_SHA256) != EAI_OK) {
+        fail_msg = "init/prepare failed";
+        goto cleanup;
+    }
+    if (eai_min_update_verify(&upd) != EAI_OK ||
+        upd.state != EAI_UPDATE_APPLYING ||
+        !upd.signature_valid) {
+        fail_msg = "initial verification did not succeed with signature_valid == true";
+        goto cleanup;
+    }
+    if (remove(path) != 0) {
+        fail_msg = "could not remove temp update fixture before re-verification";
+        goto cleanup;
+    }
+    path[0] = '\0';
+    if (eai_min_update_verify(&upd) != EAI_ERR_NOT_FOUND ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        fail_msg = "re-verify on missing file did not return EAI_ERR_NOT_FOUND and clear signature_valid";
+        goto cleanup;
+    }
+
+cleanup:
+    if (path[0] != '\0') remove(path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
+static void test_update_verify_reverify_empty_hash_clears_flag(void)
+{
+    TEST(update_verify_reverify_empty_hash_clears_flag);
+    char path[256] = {0};
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_update_reverify_empty", path, sizeof(path),
+                                     "abc", 3)) {
+        fail_msg = "could not create temp update fixture";
+        goto cleanup;
+    }
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, path, UPDATE_TEST_ABC_SHA256) != EAI_OK) {
+        fail_msg = "init/prepare failed";
+        goto cleanup;
+    }
+    if (eai_min_update_verify(&upd) != EAI_OK ||
+        upd.state != EAI_UPDATE_APPLYING ||
+        !upd.signature_valid) {
+        fail_msg = "initial verification did not succeed with signature_valid == true";
+        goto cleanup;
+    }
+    upd.expected_hash[0] = '\0';
+    if (eai_min_update_verify(&upd) != EAI_ERR_SIGNATURE ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        fail_msg = "re-verify with empty hash did not return EAI_ERR_SIGNATURE and clear signature_valid";
+        goto cleanup;
+    }
+
+cleanup:
+    if (path[0] != '\0') remove(path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
+static void test_update_verify_uppercase_hash_mismatch(void)
+{
+    TEST(update_verify_uppercase_hash_mismatch);
+    char path[256] = {0};
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_update_upper", path, sizeof(path), "abc", 3)) {
+        fail_msg = "could not create temp update fixture";
+        goto cleanup;
+    }
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, path, UPDATE_TEST_ABC_SHA256_UPPER) != EAI_OK) {
+        fail_msg = "init/prepare failed";
+        goto cleanup;
+    }
+    if (eai_min_update_verify(&upd) != EAI_ERR_PERMISSION ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        fail_msg = "uppercase hash did not return EAI_ERR_PERMISSION with FAILED state";
+        goto cleanup;
+    }
+    if (strcmp(upd.computed_hash, UPDATE_TEST_ABC_SHA256) != 0) {
+        fail_msg = "computed SHA-256 did not match lowercase digest for 'abc'";
+        goto cleanup;
+    }
+
+cleanup:
+    if (path[0] != '\0') remove(path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
+static void test_update_apply_rejected_after_failed_verify(void)
+{
+    TEST(update_apply_rejected_after_failed_verify);
+    char pending_path[256] = {0};
+    char target_path[256] = {0};
+    const char *wrong_hash =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    const char *pending_data = "new-payload";
+    const char *target_data = "existing-target";
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_update_pending", pending_path, sizeof(pending_path),
+                                     pending_data, strlen(pending_data)) ||
+        !write_unique_update_fixture("test_min_update_target", target_path, sizeof(target_path),
+                                     target_data, strlen(target_data))) {
+        fail_msg = "could not create temp update fixtures";
+        goto cleanup;
+    }
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, pending_path, wrong_hash) != EAI_OK) {
+        fail_msg = "init/prepare failed";
+        goto cleanup;
+    }
+    if (eai_min_update_verify(&upd) != EAI_ERR_PERMISSION ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        fail_msg = "expected hash mismatch verification failure";
+        goto cleanup;
+    }
+    if (eai_min_update_apply(&upd, target_path) != EAI_ERR_SIGNATURE ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        fail_msg = "apply after failed verify did not return EAI_ERR_SIGNATURE with FAILED state";
+        goto cleanup;
+    }
+    if (!file_equals_bytes(target_path, target_data, strlen(target_data))) {
+        fail_msg = "target file was modified after rejected apply";
+        goto cleanup;
+    }
+    if (!file_equals_bytes(pending_path, pending_data, strlen(pending_data))) {
+        fail_msg = "pending file was missing or modified after rejected apply";
+        goto cleanup;
+    }
+
+cleanup:
+    if (pending_path[0] != '\0') remove(pending_path);
+    if (target_path[0] != '\0') remove(target_path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
+static void test_update_apply_rejects_unverified_and_bad_states(void)
+{
+    TEST(update_apply_rejects_unverified_and_bad_states);
+    char pending_path[256] = {0};
+    char target_path[256] = {0};
+    const char *pending_data = "new-payload";
+    const char *target_data = "existing-target";
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_update_guard_p", pending_path, sizeof(pending_path),
+                                     pending_data, strlen(pending_data)) ||
+        !write_unique_update_fixture("test_min_update_guard_t", target_path, sizeof(target_path),
+                                     target_data, strlen(target_data))) {
+        fail_msg = "could not create temp update fixtures";
+        goto cleanup;
+    }
+
+    /* IDLE and DOWNLOADING remain EAI_ERR_INVALID (unrelated lifecycle states). */
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_apply(&upd, target_path) != EAI_ERR_INVALID ||
+        upd.state != EAI_UPDATE_IDLE) {
+        fail_msg = "apply in IDLE did not return EAI_ERR_INVALID without changing state";
+        goto cleanup;
+    }
+    if (eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, pending_path, UPDATE_TEST_ABC_SHA256) != EAI_OK ||
+        eai_min_update_apply(&upd, target_path) != EAI_ERR_INVALID ||
+        upd.state != EAI_UPDATE_DOWNLOADING) {
+        fail_msg = "apply in DOWNLOADING did not return EAI_ERR_INVALID without changing state";
+        goto cleanup;
+    }
+
+    /* Forged APPLYING state with signature_valid == false must return EAI_ERR_SIGNATURE. */
+    upd.state = EAI_UPDATE_APPLYING;
+    upd.signature_valid = false;
+    if (eai_min_update_apply(&upd, target_path) != EAI_ERR_SIGNATURE ||
+        upd.state != EAI_UPDATE_APPLYING ||
+        upd.signature_valid) {
+        fail_msg = "forged APPLYING without signature_valid did not return EAI_ERR_SIGNATURE";
+        goto cleanup;
+    }
+
+    /* VERIFYING is no longer accepted even if signature_valid is forced true. */
+    upd.state = EAI_UPDATE_VERIFYING;
+    upd.signature_valid = true;
+    if (eai_min_update_apply(&upd, target_path) != EAI_ERR_INVALID ||
+        upd.state != EAI_UPDATE_VERIFYING) {
+        fail_msg = "apply in VERIFYING did not return EAI_ERR_INVALID without changing state";
+        goto cleanup;
+    }
+
+    if (!file_equals_bytes(target_path, target_data, strlen(target_data)) ||
+        !file_equals_bytes(pending_path, pending_data, strlen(pending_data))) {
+        fail_msg = "files were modified after rejected apply calls";
+        goto cleanup;
+    }
+
+cleanup:
+    if (pending_path[0] != '\0') remove(pending_path);
+    if (target_path[0] != '\0') remove(target_path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
+static void test_update_verify_and_apply_valid(void)
+{
+    TEST(update_verify_and_apply_valid);
+    char pending_path[256] = {0};
+    char target_path[256] = {0};
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_apply_pending", pending_path, sizeof(pending_path),
+                                     "abc", 3) ||
+        !write_unique_update_fixture("test_min_apply_target", target_path, sizeof(target_path),
+                                     "old", 3)) {
+        fail_msg = "could not create temp update fixtures";
+        goto cleanup;
+    }
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, pending_path, UPDATE_TEST_ABC_SHA256) != EAI_OK) {
+        fail_msg = "init/prepare failed";
+        goto cleanup;
+    }
+    if (eai_min_update_verify(&upd) != EAI_OK ||
+        upd.state != EAI_UPDATE_APPLYING ||
+        !upd.signature_valid) {
+        fail_msg = "valid verify did not return EAI_OK with APPLYING state and signature_valid == true";
+        goto cleanup;
+    }
+    if (eai_min_update_apply(&upd, target_path) != EAI_OK) {
+        fail_msg = "apply after valid verify did not return EAI_OK";
+        goto cleanup;
+    }
+    if (upd.state != EAI_UPDATE_DONE) {
+        fail_msg = "state was not EAI_UPDATE_DONE after apply";
+        goto cleanup;
+    }
+    if (!file_equals_bytes(target_path, "abc", 3)) {
+        fail_msg = "target file contents did not match 'abc' after apply";
+        goto cleanup;
+    }
+    /* Current implementation leaves signature_valid unchanged (true) after apply(). */
+    if (!upd.signature_valid) {
+        fail_msg = "signature_valid unexpectedly cleared after valid apply";
+        goto cleanup;
+    }
+
+cleanup:
+    if (pending_path[0] != '\0') remove(pending_path);
+    if (target_path[0] != '\0') remove(target_path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
+#ifdef EAI_TEST_MIN_POSIX
+/* Issue #150 / PR #416: verify the cross-filesystem copy fallback in
+ * eai_min_update_apply() checks ferror(src) instead of installing an empty
+ * temp file over the target. Using a directory as pending_path against an
+ * existing regular target file makes rename() fail into the copy fallback;
+ * on POSIX, fopen(dir, "rb") succeeds and fread() fails with EISDIR. */
+static void test_update_apply_copy_read_error_preserves_target(void)
+{
+    TEST(update_apply_copy_read_error_preserves_target);
+    char dir_path[256] = {0};
+    char target_path[256] = {0};
+    char tmp_path[EAI_UPDATE_PATH_MAX + 8] = {0};
+    const char *target_data = "existing-target";
+    const char *fail_msg = NULL;
+    const char *skip_msg = NULL;
+    bool dir_created = false;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_apply_readerr_d", dir_path, sizeof(dir_path), "", 0)) {
+        fail_msg = "could not reserve unique directory path";
+        goto cleanup;
+    }
+    if (remove(dir_path) != 0) {
+        fail_msg = "could not replace reserved file with temporary directory";
+        goto cleanup;
+    }
+    if (mkdir(dir_path, 0700) != 0) {
+        dir_path[0] = '\0';
+        fail_msg = "could not create temporary directory fixture";
+        goto cleanup;
+    }
+    dir_created = true;
+
+    FILE *probe = fopen(dir_path, "rb");
+    if (!probe) {
+        skip_msg = "fopen on dir refused";
+        goto cleanup;
+    }
+    unsigned char byte;
+    size_t pn = fread(&byte, 1, 1, probe);
+    int perr = ferror(probe);
+    fclose(probe);
+    if (pn != 0 || perr == 0) {
+        skip_msg = "fread on dir did not set ferror";
+        goto cleanup;
+    }
+
+    if (!write_unique_update_fixture("test_min_apply_readerr_t", target_path, sizeof(target_path),
+                                     target_data, strlen(target_data))) {
+        fail_msg = "could not create target fixture";
+        goto cleanup;
+    }
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+
+    if (eai_min_update_init(&upd) != EAI_OK) {
+        fail_msg = "init failed";
+        goto cleanup;
+    }
+    strncpy(upd.pending_path, dir_path, EAI_UPDATE_PATH_MAX - 1);
+    upd.pending_path[EAI_UPDATE_PATH_MAX - 1] = '\0';
+    upd.state = EAI_UPDATE_APPLYING;
+    upd.signature_valid = true;
+
+    if (eai_min_update_apply(&upd, target_path) != EAI_ERR_IO ||
+        upd.state != EAI_UPDATE_FAILED) {
+        fail_msg = "copy read error did not return EAI_ERR_IO with FAILED state";
+        goto cleanup;
+    }
+    if (!file_equals_bytes(target_path, target_data, strlen(target_data))) {
+        fail_msg = "target file was modified after copy read error";
+        goto cleanup;
+    }
+    FILE *leftover = fopen(tmp_path, "rb");
+    if (leftover) {
+        fclose(leftover);
+        fail_msg = "temp file was not removed after copy read error";
+        goto cleanup;
+    }
+
+cleanup:
+    if (tmp_path[0] != '\0') remove(tmp_path);
+    if (target_path[0] != '\0') remove(target_path);
+    if (dir_created) rmdir(dir_path);
+    else if (dir_path[0] != '\0') remove(dir_path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    if (skip_msg) { SKIP(skip_msg); return; }
+    PASS();
+}
+
+/* PR #416 review fix: verify the copy fallback does not remove target_path
+ * before rename() succeeds. Using an empty directory as target_path against a
+ * regular pending file makes both the initial rename() and the copy-fallback
+ * rename(tmp_path, target_path) fail on POSIX (EISDIR). If target_path were
+ * removed first, remove(empty_dir) would succeed and rename() would replace
+ * the directory with a regular file. */
+static void test_update_apply_copy_replace_failure_preserves_target(void)
+{
+    TEST(update_apply_copy_replace_failure_preserves_target);
+    char pending_path[256] = {0};
+    char target_path[256] = {0};
+    char tmp_path[EAI_UPDATE_PATH_MAX + 8] = {0};
+    const char *pending_data = "new-payload";
+    const char *fail_msg = NULL;
+    bool target_dir_created = false;
+    eai_min_update_t upd;
+    struct stat st;
+
+    if (!write_unique_update_fixture("test_min_apply_replerr_p", pending_path, sizeof(pending_path),
+                                     pending_data, strlen(pending_data))) {
+        fail_msg = "could not create pending fixture";
+        goto cleanup;
+    }
+    if (!write_unique_update_fixture("test_min_apply_replerr_t", target_path, sizeof(target_path), "", 0)) {
+        fail_msg = "could not reserve unique target directory path";
+        goto cleanup;
+    }
+    if (remove(target_path) != 0) {
+        fail_msg = "could not replace reserved file with temporary target directory";
+        goto cleanup;
+    }
+    if (mkdir(target_path, 0700) != 0) {
+        target_path[0] = '\0';
+        fail_msg = "could not create temporary target directory fixture";
+        goto cleanup;
+    }
+    target_dir_created = true;
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+
+    if (eai_min_update_init(&upd) != EAI_OK) {
+        fail_msg = "init failed";
+        goto cleanup;
+    }
+    strncpy(upd.pending_path, pending_path, EAI_UPDATE_PATH_MAX - 1);
+    upd.pending_path[EAI_UPDATE_PATH_MAX - 1] = '\0';
+    upd.state = EAI_UPDATE_APPLYING;
+    upd.signature_valid = true;
+
+    if (eai_min_update_apply(&upd, target_path) != EAI_ERR_IO ||
+        upd.state != EAI_UPDATE_FAILED) {
+        fail_msg = "copy replace failure did not return EAI_ERR_IO with FAILED state";
+        goto cleanup;
+    }
+    if (stat(target_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        fail_msg = "target directory was removed or replaced after failed replacement";
+        goto cleanup;
+    }
+    if (!file_equals_bytes(pending_path, pending_data, strlen(pending_data))) {
+        fail_msg = "pending file was modified or removed after failed replacement";
+        goto cleanup;
+    }
+    FILE *leftover = fopen(tmp_path, "rb");
+    if (leftover) {
+        fclose(leftover);
+        fail_msg = "temp file was not removed after failed replacement";
+        goto cleanup;
+    }
+
+cleanup:
+    if (tmp_path[0] != '\0') remove(tmp_path);
+    if (pending_path[0] != '\0') remove(pending_path);
+    if (target_dir_created) rmdir(target_path);
+    else if (target_path[0] != '\0') remove(target_path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
+/* PR #416 audit fix: verify eai_min_update_verify() returns EAI_ERR_IO on
+ * read errors instead of looping forever on while (!feof(f)). Using a
+ * directory as pending_path triggers ferror() with feof() == 0 on POSIX. */
+static void test_update_verify_read_error_returns_io(void)
+{
+    TEST(update_verify_read_error_returns_io);
+    char dir_path[256] = {0};
+    const char *fail_msg = NULL;
+    const char *skip_msg = NULL;
+    bool dir_created = false;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_verify_readerr_d", dir_path, sizeof(dir_path), "", 0)) {
+        fail_msg = "could not reserve unique directory path";
+        goto cleanup;
+    }
+    if (remove(dir_path) != 0) {
+        fail_msg = "could not replace reserved file with temporary directory";
+        goto cleanup;
+    }
+    if (mkdir(dir_path, 0700) != 0) {
+        dir_path[0] = '\0';
+        fail_msg = "could not create temporary directory fixture";
+        goto cleanup;
+    }
+    dir_created = true;
+
+    FILE *probe = fopen(dir_path, "rb");
+    if (!probe) {
+        skip_msg = "fopen on dir refused";
+        goto cleanup;
+    }
+    unsigned char byte;
+    size_t pn = fread(&byte, 1, 1, probe);
+    int perr = ferror(probe);
+    fclose(probe);
+    if (pn != 0 || perr == 0) {
+        skip_msg = "fread on dir did not set ferror";
+        goto cleanup;
+    }
+
+    if (eai_min_update_init(&upd) != EAI_OK ||
+        eai_min_update_prepare(&upd, EAI_UPDATE_MODEL, dir_path, UPDATE_TEST_ABC_SHA256) != EAI_OK) {
+        fail_msg = "init/prepare failed";
+        goto cleanup;
+    }
+    upd.signature_valid = true;
+
+    if (eai_min_update_verify(&upd) != EAI_ERR_IO ||
+        upd.state != EAI_UPDATE_FAILED ||
+        upd.signature_valid) {
+        fail_msg = "verify read error did not return EAI_ERR_IO with FAILED state and cleared signature_valid";
+        goto cleanup;
+    }
+
+cleanup:
+    if (dir_created) rmdir(dir_path);
+    else if (dir_path[0] != '\0') remove(dir_path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    if (skip_msg) { SKIP(skip_msg); return; }
+    PASS();
+}
+#endif
+
+/* PR #416 audit fix: verify eai_min_update_apply() rejects an overlong
+ * target_path in the copy fallback instead of truncating tmp_path. */
+static void test_update_apply_overlong_target_path_rejected(void)
+{
+    TEST(update_apply_overlong_target_path_rejected);
+    char pending_path[256] = {0};
+    char long_target[EAI_UPDATE_PATH_MAX + 32];
+    const char *pending_data = "new-payload";
+    const char *fail_msg = NULL;
+    eai_min_update_t upd;
+
+    if (!write_unique_update_fixture("test_min_apply_longt_p", pending_path, sizeof(pending_path),
+                                     pending_data, strlen(pending_data))) {
+        fail_msg = "could not create pending fixture";
+        goto cleanup;
+    }
+
+    /* Build a target path whose ".tmp" companion exceeds EAI_UPDATE_PATH_MAX + 4
+     * and whose parent directory does not exist, so rename() fails into the
+     * copy fallback where tmp_path formatting is checked. */
+    const char *prefix = "nonexistent_dir_for_long_path_test/";
+    size_t plen = strlen(prefix);
+    memcpy(long_target, prefix, plen);
+    memset(long_target + plen, 'a', sizeof(long_target) - 1 - plen);
+    long_target[sizeof(long_target) - 1] = '\0';
+
+    if (eai_min_update_init(&upd) != EAI_OK) {
+        fail_msg = "init failed";
+        goto cleanup;
+    }
+    strncpy(upd.pending_path, pending_path, EAI_UPDATE_PATH_MAX - 1);
+    upd.pending_path[EAI_UPDATE_PATH_MAX - 1] = '\0';
+    upd.state = EAI_UPDATE_APPLYING;
+    upd.signature_valid = true;
+
+    if (eai_min_update_apply(&upd, long_target) != EAI_ERR_INVALID ||
+        upd.state != EAI_UPDATE_FAILED) {
+        fail_msg = "overlong target_path did not return EAI_ERR_INVALID with FAILED state";
+        goto cleanup;
+    }
+    if (!file_equals_bytes(pending_path, pending_data, strlen(pending_data))) {
+        fail_msg = "pending file was modified or removed after overlong target rejection";
+        goto cleanup;
+    }
+
+cleanup:
+    if (pending_path[0] != '\0') remove(pending_path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Min Tests ===\n");
@@ -946,7 +1702,25 @@ int main(void)
 #endif
     test_min_runtime_infer_bounds_and_null_guards();
     test_min_runtime_reload_and_stub_ops_guards();
+    test_update_verify_null();
+    test_update_verify_empty_hash();
+    test_update_verify_missing_file();
+    test_update_verify_hash_mismatch();
+    test_update_verify_hash_match();
+    test_update_verify_reverify_missing_clears_flag();
+    test_update_verify_reverify_empty_hash_clears_flag();
+    test_update_verify_uppercase_hash_mismatch();
+    test_update_apply_rejected_after_failed_verify();
+    test_update_apply_rejects_unverified_and_bad_states();
+    test_update_verify_and_apply_valid();
+#ifdef EAI_TEST_MIN_POSIX
+    test_update_apply_copy_read_error_preserves_target();
+    test_update_apply_copy_replace_failure_preserves_target();
+    test_update_verify_read_error_returns_io();
+#endif
+    test_update_apply_overlong_target_path_rejected();
 
-    printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
+    printf("\nResults: %d/%d passed, %d failed, %d skipped\n",
+           tests_passed, tests_run, tests_failed, tests_skipped);
     return tests_failed > 0 ? 1 : 0;
 }

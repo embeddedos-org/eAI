@@ -9,6 +9,10 @@
 #include <stdio.h>
 #include <time.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #define MOD "update"
 
 static uint64_t upd_now_ms(void) {
@@ -80,6 +84,7 @@ eai_status_t eai_min_update_prepare(eai_min_update_t *upd, eai_update_type_t typ
 
 eai_status_t eai_min_update_verify(eai_min_update_t *upd) {
     if (!upd) return EAI_ERR_INVALID;
+    upd->signature_valid = false;
 
     upd->state = EAI_UPDATE_VERIFYING;
     EAI_LOG_INFO(MOD, "verifying update: %s", upd->pending_path);
@@ -129,8 +134,8 @@ eai_status_t eai_min_update_verify(eai_min_update_t *upd) {
     size_t total_bytes = 0;
     size_t block_pos = 0;
 
-    while (!feof(f)) {
-        size_t n = fread(buf, 1, sizeof(buf), f);
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
         for (size_t i = 0; i < n; i++) {
             block[block_pos++] = buf[i];
             total_bytes++;
@@ -156,7 +161,17 @@ eai_status_t eai_min_update_verify(eai_min_update_t *upd) {
             }
         }
     }
-    fclose(f);
+    if (ferror(f)) {
+        fclose(f);
+        EAI_LOG_ERROR(MOD, "read error while verifying update file: %s", upd->pending_path);
+        upd->state = EAI_UPDATE_FAILED;
+        return EAI_ERR_IO;
+    }
+    if (fclose(f) != 0) {
+        EAI_LOG_ERROR(MOD, "close error while verifying update file: %s", upd->pending_path);
+        upd->state = EAI_UPDATE_FAILED;
+        return EAI_ERR_IO;
+    }
 
     /* Padding */
     block[block_pos++] = 0x80;
@@ -230,13 +245,19 @@ eai_status_t eai_min_update_verify(eai_min_update_t *upd) {
 
 eai_status_t eai_min_update_apply(eai_min_update_t *upd, const char *target_path) {
     if (!upd || !target_path) return EAI_ERR_INVALID;
-    if (upd->state != EAI_UPDATE_APPLYING && upd->state != EAI_UPDATE_VERIFYING) {
+    if (!upd->signature_valid &&
+        (upd->state == EAI_UPDATE_APPLYING ||
+         upd->state == EAI_UPDATE_FAILED ||
+         upd->state == EAI_UPDATE_VERIFYING)) {
+        EAI_LOG_ERROR(MOD, "cannot apply unverified update (state=%s)",
+                      update_state_str(upd->state));
+        return EAI_ERR_SIGNATURE;
+    }
+    if (upd->state != EAI_UPDATE_APPLYING) {
         EAI_LOG_ERROR(MOD, "cannot apply update in state=%s",
                       update_state_str(upd->state));
         return EAI_ERR_INVALID;
     }
-
-    upd->state = EAI_UPDATE_APPLYING;
 
     /* Save current as rollback */
     if (strlen(upd->current_path) > 0) {
@@ -261,8 +282,14 @@ eai_status_t eai_min_update_apply(eai_min_update_t *upd, const char *target_path
             return EAI_ERR_NOT_FOUND;
         }
 
-        char tmp_path[EAI_UPDATE_PATH_MAX];
-        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+        char tmp_path[EAI_UPDATE_PATH_MAX + 4];
+        int tmp_len = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+        if (tmp_len < 0 || (size_t)tmp_len >= sizeof(tmp_path)) {
+            fclose(src);
+            EAI_LOG_ERROR(MOD, "temp path too long for target: %s", target_path);
+            upd->state = EAI_UPDATE_FAILED;
+            return EAI_ERR_INVALID;
+        }
         FILE *dst = fopen(tmp_path, "wb");
         if (!dst) {
             fclose(src);
@@ -273,27 +300,48 @@ eai_status_t eai_min_update_apply(eai_min_update_t *upd, const char *target_path
 
         char copy_buf[4096];
         size_t n;
+        bool write_err = false;
         while ((n = fread(copy_buf, 1, sizeof(copy_buf), src)) > 0) {
             if (fwrite(copy_buf, 1, n, dst) != n) {
-                fclose(src);
-                fclose(dst);
-                remove(tmp_path);
-                EAI_LOG_ERROR(MOD, "write error during update copy");
-                upd->state = EAI_UPDATE_FAILED;
-                return EAI_ERR_IO;
+                write_err = true;
+                break;
             }
         }
-        fclose(src);
-        fclose(dst);
+        bool read_err = !write_err && ferror(src) != 0;
+        bool src_close_err = (fclose(src) != 0);
+        bool dst_close_err = (fclose(dst) != 0);
+        if (write_err || read_err || src_close_err || dst_close_err) {
+            remove(tmp_path);
+            if (write_err) {
+                EAI_LOG_ERROR(MOD, "write error during update copy");
+            } else if (read_err) {
+                EAI_LOG_ERROR(MOD, "read error during update copy");
+            } else {
+                EAI_LOG_ERROR(MOD, "close error during update copy (src=%d dst=%d)",
+                              src_close_err ? 1 : 0, dst_close_err ? 1 : 0);
+            }
+            upd->state = EAI_UPDATE_FAILED;
+            return EAI_ERR_IO;
+        }
 
-        /* Rename temp to target (atomic on same filesystem) */
-        remove(target_path); /* Remove old file first (required on Windows) */
+        /* Replace target without removing it first so a failure preserves it */
+#ifdef _WIN32
+        if (!MoveFileExA(tmp_path, target_path, MOVEFILE_REPLACE_EXISTING)) {
+            DWORD error = GetLastError();
+            remove(tmp_path);
+            EAI_LOG_ERROR(MOD, "MoveFileExA failed: %s -> %s (err=%lu)",
+                          tmp_path, target_path, (unsigned long)error);
+            upd->state = EAI_UPDATE_FAILED;
+            return EAI_ERR_IO;
+        }
+#else
         if (rename(tmp_path, target_path) != 0) {
             remove(tmp_path);
             EAI_LOG_ERROR(MOD, "rename failed: %s -> %s", tmp_path, target_path);
             upd->state = EAI_UPDATE_FAILED;
             return EAI_ERR_IO;
         }
+#endif
 
         EAI_LOG_INFO(MOD, "update applied via copy: %s -> %s",
                      upd->pending_path, target_path);
