@@ -354,6 +354,8 @@ static void test_cloud_reply_malformed_falls_back_to_raw_body(void)
         "{\"content\":\"ends in escape\\",
         "{\"content\":\"bad \\x escape\"}",
         "{\"content\":\"short \\u12\"}",
+        /* Not a string: the next key must not be taken for the answer. */
+        "{\"content\":null,\"refusal\":\"x\"}",
     };
     for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
         eai_status_t st;
@@ -370,26 +372,30 @@ static void test_cloud_reply_malformed_falls_back_to_raw_body(void)
     PASS();
 }
 
-/* A reply longer than out->text is cut, never in the middle of an escape. */
-static void test_cloud_reply_truncates_on_an_escape(void)
+/* A reply longer than out->text is cut, never in the middle of a character,
+ * whether the character is escaped or raw UTF-8. */
+static void test_cloud_reply_truncates_on_a_character(void)
 {
-    TEST(cloud_reply_truncates_on_an_escape);
+    TEST(cloud_reply_truncates_on_a_character);
 #ifdef EAI_HAS_HOST_SOCKETS
     static eai_inference_output_t out;
     static char body[8000];
+    static const char *const tails[] = { "\\u00e9b\"}", "\xC3\xA9" "b\"}" };
     const size_t cap = sizeof(out.text);
-    /* cap - 2 bytes of 'a' leave room for one byte: too few for U+00E9. */
-    size_t n = (size_t)snprintf(body, sizeof(body), "{\"content\":\"");
-    memset(body + n, 'a', cap - 2);
-    n += cap - 2;
-    snprintf(body + n, sizeof(body) - n, "\\u00e9b\"}");
+    for (size_t i = 0; i < sizeof(tails) / sizeof(tails[0]); i++) {
+        /* cap - 2 bytes of 'a' leave room for one byte: too few for U+00E9. */
+        size_t n = (size_t)snprintf(body, sizeof(body), "{\"content\":\"");
+        memset(body + n, 'a', cap - 2);
+        n += cap - 2;
+        snprintf(body + n, sizeof(body) - n, "%s", tails[i]);
 
-    eai_status_t st;
-    if (cloud_exchange(body, &st, &out) != 0) { FAIL("server setup"); return; }
-    if (st != EAI_OK || out.text_len != cap - 2 || strspn(out.text, "a") != cap - 2 ||
-        out.text[cap - 2] != '\0') {
-        FAIL("expected the text cut before the escape that does not fit");
-        return;
+        eai_status_t st;
+        if (cloud_exchange(body, &st, &out) != 0) { FAIL("server setup"); return; }
+        if (st != EAI_OK || out.text_len != cap - 2 || strspn(out.text, "a") != cap - 2 ||
+            out.text[cap - 2] != '\0') {
+            FAIL("expected the text cut before the character that does not fit");
+            return;
+        }
     }
 #endif
     PASS();
@@ -1096,7 +1102,7 @@ int main(void)
     test_cloud_https_not_downgraded();
     test_cloud_reply_is_unescaped();
     test_cloud_reply_malformed_falls_back_to_raw_body();
-    test_cloud_reply_truncates_on_an_escape();
+    test_cloud_reply_truncates_on_a_character();
     test_load_unparseable_model_falls_back();
     test_load_missing_model_falls_back();
     test_load_empty_model_falls_back();

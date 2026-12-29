@@ -148,7 +148,7 @@ static size_t utf8_encode(uint32_t cp, char out[4])
 
 /* Decode the JSON string whose opening quote is just before src, up to its
  * closing quote. Text that does not fit in dst is dropped, without splitting
- * an escaped character. Returns false, with dst unspecified, when the string
+ * a character. Returns false, with dst unspecified, when the string
  * is not terminated or has an invalid escape. */
 static bool json_unescape(const char *src, char *dst, size_t dst_size, size_t *out_len)
 {
@@ -162,6 +162,11 @@ static bool json_unescape(const char *src, char *dst, size_t dst_size, size_t *o
         if (*src == '\0') return false;
         if (*src != '\\') {
             ch[0] = *src++;
+            /* Take a raw UTF-8 sequence as one unit, so it is not split. */
+            if ((unsigned char)ch[0] >= 0xC0) {
+                while (n < sizeof(ch) && ((unsigned char)*src & 0xC0) == 0x80)
+                    ch[n++] = *src++;
+            }
         } else {
             src++;
             switch (*src++) {
@@ -372,8 +377,9 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
     /* Extract "content" from JSON response (minimal parser) */
     const char *content = strstr(body_start, "\"content\":");
     if (content) {
-        content = strchr(content + 10, '"');
-        if (content) {
+        content += 10;
+        content += strspn(content, " \t\r\n");
+        if (*content == '"') {
             content++;
             size_t clen = 0;
             if (json_unescape(content, out->text, sizeof(out->text), &clen)) {
