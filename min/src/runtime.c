@@ -409,6 +409,12 @@ static eai_status_t stub_infer(eai_runtime_t *rt,
         memset(input_vec, 0, sizeof(input_vec));
         if (in->binary) {
             memcpy(input_vec, in->binary, in->binary_len);
+            for (uint32_t i = 0; i < model->input_dim; i++) {
+                if (!isfinite(input_vec[i])) {
+                    EAI_LOG_ERROR(LOG_MOD, "binary input %u is not a finite number", i);
+                    return EAI_ERR_INVALID;
+                }
+            }
         } else if (in->text && in->text_len > 0) {
             for (size_t i = 0; i < in->text_len && i < model->input_dim; i++) {
                 input_vec[i % model->input_dim] += (float)((uint8_t)in->text[i]) / 255.0f;

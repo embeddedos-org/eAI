@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "eai/common.h"
 #include "eai_min/eai_min.h"
 
@@ -977,6 +978,14 @@ static void test_min_runtime_binary_input(void)
         in.binary_len = bad[i];
         if (eai_runtime_infer(&rt.base, &in, &out) != EAI_ERR_INVALID || out.text_len != 0) {
             fail_msg = "a wrong input size was accepted"; goto cleanup;
+        }
+    }
+    const float not_finite[][2] = { { NAN, 5.0f }, { 5.0f, NAN }, { INFINITY, 0.0f }, { 0.0f, -INFINITY } };
+    in.binary_len = sizeof(not_finite[0]);
+    for (size_t i = 0; i < sizeof(not_finite) / sizeof(not_finite[0]); i++) {
+        in.binary = not_finite[i];
+        if (eai_runtime_infer(&rt.base, &in, &out) != EAI_ERR_INVALID || out.text_len != 0) {
+            fail_msg = "a NaN or infinite sample was accepted"; goto cleanup;
         }
     }
     in.binary = NULL;

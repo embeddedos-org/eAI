@@ -272,7 +272,7 @@ eai_runtime_shutdown(&rt);                         // cleanup
 eai_inference_input_t:
   ├── text       (const char *)     — text prompt
   ├── text_len   (size_t)
-  ├── binary     (const void *)     — image/audio data
+  ├── binary     (const void *)     — raw input; the dense runtime takes one float per model input
   └── binary_len (size_t)
 
 eai_inference_output_t:
