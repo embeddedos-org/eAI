@@ -245,8 +245,6 @@ eai_status_t eai_min_update_apply(eai_min_update_t *upd, const char *target_path
         return EAI_ERR_INVALID;
     }
 
-    upd->state = EAI_UPDATE_APPLYING;
-
     /* Save current as rollback */
     if (strlen(upd->current_path) > 0) {
         strncpy(upd->rollback_path, upd->current_path, EAI_UPDATE_PATH_MAX - 1);

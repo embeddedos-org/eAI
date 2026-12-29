@@ -25,10 +25,11 @@
 #include <unistd.h>
 #endif
 
-static int tests_run = 0, tests_passed = 0, tests_failed = 0;
+static int tests_run = 0, tests_passed = 0, tests_failed = 0, tests_skipped = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
 #define PASS() do { tests_passed++; printf("[PASS]\n"); } while(0)
 #define FAIL(msg) do { tests_failed++; printf("[FAIL] %s\n", msg); } while(0)
+#define SKIP(msg) do { tests_skipped++; printf("[SKIP] %s\n", msg); } while(0)
 
 static void test_memory_lite(void)
 {
@@ -1408,6 +1409,7 @@ static void test_update_apply_copy_read_error_preserves_target(void)
     char tmp_path[EAI_UPDATE_PATH_MAX + 8] = {0};
     const char *target_data = "existing-target";
     const char *fail_msg = NULL;
+    const char *skip_msg = NULL;
     bool dir_created = false;
     eai_min_update_t upd;
 
@@ -1428,7 +1430,7 @@ static void test_update_apply_copy_read_error_preserves_target(void)
 
     FILE *probe = fopen(dir_path, "rb");
     if (!probe) {
-        printf("(skipped: fopen on dir refused) ");
+        skip_msg = "fopen on dir refused";
         goto cleanup;
     }
     unsigned char byte;
@@ -1436,7 +1438,7 @@ static void test_update_apply_copy_read_error_preserves_target(void)
     int perr = ferror(probe);
     fclose(probe);
     if (pn != 0 || perr == 0) {
-        printf("(skipped: fread on dir did not set ferror) ");
+        skip_msg = "fread on dir did not set ferror";
         goto cleanup;
     }
 
@@ -1478,6 +1480,7 @@ cleanup:
     if (dir_created) rmdir(dir_path);
     else if (dir_path[0] != '\0') remove(dir_path);
     if (fail_msg) { FAIL(fail_msg); return; }
+    if (skip_msg) { SKIP(skip_msg); return; }
     PASS();
 }
 #endif
@@ -1523,6 +1526,7 @@ int main(void)
     test_update_apply_copy_read_error_preserves_target();
 #endif
 
-    printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
+    printf("\nResults: %d/%d passed, %d failed, %d skipped\n",
+           tests_passed, tests_run, tests_failed, tests_skipped);
     return tests_failed > 0 ? 1 : 0;
 }
