@@ -1483,6 +1483,83 @@ cleanup:
     if (skip_msg) { SKIP(skip_msg); return; }
     PASS();
 }
+
+/* PR #416 review fix: verify the copy fallback does not remove target_path
+ * before rename() succeeds. Using an empty directory as target_path against a
+ * regular pending file makes both the initial rename() and the copy-fallback
+ * rename(tmp_path, target_path) fail on POSIX (EISDIR). If target_path were
+ * removed first, remove(empty_dir) would succeed and rename() would replace
+ * the directory with a regular file. */
+static void test_update_apply_copy_replace_failure_preserves_target(void)
+{
+    TEST(update_apply_copy_replace_failure_preserves_target);
+    char pending_path[256] = {0};
+    char target_path[256] = {0};
+    char tmp_path[EAI_UPDATE_PATH_MAX + 8] = {0};
+    const char *pending_data = "new-payload";
+    const char *fail_msg = NULL;
+    bool target_dir_created = false;
+    eai_min_update_t upd;
+    struct stat st;
+
+    if (!write_unique_update_fixture("test_min_apply_replerr_p", pending_path, sizeof(pending_path),
+                                     pending_data, strlen(pending_data))) {
+        fail_msg = "could not create pending fixture";
+        goto cleanup;
+    }
+    if (!write_unique_update_fixture("test_min_apply_replerr_t", target_path, sizeof(target_path), "", 0)) {
+        fail_msg = "could not reserve unique target directory path";
+        goto cleanup;
+    }
+    if (remove(target_path) != 0) {
+        fail_msg = "could not replace reserved file with temporary target directory";
+        goto cleanup;
+    }
+    if (mkdir(target_path, 0700) != 0) {
+        target_path[0] = '\0';
+        fail_msg = "could not create temporary target directory fixture";
+        goto cleanup;
+    }
+    target_dir_created = true;
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+
+    if (eai_min_update_init(&upd) != EAI_OK) {
+        fail_msg = "init failed";
+        goto cleanup;
+    }
+    strncpy(upd.pending_path, pending_path, EAI_UPDATE_PATH_MAX - 1);
+    upd.pending_path[EAI_UPDATE_PATH_MAX - 1] = '\0';
+    upd.state = EAI_UPDATE_APPLYING;
+    upd.signature_valid = true;
+
+    if (eai_min_update_apply(&upd, target_path) != EAI_ERR_IO ||
+        upd.state != EAI_UPDATE_FAILED) {
+        fail_msg = "copy replace failure did not return EAI_ERR_IO with FAILED state";
+        goto cleanup;
+    }
+    if (stat(target_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        fail_msg = "target directory was removed or replaced after failed replacement";
+        goto cleanup;
+    }
+    if (!file_equals_bytes(pending_path, pending_data, strlen(pending_data))) {
+        fail_msg = "pending file was modified or removed after failed replacement";
+        goto cleanup;
+    }
+    FILE *leftover = fopen(tmp_path, "rb");
+    if (leftover) {
+        fclose(leftover);
+        fail_msg = "temp file was not removed after failed replacement";
+        goto cleanup;
+    }
+
+cleanup:
+    if (tmp_path[0] != '\0') remove(tmp_path);
+    if (pending_path[0] != '\0') remove(pending_path);
+    if (target_dir_created) rmdir(target_path);
+    else if (target_path[0] != '\0') remove(target_path);
+    if (fail_msg) { FAIL(fail_msg); return; }
+    PASS();
+}
 #endif
 
 int main(void)
@@ -1524,6 +1601,7 @@ int main(void)
     test_update_verify_and_apply_valid();
 #ifdef EAI_TEST_MIN_POSIX
     test_update_apply_copy_read_error_preserves_target();
+    test_update_apply_copy_replace_failure_preserves_target();
 #endif
 
     printf("\nResults: %d/%d passed, %d failed, %d skipped\n",

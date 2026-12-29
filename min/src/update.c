@@ -9,6 +9,10 @@
 #include <stdio.h>
 #include <time.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #define MOD "update"
 
 static uint64_t upd_now_ms(void) {
@@ -304,14 +308,24 @@ eai_status_t eai_min_update_apply(eai_min_update_t *upd, const char *target_path
             return EAI_ERR_IO;
         }
 
-        /* Rename temp to target (atomic on same filesystem) */
-        remove(target_path); /* Remove old file first (required on Windows) */
+        /* Replace target without removing it first so a failure preserves it */
+#ifdef _WIN32
+        if (!MoveFileExA(tmp_path, target_path, MOVEFILE_REPLACE_EXISTING)) {
+            DWORD error = GetLastError();
+            remove(tmp_path);
+            EAI_LOG_ERROR(MOD, "MoveFileExA failed: %s -> %s (err=%lu)",
+                          tmp_path, target_path, (unsigned long)error);
+            upd->state = EAI_UPDATE_FAILED;
+            return EAI_ERR_IO;
+        }
+#else
         if (rename(tmp_path, target_path) != 0) {
             remove(tmp_path);
             EAI_LOG_ERROR(MOD, "rename failed: %s -> %s", tmp_path, target_path);
             upd->state = EAI_UPDATE_FAILED;
             return EAI_ERR_IO;
         }
+#endif
 
         EAI_LOG_INFO(MOD, "update applied via copy: %s -> %s",
                      upd->pending_path, target_path);
