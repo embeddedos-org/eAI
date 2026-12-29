@@ -105,8 +105,110 @@ eai_route_target_t eai_min_router_decide(const eai_min_router_t *router,
     return EAI_ROUTE_LOCAL;
 }
 
-/* Parse host and port from endpoint URL */
 #ifdef EAI_HAS_HOST_SOCKETS
+/* Value of the four hex digits at s, or -1. Stops at a NUL. */
+static int json_hex4(const char *s)
+{
+    int v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = s[i];
+        int d;
+        if (c >= '0' && c <= '9')      d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return -1;
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+static size_t utf8_encode(uint32_t cp, char out[4])
+{
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+/* Decode the JSON string whose opening quote is just before src, up to its
+ * closing quote. Text that does not fit in dst is dropped, without splitting
+ * an escaped character. Returns false, with dst unspecified, when the string
+ * is not terminated or has an invalid escape. */
+static bool json_unescape(const char *src, char *dst, size_t dst_size, size_t *out_len)
+{
+    size_t di = 0;
+    bool full = false;
+
+    while (*src != '"') {
+        char ch[4];
+        size_t n = 1;
+
+        if (*src == '\0') return false;
+        if (*src != '\\') {
+            ch[0] = *src++;
+        } else {
+            src++;
+            switch (*src++) {
+            case '"':  ch[0] = '"';  break;
+            case '\\': ch[0] = '\\'; break;
+            case '/':  ch[0] = '/';  break;
+            case 'b':  ch[0] = '\b'; break;
+            case 'f':  ch[0] = '\f'; break;
+            case 'n':  ch[0] = '\n'; break;
+            case 'r':  ch[0] = '\r'; break;
+            case 't':  ch[0] = '\t'; break;
+            case 'u': {
+                int hi = json_hex4(src);
+                if (hi < 0) return false;
+                src += 4;
+                uint32_t cp = (uint32_t)hi;
+                if (cp >= 0xD800 && cp <= 0xDBFF && src[0] == '\\' && src[1] == 'u') {
+                    int lo = json_hex4(src + 2);
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + ((uint32_t)lo - 0xDC00);
+                        src += 6;
+                    }
+                }
+                /* A lone surrogate is not a character, and a NUL would end
+                 * the C string early: use U+FFFD for both. */
+                if (cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+                n = utf8_encode(cp, ch);
+                break;
+            }
+            default:
+                return false;
+            }
+        }
+
+        if (!full && di + n < dst_size) {
+            memcpy(dst + di, ch, n);
+            di += n;
+        } else {
+            full = true;
+        }
+    }
+    dst[di] = '\0';
+    *out_len = di;
+    return true;
+}
+
+/* Parse host and port from endpoint URL */
 static void parse_endpoint(const char *endpoint, char *host, size_t host_size,
                            int *port, char *path, size_t path_size, int *use_https)
 {
@@ -273,12 +375,8 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
         content = strchr(content + 10, '"');
         if (content) {
             content++;
-            const char *end = strchr(content, '"');
-            if (end) {
-                size_t clen = (size_t)(end - content);
-                if (clen >= sizeof(out->text)) clen = sizeof(out->text) - 1;
-                memcpy(out->text, content, clen);
-                out->text[clen] = '\0';
+            size_t clen = 0;
+            if (json_unescape(content, out->text, sizeof(out->text), &clen)) {
                 out->text_len = clen;
                 out->confidence = 0.9f;
                 out->tokens_used = (uint32_t)(clen / 4);

@@ -98,6 +98,9 @@ add_test(NAME eai_api_extended_tests COMMAND eai_test_api_extended)
 
 add_executable(eai_test_min test_min.c)
 target_link_libraries(eai_test_min PRIVATE eai_common eai_min)
+if(UNIX AND NOT ANDROID)
+    target_link_libraries(eai_test_min PRIVATE pthread)
+endif()
 add_test(NAME eai_min_tests COMMAND eai_test_min)
 
 # Framework tests only exist when the framework module is built (the

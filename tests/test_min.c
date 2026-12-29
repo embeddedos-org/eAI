@@ -7,6 +7,7 @@
 #include <string.h>
 #include "eai/common.h"
 #include "eai_min/eai_min.h"
+#include "test_net_util.h"
 
 #ifdef __linux__
 #include <signal.h>
@@ -225,6 +226,165 @@ static void test_cloud_https_not_downgraded(void)
     }
     if (out.text_len != 0) {
         FAIL("refused request must not produce output");
+        return;
+    }
+#endif
+    PASS();
+}
+
+#ifdef EAI_HAS_HOST_SOCKETS
+typedef struct {
+    eai_test_sock_t listen_fd;
+    const char     *reply;
+} cloud_server_t;
+
+/* Accept one request, read all of it, send the canned reply. */
+static EAI_TEST_THREAD_RET_TYPE EAI_TEST_THREAD_CALL cloud_server(void *arg)
+{
+    cloud_server_t *srv = (cloud_server_t *)arg;
+    eai_test_sock_t fd = eai_test_wait_accept(srv->listen_fd, 5000, NULL);
+    if (fd == EAI_TEST_SOCK_INVALID) return EAI_TEST_THREAD_RET;
+
+    /* Closing with unread data would reset the connection and could drop
+     * the reply, so read up to the end of the fixed request body. */
+    char req[8192];
+    size_t len = 0;
+    while (len < sizeof(req) - 1) {
+        int n = recv(fd, req + len, (int)(sizeof(req) - 1 - len), 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+        req[len] = '\0';
+        if (strstr(req, "\"temperature\":0.7}")) break;
+    }
+
+    size_t reply_len = strlen(srv->reply), sent = 0;
+    while (sent < reply_len) {
+        int n = send(fd, srv->reply + sent, (int)(reply_len - sent), 0);
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+    eai_test_sock_close(fd);
+    return EAI_TEST_THREAD_RET;
+}
+
+/* Run one cloud inference against a loopback server whose JSON body is
+ * *body*. Returns -1 if the server could not be started. */
+static int cloud_exchange(const char *body, eai_status_t *st, eai_inference_output_t *out)
+{
+    static char reply[8192];
+    snprintf(reply, sizeof(reply), "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n%s", body);
+
+    int port = 0;
+    cloud_server_t srv;
+    srv.reply = reply;
+    srv.listen_fd = eai_test_start_loopback_listener(&port, 0);
+    if (srv.listen_fd == EAI_TEST_SOCK_INVALID) return -1;
+
+    eai_test_thread_t th;
+    if (eai_test_thread_start(&th, cloud_server, &srv) != 0) {
+        eai_test_sock_close(srv.listen_fd);
+        return -1;
+    }
+
+    char endpoint[64];
+    snprintf(endpoint, sizeof(endpoint), "http://127.0.0.1:%d/v1/chat/completions", port);
+    eai_min_router_t router;
+    eai_min_router_init(&router, EAI_ROUTE_CLOUD);
+    eai_min_router_set_cloud(&router, endpoint, NULL);
+
+    eai_inference_input_t in = {0};
+    in.text = "hi";
+    in.text_len = 2;
+    memset(out, 0, sizeof(*out));
+    *st = eai_min_router_infer_cloud(&router, &in, out);
+
+    eai_test_thread_join(th);
+    eai_test_sock_close(srv.listen_fd);
+    return 0;
+}
+#endif
+
+/* The reply's "content" is a JSON string. It used to be copied raw up to the
+ * first '"', so an escaped quote cut the answer short and every other escape
+ * reached the caller undecoded. */
+static void test_cloud_reply_is_unescaped(void)
+{
+    TEST(cloud_reply_is_unescaped);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static const struct { const char *json; const char *want; } cases[] = {
+        { "plain text",                     "plain text" },
+        { "",                               "" },
+        { "say \\\"hi\\\" now",             "say \"hi\" now" },
+        { "ends in backslash\\\\",          "ends in backslash\\" },
+        { "a\\nb\\tc\\r\\b\\f\\/d",         "a\nb\tc\r\b\f/d" },
+        { "\\u0041 \\u00e9 \\u20AC",        "A \xC3\xA9 \xE2\x82\xAC" },
+        { "\\ud83d\\ude00",                 "\xF0\x9F\x98\x80" },
+        /* Lone surrogates and NUL have no valid C-string form: U+FFFD. */
+        { "x\\ud83dy\\ude00z",              "x\xEF\xBF\xBDy\xEF\xBF\xBDz" },
+        { "a\\u0000b",                      "a\xEF\xBF\xBD" "b" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char body[256];
+        snprintf(body, sizeof(body),
+                 "{\"choices\":[{\"message\":{\"content\": \"%s\"}}],\"id\":\"z\"}",
+                 cases[i].json);
+        eai_status_t st;
+        eai_inference_output_t out;
+        if (cloud_exchange(body, &st, &out) != 0) { FAIL("server setup"); return; }
+        if (st != EAI_OK || strcmp(out.text, cases[i].want) != 0 ||
+            out.text_len != strlen(cases[i].want)) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "case %d: status %d, got '%.200s', want '%s'",
+                     (int)i, (int)st, out.text, cases[i].want);
+            FAIL(msg);
+            return;
+        }
+    }
+#endif
+    PASS();
+}
+
+static void test_cloud_reply_malformed_falls_back_to_raw_body(void)
+{
+    TEST(cloud_reply_malformed_falls_back);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static const char *const bodies[] = {
+        "{\"content\":\"no closing quote",
+        "{\"content\":\"ends in escape\\",
+        "{\"content\":\"bad \\x escape\"}",
+        "{\"content\":\"short \\u12\"}",
+    };
+    for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+        eai_status_t st;
+        eai_inference_output_t out;
+        if (cloud_exchange(bodies[i], &st, &out) != 0) { FAIL("server setup"); return; }
+        if (st != EAI_OK || strcmp(out.text, bodies[i]) != 0 || out.confidence != 0.5f) {
+            FAIL("malformed content should return the raw body at confidence 0.5");
+            return;
+        }
+    }
+#endif
+    PASS();
+}
+
+/* A reply longer than out->text is cut, never in the middle of an escape. */
+static void test_cloud_reply_truncates_on_an_escape(void)
+{
+    TEST(cloud_reply_truncates_on_an_escape);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static eai_inference_output_t out;
+    static char body[8000];
+    const size_t cap = sizeof(out.text);
+    /* cap - 2 bytes of 'a' leave room for one byte: too few for U+00E9. */
+    size_t n = (size_t)snprintf(body, sizeof(body), "{\"content\":\"");
+    memset(body + n, 'a', cap - 2);
+    n += cap - 2;
+    snprintf(body + n, sizeof(body) - n, "\\u00e9b\"}");
+
+    eai_status_t st;
+    if (cloud_exchange(body, &st, &out) != 0) { FAIL("server setup"); return; }
+    if (st != EAI_OK || out.text_len != cap - 2 || strlen(out.text) != cap - 2) {
+        FAIL("expected the text cut before the escape that does not fit");
         return;
     }
 #endif
@@ -930,6 +1090,9 @@ int main(void)
     test_sensor_long_name();
     test_router_mode();
     test_cloud_https_not_downgraded();
+    test_cloud_reply_is_unescaped();
+    test_cloud_reply_malformed_falls_back_to_raw_body();
+    test_cloud_reply_truncates_on_an_escape();
     test_load_unparseable_model_falls_back();
     test_load_missing_model_falls_back();
     test_load_empty_model_falls_back();
