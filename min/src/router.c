@@ -15,15 +15,20 @@
 typedef SOCKET sock_t;
 #define SOCK_INVALID INVALID_SOCKET
 #define sock_close closesocket
+#define sock_timed_out() (WSAGetLastError() == WSAETIMEDOUT)
 #elif defined(EAI_HAS_HOST_SOCKETS)
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <sys/time.h>
+#include <errno.h>
+#include <time.h>
 #include <unistd.h>
 typedef int sock_t;
 #define SOCK_INVALID (-1)
 #define sock_close close
+#define sock_timed_out() (errno == EAGAIN || errno == EWOULDBLOCK)
 #endif
 
 #define LOG_MOD "min-router"
@@ -256,10 +261,39 @@ static void parse_endpoint(const char *endpoint, char *host, size_t host_size,
     }
 }
 
+static uint64_t router_now_ms(void)
+{
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+#endif
+}
+
+/* Limit each blocking send and recv to timeout_ms; 0 means no limit. */
+static bool set_socket_timeout(sock_t sock, uint32_t timeout_ms)
+{
+#ifdef _WIN32
+    DWORD tv = (DWORD)timeout_ms;
+#else
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+#endif
+    return setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv)) == 0 &&
+           setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv)) == 0;
+}
+
 eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
                                          const eai_inference_input_t *in,
                                          eai_inference_output_t *out)
 {
+    if (!out) return EAI_ERR_INVALID;
+    /* The caller may reuse the struct: leave no field from an earlier call. */
+    memset(out, 0, sizeof(*out));
+
     if (!router || !router->cloud_available) return EAI_ERR_CONNECT;
 
     EAI_LOG_INFO(LOG_MOD, "cloud inference: endpoint=%s, input_len=%zu",
@@ -286,6 +320,8 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
 
+    uint64_t start_ms = router_now_ms();
+
     /* Resolve and connect */
     struct addrinfo hints, *res;
     memset(&hints, 0, sizeof(hints));
@@ -302,6 +338,13 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
 
     sock_t sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (sock == SOCK_INVALID) {
+        freeaddrinfo(res);
+        return EAI_ERR_CONNECT;
+    }
+
+    if (!set_socket_timeout(sock, router->timeout_ms)) {
+        EAI_LOG_ERROR(LOG_MOD, "cannot set the socket timeout");
+        sock_close(sock);
         freeaddrinfo(res);
         return EAI_ERR_CONNECT;
     }
@@ -348,8 +391,9 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
     while (sent < (size_t)req_len) {
         int n = send(sock, request + sent, req_len - (int)sent, 0);
         if (n <= 0) {
+            eai_status_t st = (n < 0 && sock_timed_out()) ? EAI_ERR_TIMEOUT : EAI_ERR_CONNECT;
             sock_close(sock);
-            return EAI_ERR_CONNECT;
+            return st;
         }
         sent += (size_t)n;
     }
@@ -357,16 +401,26 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
     /* Read response */
     char response[8192];
     int total = 0;
+    bool timed_out = false;
     while (total < (int)sizeof(response) - 1) {
         int n = recv(sock, response + total, (int)(sizeof(response) - 1 - total), 0);
-        if (n <= 0) break;
+        if (n <= 0) {
+            timed_out = n < 0 && sock_timed_out();
+            break;
+        }
         total += n;
     }
     response[total] = '\0';
     sock_close(sock);
+    out->latency_ms = (uint32_t)(router_now_ms() - start_ms);
 
     /* Parse HTTP response: find body after \r\n\r\n */
     const char *body_start = strstr(response, "\r\n\r\n");
+    if (!body_start && timed_out) {
+        EAI_LOG_ERROR(LOG_MOD, "no response from %s:%d within %u ms",
+                      host, port, (unsigned)router->timeout_ms);
+        return EAI_ERR_TIMEOUT;
+    }
     if (!body_start) {
         strncpy(out->text, "[cloud] malformed HTTP response", sizeof(out->text) - 1);
         out->text_len = strlen(out->text);
@@ -394,12 +448,16 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
 
     /* Fallback: return raw body */
     size_t raw_len = strlen(body_start);
-    if (raw_len >= sizeof(out->text)) raw_len = sizeof(out->text) - 1;
+    if (raw_len >= sizeof(out->text)) {
+        raw_len = sizeof(out->text) - 1;
+        /* Back up to the start of a UTF-8 character the limit would split. */
+        for (int i = 0; i < 3 && ((unsigned char)body_start[raw_len] & 0xC0) == 0x80; i++)
+            raw_len--;
+    }
     memcpy(out->text, body_start, raw_len);
     out->text[raw_len] = '\0';
     out->text_len = raw_len;
     out->confidence = 0.5f;
-    out->tokens_used = 0;
 
     return EAI_OK;
 }
