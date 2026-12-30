@@ -394,6 +394,11 @@ static eai_status_t stub_infer(eai_runtime_t *rt,
 
         /* Samples of the wrong size are refused before anything is computed:
          * a zero-filled or cut input gives an answer that looks real. */
+        if (!in->binary && in->binary_len != 0) {
+            EAI_LOG_ERROR(LOG_MOD, "binary input has a length of %zu bytes and no data",
+                          in->binary_len);
+            return EAI_ERR_INVALID;
+        }
         if (in->binary && in->binary_len != model->input_dim * sizeof(float)) {
             EAI_LOG_ERROR(LOG_MOD, "binary input is %zu bytes, the model takes %u floats",
                           in->binary_len, model->input_dim);
@@ -449,7 +454,7 @@ static eai_status_t stub_infer(eai_runtime_t *rt,
             out->text_len = (size_t)n < max_text ? (size_t)n : max_text;
         }
         out->confidence = best_val;
-        out->tokens_used = (uint32_t)in->text_len;
+        out->tokens_used = in->binary ? model->input_dim : (uint32_t)in->text_len;
         out->latency_ms = 1;
 
         return EAI_OK;

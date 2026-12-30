@@ -967,9 +967,9 @@ static void test_min_runtime_binary_input(void)
         fail_msg = "first reading: wrong answer"; goto cleanup;
     }
     in.binary = raw + 1;
-    in.text = "zz";        /* binary input is used instead of text */
-    in.text_len = 2;
-    if (eai_runtime_infer(&rt.base, &in, &out) != EAI_OK ||
+    in.text = "zzz";       /* binary input is used instead of text */
+    in.text_len = 3;       /* tokens_used counts the two samples, not this */
+    if (eai_runtime_infer(&rt.base, &in, &out) != EAI_OK || out.tokens_used != 2 ||
         strcmp(out.text, "class=1 confidence=4.0000") != 0) {
         fail_msg = "second reading: wrong answer"; goto cleanup;
     }
@@ -988,10 +988,14 @@ static void test_min_runtime_binary_input(void)
             fail_msg = "a NaN or infinite sample was accepted"; goto cleanup;
         }
     }
-    in.binary = NULL;
+    in.binary = NULL;      /* a length without data; the text must not answer for it */
+    if (eai_runtime_infer(&rt.base, &in, &out) != EAI_ERR_INVALID || out.text_len != 0) {
+        fail_msg = "a length without data was accepted"; goto cleanup;
+    }
+    in.binary_len = 0;
     in.text = "\xFF";
     in.text_len = 1;
-    if (eai_runtime_infer(&rt.base, &in, &out) != EAI_OK ||
+    if (eai_runtime_infer(&rt.base, &in, &out) != EAI_OK || out.tokens_used != 1 ||
         strcmp(out.text, "class=0 confidence=1.0000") != 0) {
         fail_msg = "text input changed"; goto cleanup;
     }
