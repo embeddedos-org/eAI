@@ -11,6 +11,10 @@
 eai_status_t eai_platform_init(eai_platform_t *plat, const eai_platform_ops_t *ops)
 {
     if (!plat || !ops) return EAI_ERR_INVALID;
+    /* ops->init is dereferenced unconditionally below. Reject a vtable that
+     * does not supply it, the way eai_platform_init_hal() guards core->init,
+     * so an incomplete adapter reports an error instead of crashing. */
+    if (!ops->init) return EAI_ERR_INVALID;
     memset(plat, 0, sizeof(*plat));
     plat->ops = ops;
     plat->hal = NULL;
