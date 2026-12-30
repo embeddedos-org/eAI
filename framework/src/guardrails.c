@@ -89,15 +89,47 @@ eai_status_t eai_fw_guard_init(eai_fw_guardrails_t *gr) {
     return EAI_OK;
 }
 
+static bool guard_valid_state(const eai_fw_guardrails_t *gr) {
+    return gr && gr->initialized &&
+           gr->rule_count >= 0 && gr->rule_count <= EAI_GUARD_MAX_RULES;
+}
+
+static bool guard_cat_valid(eai_guard_category_t cat) {
+    return cat == EAI_GUARD_CAT_HARMFUL ||
+           cat == EAI_GUARD_CAT_UNSAFE_ACTION ||
+           cat == EAI_GUARD_CAT_OUT_OF_SCOPE ||
+           cat == EAI_GUARD_CAT_PII_LEAK ||
+           cat == EAI_GUARD_CAT_INJECTION ||
+           cat == EAI_GUARD_CAT_EXCESSIVE_RESOURCE ||
+           cat == EAI_GUARD_CAT_CUSTOM;
+}
+
+static bool guard_action_valid(eai_guard_action_t action) {
+    return action == EAI_GUARD_BLOCK ||
+           action == EAI_GUARD_WARN ||
+           action == EAI_GUARD_LOG ||
+           action == EAI_GUARD_ALLOW;
+}
+
+static bool guard_autonomy_valid(eai_autonomy_level_t level) {
+    return level == EAI_AUTONOMY_FULL_AUTO ||
+           level == EAI_AUTONOMY_SUPERVISED ||
+           level == EAI_AUTONOMY_MANUAL_ONLY;
+}
+
 eai_status_t eai_fw_guard_add_rule(eai_fw_guardrails_t *gr, const char *pattern,
                                     eai_guard_category_t cat, eai_guard_action_t action,
                                     bool input, bool output) {
-    if (!gr || !pattern) return EAI_ERR_INVALID;
+    if (!guard_valid_state(gr) || !pattern || pattern[0] == '\0' ||
+        strlen(pattern) >= EAI_GUARD_PATTERN_MAX ||
+        !guard_cat_valid(cat) || !guard_action_valid(action))
+        return EAI_ERR_INVALID;
     if (gr->rule_count >= EAI_GUARD_MAX_RULES) return EAI_ERR_NOMEM;
 
     eai_guard_rule_t *r = &gr->rules[gr->rule_count];
     memset(r, 0, sizeof(*r));
     strncpy(r->pattern, pattern, EAI_GUARD_PATTERN_MAX - 1);
+    r->pattern[EAI_GUARD_PATTERN_MAX - 1] = '\0';
     r->category = cat;
     r->action = action;
     r->applies_to_input = input;
@@ -110,7 +142,7 @@ eai_status_t eai_fw_guard_add_rule(eai_fw_guardrails_t *gr, const char *pattern,
 
 static eai_status_t check_text(eai_fw_guardrails_t *gr, const char *text,
                                 bool is_input, char *reason, size_t reason_size) {
-    if (!gr || !text) return EAI_ERR_INVALID;
+    if (!guard_valid_state(gr) || !text) return EAI_ERR_INVALID;
 
     if (gr->kill_switch) {
         if (reason) snprintf(reason, reason_size, "kill switch active");
@@ -176,7 +208,7 @@ eai_status_t eai_fw_guard_check_output(eai_fw_guardrails_t *gr, const char *outp
 }
 
 eai_status_t eai_fw_guard_set_autonomy(eai_fw_guardrails_t *gr, eai_autonomy_level_t level) {
-    if (!gr) return EAI_ERR_INVALID;
+    if (!guard_valid_state(gr) || !guard_autonomy_valid(level)) return EAI_ERR_INVALID;
     gr->autonomy = level;
 
     const char *level_str;
@@ -192,7 +224,7 @@ eai_status_t eai_fw_guard_set_autonomy(eai_fw_guardrails_t *gr, eai_autonomy_lev
 
 eai_status_t eai_fw_guard_set_rate_limit(eai_fw_guardrails_t *gr,
                                           uint32_t max_per_window, uint32_t window_ms) {
-    if (!gr) return EAI_ERR_INVALID;
+    if (!guard_valid_state(gr) || window_ms == 0) return EAI_ERR_INVALID;
     gr->rate_limiter.max_per_window = max_per_window;
     gr->rate_limiter.window_ms = window_ms;
     gr->rate_limiter.current_count = 0;
@@ -201,12 +233,12 @@ eai_status_t eai_fw_guard_set_rate_limit(eai_fw_guardrails_t *gr,
 }
 
 bool eai_fw_guard_check_rate(eai_fw_guardrails_t *gr) {
-    if (!gr) return false;
+    if (!guard_valid_state(gr)) return false;
 
     uint64_t now = guard_now_ms();
     eai_rate_limiter_t *rl = &gr->rate_limiter;
 
-    if ((now - rl->window_start_ts) > rl->window_ms) {
+    if (now >= rl->window_start_ts && (now - rl->window_start_ts) > rl->window_ms) {
         rl->window_start_ts = now;
         rl->current_count = 0;
     }
