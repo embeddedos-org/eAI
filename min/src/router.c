@@ -4,6 +4,7 @@
 
 #include "eai_min/router.h"
 #include "eai/log.h"
+#include <ctype.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -286,6 +287,24 @@ static bool set_socket_timeout(sock_t sock, uint32_t timeout_ms)
            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv)) == 0;
 }
 
+/* True if the response has a Content-Length and that much of the body arrived.
+ * A server may keep the connection open after a complete reply. */
+static bool body_complete(const char *response, const char *body, size_t body_len)
+{
+    static const char name[] = "content-length:";
+    const char *p = response;
+    while ((p = strstr(p, "\r\n")) != NULL && p + 2 < body) {
+        p += 2;
+        size_t i = 0;
+        while (name[i] && tolower((unsigned char)p[i]) == name[i]) i++;
+        if (name[i]) continue;
+        p += i;
+        p += strspn(p, " \t");
+        return isdigit((unsigned char)*p) && strtoul(p, NULL, 10) <= body_len;
+    }
+    return false;
+}
+
 eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
                                          const eai_inference_input_t *in,
                                          eai_inference_output_t *out)
@@ -431,9 +450,11 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
     /* Extract "content" from JSON response (minimal parser) */
     const char *content = body_start;
     while ((content = strstr(content, "\"content\"")) != NULL) {
+        /* An escaped quote is part of another string, not the start of one. */
+        bool escaped_quote = content > body_start && content[-1] == '\\';
         content += 9;
         content += strspn(content, " \t\r\n");
-        if (*content == ':') break; /* the key, not a value */
+        if (*content == ':' && !escaped_quote) break; /* the key, not a value */
     }
     if (content) {
         content++;
@@ -451,7 +472,8 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
         }
     }
 
-    if (timed_out) {
+    if (timed_out && !body_complete(response, body_start,
+                                    (size_t)total - (size_t)(body_start - response))) {
         /* The rest of the body is missing: do not pass a part of it on. */
         EAI_LOG_ERROR(LOG_MOD, "response from %s:%d stopped for %u ms",
                       host, port, (unsigned)router->timeout_ms);

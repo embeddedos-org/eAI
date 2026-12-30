@@ -385,6 +385,7 @@ static void test_cloud_reply_finds_the_content_key(void)
         "{\"content\" : \"a\\nb\"}",
         "{\"content\"\r\n\t:\r\n\t\"a\\nb\"}",
         "{\"type\":\"content\",\"content\":\"a\\nb\"}",
+        "{\"\\\"content\" : \"wrong\",\"content\":\"a\\nb\"}",
     };
     for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
         eai_status_t st;
@@ -525,29 +526,37 @@ static void test_cloud_silent_server_times_out(void)
 }
 
 /* A reply that stops arriving is a timeout, not a short answer. One whose
- * content arrived whole is an answer, even if the server keeps the connection
- * open. */
+ * content or whole body arrived is an answer, even if the server keeps the
+ * connection open. */
 static void test_cloud_interrupted_reply_times_out(void)
 {
     TEST(cloud_interrupted_reply_times_out);
 #ifdef EAI_HAS_HOST_SOCKETS
-    static const struct { const char *body; eai_status_t want; const char *text; } cases[] = {
-        { "",                          EAI_ERR_TIMEOUT, "" },
-        { "{\"choi",                   EAI_ERR_TIMEOUT, "" },
-        { "{\"content\":\"",           EAI_ERR_TIMEOUT, "" },
-        { "{\"content\":\"half an an", EAI_ERR_TIMEOUT, "" },
-        { "{\"content\":\"whole\"}",   EAI_OK,          "whole" },
+    static const struct {
+        const char *header; const char *body; eai_status_t want; const char *text;
+    } cases[] = {
+        { "", "",                          EAI_ERR_TIMEOUT, "" },
+        { "", "{\"choi",                   EAI_ERR_TIMEOUT, "" },
+        { "", "{\"content\":\"",           EAI_ERR_TIMEOUT, "" },
+        { "", "{\"content\":\"half an an", EAI_ERR_TIMEOUT, "" },
+        { "", "{\"content\":\"whole\"}",   EAI_OK,          "whole" },
+        { "Content-Length: 16\r\n", "{\"content\":null}", EAI_OK,          "{\"content\":null}" },
+        { "content-length:16\r\n",  "{\"content\":null}", EAI_OK,          "{\"content\":null}" },
+        { "Content-Length: 17\r\n", "{\"content\":null}", EAI_ERR_TIMEOUT, "" },
+        { "Content-Length: x\r\n",  "{\"content\":null}", EAI_ERR_TIMEOUT, "" },
+        { "X-Content-Length: 1\r\n", "{\"content\":null}", EAI_ERR_TIMEOUT, "" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char reply[256];
-        snprintf(reply, sizeof(reply), "HTTP/1.1 200 OK\r\n\r\n%s", cases[i].body);
+        snprintf(reply, sizeof(reply), "HTTP/1.1 200 OK\r\n%s\r\n%s",
+                 cases[i].header, cases[i].body);
         eai_status_t st;
         eai_inference_output_t out;
-        if (cloud_exchange_held(reply, 0, 1000, 100, &st, &out) != 0) {
+        if (cloud_exchange_held(reply, 0, 500, 100, &st, &out) != 0) {
             FAIL("server setup"); return;
         }
         if (st != cases[i].want || strcmp(out.text, cases[i].text) != 0 ||
-            out.text_len != strlen(cases[i].text) || out.latency_ms >= 1000) {
+            out.text_len != strlen(cases[i].text) || out.latency_ms >= 500) {
             char msg[256];
             snprintf(msg, sizeof(msg), "case %d: status %d, want %d, got '%.100s'",
                      (int)i, (int)st, (int)cases[i].want, out.text);
