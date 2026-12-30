@@ -73,6 +73,14 @@ endif()
 
 # ========== Modules ==========
 
+# GNUInstallDirs must come before the add_subdirectory() calls below. The
+# module CMakeLists use ${CMAKE_INSTALL_INCLUDEDIR} inside
+# $<INSTALL_INTERFACE:...>, which is expanded as an ordinary variable at the
+# point it is written. Including GNUInstallDirs further down (next to the
+# install rules) left that variable empty here, so the export set carried an
+# empty install interface and no INTERFACE_INCLUDE_DIRECTORIES at all.
+include(GNUInstallDirs)
+
 # Common library (shared contracts + utilities)
 add_subdirectory(common)
 
@@ -111,7 +119,7 @@ if(EAI_BUILD_TESTS)
 endif()
 
 # ========== Install targets ==========
-include(GNUInstallDirs)
+# GNUInstallDirs is included above, before the module subdirectories.
 install(TARGETS eai_common eai_platform
     EXPORT eai-targets
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
