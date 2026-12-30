@@ -155,6 +155,18 @@ add_executable(eai_test_tool test_tool.c)
 target_link_libraries(eai_test_tool PRIVATE eai_common)
 add_test(NAME eai_tool_tests COMMAND eai_test_tool)
 
+# --- test_fw_connector_opcua: OPC-UA connector (HEL wire format, validation, handshake errors) ---
+if(EAI_BUILD_FRAMEWORK AND NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
+    add_executable(eai_test_fw_connector_opcua test_fw_connector_opcua.c)
+    target_link_libraries(eai_test_fw_connector_opcua PRIVATE eai_common eai_framework)
+    if(WIN32)
+        target_link_libraries(eai_test_fw_connector_opcua PRIVATE ws2_32)
+    elseif(UNIX AND NOT ANDROID)
+        target_link_libraries(eai_test_fw_connector_opcua PRIVATE pthread)
+    endif()
+    add_test(NAME eai_fw_connector_opcua_tests COMMAND eai_test_fw_connector_opcua)
+endif()
+
 # --- test_config: Configuration ---
 add_executable(eai_test_config test_config.c)
 target_link_libraries(eai_test_config PRIVATE eai_common)
