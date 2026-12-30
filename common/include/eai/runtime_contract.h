@@ -14,7 +14,8 @@ typedef struct {
     /* Raw input, NULL if there is none. The built-in dense runtime takes one
      * native float per model input here, uses it instead of text, and returns
      * EAI_ERR_INVALID for any other binary_len (in bytes) and for NaN or
-     * infinity. The llama.cpp backend and the cloud router do not read it. */
+     * infinity. That check needs a loaded model: without one it answers with
+     * canned text. The llama.cpp backend and the cloud router do not read it. */
     const void *binary;
     size_t      binary_len;
 } eai_inference_input_t;

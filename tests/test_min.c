@@ -944,7 +944,7 @@ static void test_min_runtime_binary_input(void)
     const char *fail_msg = NULL;
     const float a[] = { 9.0f, -9.0f }, b[] = { -3.0f, 4.0f };
     /* An odd address: the caller's buffer need not be aligned for float. */
-    unsigned char raw[sizeof(b) + 1];
+    _Alignas(float) unsigned char raw[sizeof(b) + 1];
     memcpy(raw + 1, b, sizeof(b));
 
     eai_model_manifest_t manifest;
