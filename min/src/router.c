@@ -429,9 +429,14 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
     body_start += 4;
 
     /* Extract "content" from JSON response (minimal parser) */
-    const char *content = strstr(body_start, "\"content\":");
+    const char *content = body_start;
+    while ((content = strstr(content, "\"content\"")) != NULL) {
+        content += 9;
+        content += strspn(content, " \t\r\n");
+        if (*content == ':') break; /* the key, not a value */
+    }
     if (content) {
-        content += 10;
+        content++;
         content += strspn(content, " \t\r\n");
         if (*content == '"') {
             content++;
@@ -444,6 +449,14 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
                 return EAI_OK;
             }
         }
+    }
+
+    if (timed_out) {
+        /* The rest of the body is missing: do not pass a part of it on. */
+        EAI_LOG_ERROR(LOG_MOD, "response from %s:%d stopped for %u ms",
+                      host, port, (unsigned)router->timeout_ms);
+        out->text[0] = '\0';
+        return EAI_ERR_TIMEOUT;
     }
 
     /* Fallback: return raw body */

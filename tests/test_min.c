@@ -240,9 +240,10 @@ typedef struct {
     eai_test_sock_t listen_fd;
     const char     *reply;
     int             delay_ms;
+    int             hold_ms;
 } cloud_server_t;
 
-/* Accept one request, read all of it, wait, send the canned reply. */
+/* Accept one request, read all of it, wait, send the canned reply, wait. */
 static EAI_TEST_THREAD_RET_TYPE EAI_TEST_THREAD_CALL cloud_server(void *arg)
 {
     cloud_server_t *srv = (cloud_server_t *)arg;
@@ -269,20 +270,22 @@ static EAI_TEST_THREAD_RET_TYPE EAI_TEST_THREAD_CALL cloud_server(void *arg)
         if (n <= 0) break;
         sent += (size_t)n;
     }
+    if (srv->hold_ms > 0) eai_test_sleep_ms(srv->hold_ms);
     eai_test_sock_close(fd);
     return EAI_TEST_THREAD_RET;
 }
 
 /* Run one cloud inference against a loopback server that sends *reply* after
- * delay_ms and closes. timeout_ms < 0 keeps the router's default. Returns -1
- * if the server could not be started. */
-static int cloud_exchange_raw(const char *reply, int delay_ms, int timeout_ms,
-                              eai_status_t *st, eai_inference_output_t *out)
+ * delay_ms and closes hold_ms later. timeout_ms < 0 keeps the router's
+ * default. Returns -1 if the server could not be started. */
+static int cloud_exchange_held(const char *reply, int delay_ms, int hold_ms, int timeout_ms,
+                               eai_status_t *st, eai_inference_output_t *out)
 {
     int port = 0;
     cloud_server_t srv;
     srv.reply = reply;
     srv.delay_ms = delay_ms;
+    srv.hold_ms = hold_ms;
     srv.listen_fd = eai_test_start_loopback_listener(&port, 0);
     if (srv.listen_fd == EAI_TEST_SOCK_INVALID) return -1;
 
@@ -309,6 +312,13 @@ static int cloud_exchange_raw(const char *reply, int delay_ms, int timeout_ms,
     eai_test_thread_join(th);
     eai_test_sock_close(srv.listen_fd);
     return 0;
+}
+
+/* The same for a server that closes as soon as it has replied. */
+static int cloud_exchange_raw(const char *reply, int delay_ms, int timeout_ms,
+                              eai_status_t *st, eai_inference_output_t *out)
+{
+    return cloud_exchange_held(reply, delay_ms, 0, timeout_ms, st, out);
 }
 
 /* The same for a well-formed HTTP reply whose JSON body is *body*. */
@@ -356,6 +366,33 @@ static void test_cloud_reply_is_unescaped(void)
             char msg[512];
             snprintf(msg, sizeof(msg), "case %d: status %d, got '%.200s', want '%s'",
                      (int)i, (int)st, out.text, cases[i].want);
+            FAIL(msg);
+            return;
+        }
+    }
+    PASS();
+#else
+    SKIP("no host sockets");
+#endif
+}
+
+/* JSON allows white space before the colon, and "content" may also be a value. */
+static void test_cloud_reply_finds_the_content_key(void)
+{
+    TEST(cloud_reply_finds_the_content_key);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static const char *const bodies[] = {
+        "{\"content\" : \"a\\nb\"}",
+        "{\"content\"\r\n\t:\r\n\t\"a\\nb\"}",
+        "{\"type\":\"content\",\"content\":\"a\\nb\"}",
+    };
+    for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+        eai_status_t st;
+        eai_inference_output_t out;
+        if (cloud_exchange(bodies[i], &st, &out) != 0) { FAIL("server setup"); return; }
+        if (st != EAI_OK || strcmp(out.text, "a\nb") != 0 || out.confidence != 0.9f) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "case %d: status %d, got '%.100s'", (int)i, (int)st, out.text);
             FAIL(msg);
             return;
         }
@@ -480,6 +517,43 @@ static void test_cloud_silent_server_times_out(void)
                  (int)st, (unsigned)out.latency_ms, (int)EAI_ERR_TIMEOUT);
         FAIL(msg);
         return;
+    }
+    PASS();
+#else
+    SKIP("no host sockets");
+#endif
+}
+
+/* A reply that stops arriving is a timeout, not a short answer. One whose
+ * content arrived whole is an answer, even if the server keeps the connection
+ * open. */
+static void test_cloud_interrupted_reply_times_out(void)
+{
+    TEST(cloud_interrupted_reply_times_out);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static const struct { const char *body; eai_status_t want; const char *text; } cases[] = {
+        { "",                          EAI_ERR_TIMEOUT, "" },
+        { "{\"choi",                   EAI_ERR_TIMEOUT, "" },
+        { "{\"content\":\"",           EAI_ERR_TIMEOUT, "" },
+        { "{\"content\":\"half an an", EAI_ERR_TIMEOUT, "" },
+        { "{\"content\":\"whole\"}",   EAI_OK,          "whole" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char reply[256];
+        snprintf(reply, sizeof(reply), "HTTP/1.1 200 OK\r\n\r\n%s", cases[i].body);
+        eai_status_t st;
+        eai_inference_output_t out;
+        if (cloud_exchange_held(reply, 0, 1000, 100, &st, &out) != 0) {
+            FAIL("server setup"); return;
+        }
+        if (st != cases[i].want || strcmp(out.text, cases[i].text) != 0 ||
+            out.text_len != strlen(cases[i].text) || out.latency_ms >= 1000) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "case %d: status %d, want %d, got '%.100s'",
+                     (int)i, (int)st, (int)cases[i].want, out.text);
+            FAIL(msg);
+            return;
+        }
     }
     PASS();
 #else
@@ -1187,10 +1261,12 @@ int main(void)
     test_router_mode();
     test_cloud_https_not_downgraded();
     test_cloud_reply_is_unescaped();
+    test_cloud_reply_finds_the_content_key();
     test_cloud_reply_malformed_falls_back_to_raw_body();
     test_cloud_reply_truncates_on_a_character();
     test_cloud_reply_reports_latency();
     test_cloud_silent_server_times_out();
+    test_cloud_interrupted_reply_times_out();
     test_load_unparseable_model_falls_back();
     test_load_missing_model_falls_back();
     test_load_empty_model_falls_back();
