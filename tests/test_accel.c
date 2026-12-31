@@ -57,7 +57,6 @@ static void test_dtype_size(void)
 static void test_backend_register(void)
 {
     TEST(backend_register);
-    extern const eai_accel_backend_ops_t eai_accel_cpu_ops;
     eai_accel_reset(); /* Clean slate for this test */
     eai_status_t st = eai_accel_register(&eai_accel_cpu_ops);
     if (st != EAI_OK) { FAIL("register failed"); return; }
@@ -152,6 +151,100 @@ cleanup:
     eai_tensor_destroy(&out);
 }
 
+static eai_status_t dummy_accel_init(eai_accel_backend_t *b, const eai_kv_t *c, int n)
+{
+    (void)b; (void)c; (void)n;
+    return EAI_OK;
+}
+
+static void test_registry_and_list_guards(void)
+{
+    TEST(registry_and_list_guards);
+    eai_accel_reset();
+
+    /* Reject empty name, out-of-range type, or NULL init/execute callbacks. */
+    eai_accel_backend_ops_t empty_name = {
+        .name = "", .type = EAI_BACKEND_CPU, .init = dummy_accel_init,
+        .execute = eai_accel_cpu_ops.execute
+    };
+    eai_accel_backend_ops_t bad_type = {
+        .name = "badtype", .type = (eai_backend_type_t)99,
+        .init = dummy_accel_init, .execute = eai_accel_cpu_ops.execute
+    };
+    eai_accel_backend_ops_t no_exec = {
+        .name = "noexec", .type = EAI_BACKEND_CPU, .init = dummy_accel_init, .execute = NULL
+    };
+    if (eai_accel_register(&empty_name) != EAI_ERR_INVALID ||
+        eai_accel_register(&bad_type) != EAI_ERR_INVALID ||
+        eai_accel_register(&no_exec) != EAI_ERR_INVALID) {
+        FAIL("register accepted invalid backend ops");
+        return;
+    }
+
+    if (eai_accel_register(&eai_accel_cpu_ops) != EAI_OK) {
+        FAIL("valid CPU registration failed");
+        return;
+    }
+
+    /* eai_accel_list must guard NULL out and max <= 0 safely. */
+    const eai_accel_backend_ops_t *list_buf[2];
+    if (eai_accel_list(NULL, 4) != 0 ||
+        eai_accel_list(list_buf, 0) != 0 ||
+        eai_accel_list(list_buf, -5) != 0) {
+        FAIL("eai_accel_list failed NULL or non-positive max guard");
+        return;
+    }
+
+    /* Missing shutdown is optional once init & execute succeed cleanly. */
+    eai_accel_reset();
+    eai_accel_backend_ops_t no_shutdown = {
+        .name = "cpu-min", .type = EAI_BACKEND_CPU,
+        .init = dummy_accel_init, .execute = eai_accel_cpu_ops.execute,
+        .shutdown = NULL
+    };
+    if (eai_accel_register(&no_shutdown) != EAI_OK) {
+        FAIL("failed to register CPU backend without shutdown");
+        return;
+    }
+    int64_t sh[] = {2};
+    eai_tensor_t in, out;
+    if (eai_tensor_create(&in, EAI_DTYPE_F32, sh, 1) != EAI_OK) {
+        FAIL("input tensor create failed");
+        eai_accel_reset();
+        return;
+    }
+    if (eai_tensor_create(&out, EAI_DTYPE_F32, sh, 1) != EAI_OK) {
+        eai_tensor_destroy(&in);
+        FAIL("output tensor create failed");
+        eai_accel_reset();
+        return;
+    }
+    int in_idx[] = {0};
+    int out_idx[] = {1};
+    eai_op_t op = {
+        .type = EAI_OP_RELU, .input_count = 1, .output_count = 1,
+        .input_indices = in_idx, .output_indices = out_idx
+    };
+    /* Deliberate shallow alias of in/out; ts must not be destroyed. */
+    eai_tensor_t ts[] = {in, out};
+    eai_compute_graph_t bad_g = {
+        .ops = &op, .op_count = 1, .tensors = NULL, .tensor_count = 2
+    };
+    eai_compute_graph_t ok_g = {
+        .ops = &op, .op_count = 1, .tensors = ts, .tensor_count = 2
+    };
+    eai_status_t st_bad = eai_accel_dispatch(&bad_g);
+    eai_status_t st_ok  = eai_accel_dispatch(&ok_g);
+    eai_tensor_destroy(&in);
+    eai_tensor_destroy(&out);
+    eai_accel_reset();
+    if (st_bad != EAI_ERR_INVALID || st_ok != EAI_OK) {
+        FAIL("dispatch graph/shutdown handling failed");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Accelerator Tests ===\n\n");
@@ -162,6 +255,7 @@ int main(void)
     test_backend_register();
     test_cpu_matmul();
     test_cpu_softmax();
+    test_registry_and_list_guards();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);

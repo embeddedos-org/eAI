@@ -422,6 +422,37 @@ static void test_tensor_numel_negative_ndim(void)
     PASS();
 }
 
+static void test_tensor_numel_oob_negative_and_overflow(void)
+{
+    TEST(tensor_numel_oob_negative_and_overflow);
+    eai_tensor_t t;
+    memset(&t, 0, sizeof(t));
+    for (int i = 0; i < EAI_TENSOR_MAX_DIMS; i++) t.shape[i] = 2;
+
+    /* Exceeding EAI_TENSOR_MAX_DIMS must return 0 rather than reading OOB. */
+    t.ndim = EAI_TENSOR_MAX_DIMS + 16;
+    if (eai_tensor_numel(&t) != 0) {
+        FAIL("numel did not reject ndim > EAI_TENSOR_MAX_DIMS");
+        return;
+    }
+
+    /* Negative dimensions or signed int64_t multiplication overflow must return 0. */
+    t.ndim = 2;
+    t.shape[0] = -4;
+    t.shape[1] = 3;
+    if (eai_tensor_numel(&t) != 0) {
+        FAIL("numel did not reject negative shape dim");
+        return;
+    }
+    t.shape[0] = INT64_MAX;
+    t.shape[1] = 2;
+    if (eai_tensor_numel(&t) != 0) {
+        FAIL("numel overflowed signed int64_t");
+        return;
+    }
+    PASS();
+}
+
 /* ---- INT8 dtype tensor ---- */
 
 static void test_tensor_int8_dtype(void)
@@ -469,6 +500,7 @@ int main(void)
     test_tensor_numel_null();
     test_tensor_numel_zero_ndim();
     test_tensor_numel_negative_ndim();
+    test_tensor_numel_oob_negative_and_overflow();
     test_tensor_int8_dtype();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
