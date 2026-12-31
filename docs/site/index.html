@@ -136,8 +136,8 @@
         <p>Dynamic model scaling based on battery level and power budget. Automatic quality/power trade-off with configurable energy profiles.</p>
       </div>
       <div class="feature-card" style="border-top: 3px solid #f85149;">
-        <h3>5 Deployment Profiles</h3>
-        <p>Pre-configured profiles: Ultra-Low-Power, Battery-Optimized, Balanced, Performance, and Enterprise — each tuning model size, precision, and scheduling.</p>
+        <h3>6 Deployment Profiles</h3>
+        <p>Built-in profiles: smart-camera, industrial-gateway, robot-controller, mobile-edge, adaptive-edge, and bci-assistive. Each sets the tier and the mode (local or hybrid), and lists its tools and connectors, if any.</p>
       </div>
     </div>
   </section>
@@ -146,73 +146,77 @@
   <div class="section-alt">
     <section class="section">
       <h2 class="section-title">Quick Start</h2>
-      <p class="section-subtitle">Build eAI and run your first inference on device</p>
+      <p class="section-subtitle">Build eAI and check that the <code>eai</code> command-line tool runs</p>
       <pre><code><span style="color: var(--text-muted);"># Clone the repository</span>
 git clone https://github.com/embeddedos-org/eAI.git
 cd eAI
 
-<span style="color: var(--text-muted);"># Build the full framework tier</span>
-cmake -B build -DEAI_TIER=framework
+<span style="color: var(--text-muted);"># Build both tiers and the eai tool with CMake 3.16 or newer and a C11 compiler</span>
+cmake -B build
 cmake --build build
 
-<span style="color: var(--text-muted);"># Or build the minimal tier for MCUs</span>
-cmake -B build -DEAI_TIER=min -DEAI_TARGET=cortex-m4
-cmake --build build</code></pre>
+<span style="color: var(--text-muted);"># Show the system status on Linux or macOS</span>
+./build/cli/eai status
+
+<span style="color: var(--text-muted);"># Or cross-compile the EAI-Min libraries for a Cortex-M4</span>
+<span style="color: var(--text-muted);"># This needs CMake 3.25 or newer and the Arm GNU Toolchain, arm-none-eabi-gcc with newlib</span>
+cmake --preset cortex-m4-release
+cmake --build --preset cortex-m4-release</code></pre>
     </section>
   </div>
 
   <!-- API Highlights -->
   <section class="section">
     <h2 class="section-title">API Highlights</h2>
-    <p class="section-subtitle">Core AI modules</p>
+    <p class="section-subtitle">Main headers, and the CMake library to link for each</p>
     <table>
       <thead>
         <tr>
-          <th>Module</th>
+          <th>Library</th>
           <th>Description</th>
           <th>Header</th>
         </tr>
       </thead>
       <tbody>
         <tr>
-          <td><code>eai/inference</code></td>
-          <td>Model loading, quantization, and inference engine</td>
-          <td><code>eai/inference.h</code></td>
+          <td><code>eai_min</code></td>
+          <td>Model runtime — create it, load a model, run inference</td>
+          <td><code>eai_min/<wbr>runtime.h</code></td>
         </tr>
         <tr>
-          <td><code>eai/models</code></td>
-          <td>12 curated LLMs with auto-selection by device</td>
-          <td><code>eai/models.h</code></td>
+          <td><code>eai_models</code></td>
+          <td>Catalog of 12 curated LLMs — find by name, by tier, or by memory and storage size</td>
+          <td><code>models.h</code></td>
         </tr>
         <tr>
-          <td><code>eai/agents</code></td>
-          <td>ReAct agents — reasoning, tool calling, planning</td>
-          <td><code>eai/agents.h</code></td>
+          <td><code>eai_min</code></td>
+          <td>Agent loop — asks the model, calls the tool it names, feeds the result back</td>
+          <td><code>eai_min/<wbr>agent.h</code></td>
         </tr>
         <tr>
-          <td><code>eai/lora</code></td>
-          <td>LoRA fine-tuning — adapters, merge, export</td>
-          <td><code>eai/lora.h</code></td>
+          <td><code>eai_framework</code></td>
+          <td>Adaptive learning — preferences, feedback, and training samples</td>
+          <td><code>eai_fw/<wbr>adaptive.h</code></td>
         </tr>
         <tr>
-          <td><code>eai/federated</code></td>
-          <td>Federated learning — aggregation, privacy, sync</td>
-          <td><code>eai/federated.h</code></td>
+          <td><code>eai_framework</code></td>
+          <td>Federated learning — participants, training rounds, and the average loss of each round</td>
+          <td><code>eai_fw/<wbr>federated.h</code></td>
         </tr>
         <tr>
-          <td><code>eai/security</code></td>
-          <td>8-layer security — encryption, sandboxing, audit</td>
-          <td><code>eai/security.h</code></td>
+          <td><code>eai_common</code></td>
+          <td>Permission lists — grant permissions and look up whether a list of them is granted</td>
+          <td><code>eai/<wbr>security.h</code></td>
         </tr>
         <tr>
-          <td><code>eai/power</code></td>
-          <td>Power-aware inference — profiles, scaling, budget</td>
-          <td><code>eai/power.h</code></td>
+          <td><code>eai_min</code></td>
+          <td>Power management — token limits by battery level and CPU temperature</td>
+          <td><code>eai_min/<wbr>power.h</code></td>
         </tr>
         <tr>
-          <td><code>eai/deploy</code></td>
-          <td>Deployment profiles — ultra-low to enterprise</td>
-          <td><code>eai/deploy.h</code></td>
+          <td><code>eai_common</code></td>
+          <td>Configuration — built-in deployment profiles and YAML files</td>
+          <td><code>eai/<wbr>config.h</code></td>
         </tr>
       </tbody>
     </table>
