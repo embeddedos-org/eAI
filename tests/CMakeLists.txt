@@ -153,6 +153,11 @@ endif()
 # --- test_tool: Tool registry ---
 add_executable(eai_test_tool test_tool.c)
 target_link_libraries(eai_test_tool PRIVATE eai_common)
+if(WIN32)
+    target_link_libraries(eai_test_tool PRIVATE ws2_32)
+elseif(UNIX AND NOT ANDROID)
+    target_link_libraries(eai_test_tool PRIVATE pthread)
+endif()
 add_test(NAME eai_tool_tests COMMAND eai_test_tool)
 
 # --- test_config: Configuration ---
