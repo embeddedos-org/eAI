@@ -10,6 +10,7 @@
 #include "eai_fw/eai_framework.h"
 #include "test_net_util.h"
 #include "eai_fw/connector.h"
+#include "eai_fw/runtime_manager.h"
 
 static int tests_run = 0, tests_passed = 0, tests_failed = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
@@ -1974,6 +1975,52 @@ static void test_fw_record_feedback_reports_rejected_sample(void)
     PASS();
 }
 
+static void test_rtmgr_bounds_and_null_name(void)
+{
+    TEST(rtmgr_bounds_and_null_name);
+    eai_fw_runtime_manager_t mgr;
+    eai_runtime_ops_t unnamed_ops = { .name = NULL };
+    eai_model_manifest_t m;
+    eai_inference_input_t in = { .text = "hi", .text_len = 2 };
+    eai_inference_output_t out;
+    memset(&m, 0, sizeof(m));
+
+    if (eai_fw_rtmgr_init(&mgr) != EAI_OK) { FAIL("init failed"); return; }
+
+    /* NULL ops->name must be safely handled on add and select. */
+    if (eai_fw_rtmgr_add(&mgr, &unnamed_ops) != EAI_OK ||
+        eai_fw_rtmgr_select(&mgr, 0) != EAI_OK) {
+        FAIL("unnamed runtime add/select failed");
+        return;
+    }
+
+    /* Corrupted negative and oversized counts must fail closed without OOB. */
+    mgr.count = -1;
+    if (eai_fw_rtmgr_add(&mgr, &unnamed_ops) != EAI_ERR_INVALID ||
+        eai_fw_rtmgr_select(&mgr, 0) != EAI_ERR_INVALID ||
+        eai_fw_rtmgr_load_model(&mgr, 0, &m, "a") != EAI_ERR_INVALID ||
+        eai_fw_rtmgr_infer(&mgr, 0, &in, &out) != EAI_ERR_INVALID) {
+        FAIL("negative count not rejected");
+        return;
+    }
+
+    mgr.count = EAI_FW_MAX_RUNTIMES + 4;
+    if (eai_fw_rtmgr_select(&mgr, EAI_FW_MAX_RUNTIMES + 1) != EAI_ERR_INVALID ||
+        eai_fw_rtmgr_load_model(&mgr, EAI_FW_MAX_RUNTIMES + 1, &m, "a") != EAI_ERR_INVALID ||
+        eai_fw_rtmgr_infer(&mgr, EAI_FW_MAX_RUNTIMES + 1, &in, &out) != EAI_ERR_INVALID) {
+        FAIL("oversized count allowed OOB index");
+        return;
+    }
+
+    /* Shutdown must clamp corrupted count and reset state safely. */
+    eai_fw_rtmgr_shutdown(&mgr);
+    if (mgr.count != 0 || mgr.active_index != -1) {
+        FAIL("shutdown did not reset state after clamped count");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     printf("=== EAI Framework Tests ===\n\n");
@@ -2014,6 +2061,7 @@ int main(void)
     test_sc_validation_bounds_and_license();
     test_fw_modbus_ops_linkage();
     test_fw_record_feedback_reports_rejected_sample();
+    test_rtmgr_bounds_and_null_name();
 
     printf("\n=== Results: %d/%d passed, %d failed ===\n",
            tests_passed, tests_run, tests_failed);
