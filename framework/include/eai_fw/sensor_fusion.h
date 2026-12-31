@@ -63,10 +63,16 @@ typedef struct {
 } eai_fw_sensor_fusion_t;
 
 eai_status_t eai_fw_fusion_init(eai_fw_sensor_fusion_t *sf);
+/* Creates a fusion group; name must be non-empty and < EAI_FUSION_NAME_MAX bytes,
+ * and algo must be a valid eai_fusion_algorithm_t value (EAI_ERR_INVALID otherwise). */
 eai_status_t eai_fw_fusion_create_group(eai_fw_sensor_fusion_t *sf, const char *name,
                                          eai_fusion_algorithm_t algo);
+/* Adds a unique source to group; source_name must be non-empty and
+ * < EAI_FUSION_NAME_MAX bytes, and weight must be finite and > 0. */
 eai_status_t eai_fw_fusion_add_source(eai_fw_sensor_fusion_t *sf, const char *group,
                                        const char *source_name, float weight);
+/* Records a finite reading for source_name; non-finite values return EAI_ERR_INVALID
+ * without modifying source state. */
 eai_status_t eai_fw_fusion_update_source(eai_fw_sensor_fusion_t *sf, const char *group,
                                           const char *source_name, float value);
 eai_status_t eai_fw_fusion_fuse(eai_fw_sensor_fusion_t *sf, const char *group);
