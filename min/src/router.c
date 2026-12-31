@@ -313,6 +313,7 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
     /* The caller may reuse the struct: leave no field from an earlier call. */
     memset(out, 0, sizeof(*out));
 
+    if (!in) return EAI_ERR_INVALID;
     if (!router || !router->cloud_available) return EAI_ERR_CONNECT;
 
     EAI_LOG_INFO(LOG_MOD, "cloud inference: endpoint=%s, input_len=%zu",
@@ -472,12 +473,19 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
         }
     }
 
-    if (timed_out && !body_complete(response, body_start,
-                                    (size_t)total - (size_t)(body_start - response))) {
+    bool buffer_full = total >= (int)sizeof(response) - 1;
+    if ((timed_out || buffer_full) &&
+        !body_complete(response, body_start,
+                       (size_t)total - (size_t)(body_start - response))) {
         /* The rest of the body is missing: do not pass a part of it on. */
+        out->text[0] = '\0';
+        if (buffer_full) {
+            EAI_LOG_ERROR(LOG_MOD, "response from %s:%d is larger than %d bytes",
+                          host, port, (int)sizeof(response) - 1);
+            return EAI_ERR_RUNTIME;
+        }
         EAI_LOG_ERROR(LOG_MOD, "response from %s:%d stopped for %u ms",
                       host, port, (unsigned)router->timeout_ms);
-        out->text[0] = '\0';
         return EAI_ERR_TIMEOUT;
     }
 
@@ -502,8 +510,9 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
                                         eai_inference_output_t *out)
 {
     (void)router;
-    (void)in;
-    (void)out;
+    if (!out) return EAI_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    if (!in) return EAI_ERR_INVALID;
     return EAI_ERR_UNSUPPORTED;
 }
 #endif

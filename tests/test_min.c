@@ -570,6 +570,76 @@ static void test_cloud_interrupted_reply_times_out(void)
 #endif
 }
 
+/* A reply that does not fit the router's 8 KB buffer is an error, not a short
+ * answer. One whose content fits, or whose whole body does, is an answer. */
+static void test_cloud_oversized_reply_is_an_error(void)
+{
+    TEST(cloud_oversized_reply_is_an_error);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static const struct {
+        const char *start; size_t len; eai_status_t want; const char *text;
+    } cases[] = {
+        { "{\"other\":\"",                    9000, EAI_ERR_RUNTIME, "" },
+        { "{\"content\":\"",                  9000, EAI_ERR_RUNTIME, "" },
+        { "{\"content\":\"ok\",\"other\":\"", 9000, EAI_OK,          "ok" },
+        { "{\"other\":\"",                    7000, EAI_OK,          NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        static char body[9001], reply[9200];
+        memset(body, 'a', cases[i].len);
+        memcpy(body, cases[i].start, strlen(cases[i].start));
+        memcpy(body + cases[i].len - 2, "\"}", 3);
+        snprintf(reply, sizeof(reply), "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s",
+                 (int)cases[i].len, body);
+        eai_status_t st;
+        eai_inference_output_t out;
+        if (cloud_exchange_raw(reply, 0, -1, &st, &out) != 0) { FAIL("server setup"); return; }
+        /* NULL: the raw body, cut to the size of the output. */
+        size_t want_len = cases[i].text ? strlen(cases[i].text) : sizeof(out.text) - 1;
+        const char *want = cases[i].text ? cases[i].text : body;
+        if (st != cases[i].want || out.text_len != want_len || strlen(out.text) != want_len ||
+            memcmp(out.text, want, want_len) != 0) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "case %d: status %d, want %d, text_len %zu",
+                     (int)i, (int)st, (int)cases[i].want, out.text_len);
+            FAIL(msg);
+            return;
+        }
+    }
+    PASS();
+#else
+    SKIP("no host sockets");
+#endif
+}
+
+/* Both hold in every build, including one without host sockets. */
+static void test_cloud_checks_arguments_and_clears_output(void)
+{
+    TEST(cloud_checks_arguments_and_clears_output);
+    eai_min_router_t router;
+    eai_min_router_init(&router, EAI_ROUTE_CLOUD);
+    eai_min_router_set_cloud(&router, "https://127.0.0.1:1/", NULL);
+    eai_inference_input_t in = {0};
+    in.text = "hi";
+    in.text_len = 2;
+    static eai_inference_output_t out, zero;
+
+    if (eai_min_router_infer_cloud(&router, &in, NULL) != EAI_ERR_INVALID) {
+        FAIL("NULL output accepted"); return;
+    }
+    memset(&out, 0x5A, sizeof(out));
+    if (eai_min_router_infer_cloud(&router, &in, &out) != EAI_ERR_UNSUPPORTED ||
+        memcmp(&out, &zero, sizeof(out)) != 0) {
+        FAIL("output of a refused call not cleared"); return;
+    }
+    memset(&out, 0x5A, sizeof(out));
+    if (eai_min_router_infer_cloud(&router, NULL, &out) != EAI_ERR_INVALID ||
+        memcmp(&out, &zero, sizeof(out)) != 0) {
+        FAIL("NULL input accepted or output not cleared"); return;
+    }
+    PASS();
+}
+
 /* Issue #43: stub_load_model closed the model FILE twice on the short-read
  * path (fclose after fread, then fclose again in the else branch) -- undefined
  * behavior. The fix removes the second close. A short read is not
@@ -1276,6 +1346,8 @@ int main(void)
     test_cloud_reply_reports_latency();
     test_cloud_silent_server_times_out();
     test_cloud_interrupted_reply_times_out();
+    test_cloud_oversized_reply_is_an_error();
+    test_cloud_checks_arguments_and_clears_output();
     test_load_unparseable_model_falls_back();
     test_load_missing_model_falls_back();
     test_load_empty_model_falls_back();
