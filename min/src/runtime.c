@@ -392,13 +392,35 @@ static eai_status_t stub_infer(eai_runtime_t *rt,
     if (rt->ctx) {
         eaim_model_t *model = (eaim_model_t *)rt->ctx;
 
+        /* Samples of the wrong size are refused before anything is computed:
+         * a zero-filled or cut input gives an answer that looks real. */
+        if (!in->binary && in->binary_len != 0) {
+            EAI_LOG_ERROR(LOG_MOD, "binary input has a length of %zu bytes and no data",
+                          in->binary_len);
+            return EAI_ERR_INVALID;
+        }
+        if (in->binary && in->binary_len != model->input_dim * sizeof(float)) {
+            EAI_LOG_ERROR(LOG_MOD, "binary input is %zu bytes, the model takes %u floats",
+                          in->binary_len, model->input_dim);
+            return EAI_ERR_INVALID;
+        }
+
         /*
-         * For text input: hash the prompt into a fixed-size float vector.
+         * Binary input is the input vector itself. For text input: hash the
+         * prompt into a fixed-size float vector.
          * This is a simple simulation — real models would use tokenization.
          */
         float input_vec[EAIM_MAX_DIM];
         memset(input_vec, 0, sizeof(input_vec));
-        if (in->text && in->text_len > 0) {
+        if (in->binary) {
+            memcpy(input_vec, in->binary, in->binary_len);
+            for (uint32_t i = 0; i < model->input_dim; i++) {
+                if (!isfinite(input_vec[i])) {
+                    EAI_LOG_ERROR(LOG_MOD, "binary input %u is not a finite number", i);
+                    return EAI_ERR_INVALID;
+                }
+            }
+        } else if (in->text && in->text_len > 0) {
             for (size_t i = 0; i < in->text_len && i < model->input_dim; i++) {
                 input_vec[i % model->input_dim] += (float)((uint8_t)in->text[i]) / 255.0f;
             }
@@ -432,7 +454,7 @@ static eai_status_t stub_infer(eai_runtime_t *rt,
             out->text_len = (size_t)n < max_text ? (size_t)n : max_text;
         }
         out->confidence = best_val;
-        out->tokens_used = (uint32_t)in->text_len;
+        out->tokens_used = in->binary ? model->input_dim : (uint32_t)in->text_len;
         out->latency_ms = 1;
 
         return EAI_OK;
