@@ -61,10 +61,12 @@ class TestQuickStart(unittest.TestCase):
             p["name"]: p["cacheVariables"].get("CMAKE_TOOLCHAIN_FILE", "")
             for p in self.presets["configurePresets"]
         }
+        cortex_m4 = [c for c in self.commands if "cortex-m4" in c]
+        configure = [c for c in cortex_m4 if "--build" not in c]
+        self.assertTrue(configure, "no command configures a Cortex-M4 build")
+        self.assertGreater(len(cortex_m4), len(configure), "no command builds it")
         host_builds = []
-        for command in self.commands:
-            if "cortex-m4" not in command or "--build" in command:
-                continue
+        for command in configure:
             used = _find(r"--preset[ =](\S+)", command)
             settings = command + "".join(toolchains.get(n, "") for n in used)
             if "toolchain-arm-cortex-m4.cmake" not in settings:
