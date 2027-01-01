@@ -501,6 +501,7 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
         /* Back up to the start of a UTF-8 character the limit would split. */
         for (int i = 0; i < 3 && ((unsigned char)body_start[raw_len] & 0xC0) == 0x80; i++)
             raw_len--;
+        EAI_LOG_WARN(LOG_MOD, "raw response body cut to %zu bytes", raw_len);
     }
     memcpy(out->text, body_start, raw_len);
     out->text[raw_len] = '\0';

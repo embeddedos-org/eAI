@@ -586,6 +586,8 @@ static void test_cloud_oversized_reply_is_an_error(void)
         { "{\"content\":\"",                  9000, EAI_ERR_RUNTIME, "" },
         { "{\"content\":\"ok\",\"other\":\"", 9000, EAI_OK,          "ok" },
         { "{\"other\":\"",                    7000, EAI_OK,          NULL },
+        /* 8192 bytes with the headers, but Content-Length shows it is whole. */
+        { "{\"other\":\"",                    8151, EAI_OK,          NULL },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         static char body[9001], reply[9200];
