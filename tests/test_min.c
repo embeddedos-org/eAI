@@ -491,7 +491,7 @@ static void test_cloud_reply_reports_latency(void)
 
     /* No header terminator: an error, but still with every field set. */
     if (cloud_exchange_raw("not http", 0, -1, &st, &out) != 0) { FAIL("server setup"); return; }
-    if (st != EAI_ERR_RUNTIME || out.text_len != strlen(out.text) || out.confidence != 0.0f ||
+    if (st != EAI_ERR_RUNTIME || out.text_len != 0 || out.text[0] != '\0' || out.confidence != 0.0f ||
         out.tokens_used != 0 || out.latency_ms >= CLOUD_LATENCY_MAX_MS) {
         FAIL("a malformed response must not leave stale output fields");
         return;
@@ -544,6 +544,8 @@ static void test_cloud_interrupted_reply_times_out(void)
         { "content-length:16\r\n",  "{\"content\":null}", EAI_OK,          "{\"content\":null}" },
         { "Content-Length: 17\r\n", "{\"content\":null}", EAI_ERR_TIMEOUT, "" },
         { "Content-Length: x\r\n",  "{\"content\":null}", EAI_ERR_TIMEOUT, "" },
+        { "Content-Length: 1x\r\n", "{\"content\":null}", EAI_ERR_TIMEOUT, "" },
+        { "Content-Length: 16 \r\n", "{\"content\":null}", EAI_OK,         "{\"content\":null}" },
         { "X-Content-Length: 1\r\n", "{\"content\":null}", EAI_ERR_TIMEOUT, "" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -606,6 +608,26 @@ static void test_cloud_oversized_reply_is_an_error(void)
             return;
         }
     }
+
+    /* Without a Content-Length, only the close ends the body: 8191 bytes with
+     * the headers still fit, one more does not. */
+    for (int total = 8191; total <= 8192; total++) {
+        static char reply[8193];
+        memset(reply, 'a', (size_t)total);
+        reply[total] = '\0';
+        memcpy(reply, "HTTP/1.1 200 OK\r\n\r\n", 19);
+        eai_status_t st;
+        eai_inference_output_t out;
+        if (cloud_exchange_raw(reply, 0, -1, &st, &out) != 0) { FAIL("server setup"); return; }
+        if (st != (total == 8191 ? EAI_OK : EAI_ERR_RUNTIME) ||
+            out.text_len != (total == 8191 ? sizeof(out.text) - 1 : 0)) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "%d bytes: status %d, text_len %zu",
+                     total, (int)st, out.text_len);
+            FAIL(msg);
+            return;
+        }
+    }
     PASS();
 #else
     SKIP("no host sockets");
@@ -618,6 +640,8 @@ static void test_cloud_checks_arguments_and_clears_output(void)
     TEST(cloud_checks_arguments_and_clears_output);
     eai_min_router_t router;
     eai_min_router_init(&router, EAI_ROUTE_CLOUD);
+    /* https: a build with host sockets refuses the scheme, one without refuses
+     * every call, and both return EAI_ERR_UNSUPPORTED. */
     eai_min_router_set_cloud(&router, "https://127.0.0.1:1/", NULL);
     eai_inference_input_t in = {0};
     in.text = "hi";

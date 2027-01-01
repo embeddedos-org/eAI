@@ -288,7 +288,8 @@ static bool set_socket_timeout(sock_t sock, uint32_t timeout_ms)
 }
 
 /* True if the response has a Content-Length and that much of the body arrived.
- * A server may keep the connection open after a complete reply. */
+ * A server may keep the connection open after a complete reply. No other
+ * framing is known, chunked included: such a body counts as incomplete. */
 static bool body_complete(const char *response, const char *body, size_t body_len)
 {
     static const char name[] = "content-length:";
@@ -300,7 +301,11 @@ static bool body_complete(const char *response, const char *body, size_t body_le
         if (name[i]) continue;
         p += i;
         p += strspn(p, " \t");
-        return isdigit((unsigned char)*p) && strtoul(p, NULL, 10) <= body_len;
+        if (!isdigit((unsigned char)*p)) return false;
+        char *end;
+        unsigned long length = strtoul(p, &end, 10);
+        end += strspn(end, " \t");
+        return *end == '\r' && length <= body_len;
     }
     return false;
 }
@@ -419,7 +424,8 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
     }
 
     /* Read response */
-    char response[8192];
+    enum { RESPONSE_MAX = 8191 };
+    char response[RESPONSE_MAX + 2]; /* one byte more, to see that a reply is too large */
     int total = 0;
     bool timed_out = false;
     while (total < (int)sizeof(response) - 1) {
@@ -442,8 +448,7 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
         return EAI_ERR_TIMEOUT;
     }
     if (!body_start) {
-        strncpy(out->text, "[cloud] malformed HTTP response", sizeof(out->text) - 1);
-        out->text_len = strlen(out->text);
+        EAI_LOG_ERROR(LOG_MOD, "malformed HTTP response from %s:%d", host, port);
         return EAI_ERR_RUNTIME;
     }
     body_start += 4;
@@ -473,15 +478,15 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
         }
     }
 
-    bool buffer_full = total >= (int)sizeof(response) - 1;
-    if ((timed_out || buffer_full) &&
+    bool too_large = total > RESPONSE_MAX;
+    if ((timed_out || too_large) &&
         !body_complete(response, body_start,
                        (size_t)total - (size_t)(body_start - response))) {
         /* The rest of the body is missing: do not pass a part of it on. */
         out->text[0] = '\0';
-        if (buffer_full) {
+        if (too_large) {
             EAI_LOG_ERROR(LOG_MOD, "response from %s:%d is larger than %d bytes",
-                          host, port, (int)sizeof(response) - 1);
+                          host, port, (int)RESPONSE_MAX);
             return EAI_ERR_RUNTIME;
         }
         EAI_LOG_ERROR(LOG_MOD, "response from %s:%d stopped for %u ms",
