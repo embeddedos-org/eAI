@@ -17,7 +17,7 @@ typedef enum {
 typedef struct {
     const char       *cloud_endpoint;
     const char       *api_key;
-    uint32_t          timeout_ms;
+    uint32_t          timeout_ms;  /* per socket send/recv, on Linux also connect; 0 = no limit */
     bool              cloud_available;
     eai_route_target_t default_target;
 } eai_min_router_t;

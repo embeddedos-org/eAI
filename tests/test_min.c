@@ -8,6 +8,7 @@
 #include <math.h>
 #include "eai/common.h"
 #include "eai_min/eai_min.h"
+#include "test_net_util.h"
 
 #ifdef __linux__
 #include <signal.h>
@@ -18,10 +19,11 @@
 #include <unistd.h>
 #endif
 
-static int tests_run = 0, tests_passed = 0, tests_failed = 0;
+static int tests_run = 0, tests_passed = 0, tests_failed = 0, tests_skipped = 0;
 #define TEST(name) do { tests_run++; printf("  TEST %-40s ", #name); } while(0)
 #define PASS() do { tests_passed++; printf("[PASS]\n"); } while(0)
 #define FAIL(msg) do { tests_failed++; printf("[FAIL] %s\n", msg); } while(0)
+#define SKIP(msg) do { tests_skipped++; printf("[SKIP] %s\n", msg); } while(0)
 
 static void test_memory_lite(void)
 {
@@ -228,7 +230,440 @@ static void test_cloud_https_not_downgraded(void)
         FAIL("refused request must not produce output");
         return;
     }
+    PASS();
+#else
+    SKIP("no host sockets");
 #endif
+}
+
+#ifdef EAI_HAS_HOST_SOCKETS
+typedef struct {
+    eai_test_sock_t listen_fd;
+    const char     *reply;
+    int             delay_ms;
+    int             hold_ms;
+} cloud_server_t;
+
+/* Accept one request, read all of it, wait, send the canned reply, wait. */
+static EAI_TEST_THREAD_RET_TYPE EAI_TEST_THREAD_CALL cloud_server(void *arg)
+{
+    cloud_server_t *srv = (cloud_server_t *)arg;
+    eai_test_sock_t fd = eai_test_wait_accept(srv->listen_fd, 5000, NULL);
+    if (fd == EAI_TEST_SOCK_INVALID) return EAI_TEST_THREAD_RET;
+
+    /* Closing with unread data would reset the connection and could drop
+     * the reply, so read up to the end of the fixed request body. */
+    char req[8192];
+    size_t len = 0;
+    while (len < sizeof(req) - 1) {
+        int n = recv(fd, req + len, (int)(sizeof(req) - 1 - len), 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+        req[len] = '\0';
+        if (strstr(req, "\"temperature\":0.7}")) break;
+    }
+
+    if (srv->delay_ms > 0) eai_test_sleep_ms(srv->delay_ms);
+
+    size_t reply_len = strlen(srv->reply), sent = 0;
+    while (sent < reply_len) {
+        int n = send(fd, srv->reply + sent, (int)(reply_len - sent), 0);
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+    if (srv->hold_ms > 0) eai_test_sleep_ms(srv->hold_ms);
+    eai_test_sock_close(fd);
+    return EAI_TEST_THREAD_RET;
+}
+
+/* Run one cloud inference against a loopback server that sends *reply* after
+ * delay_ms and closes hold_ms later. timeout_ms < 0 keeps the router's
+ * default. Returns -1 if the server could not be started. */
+static int cloud_exchange_held(const char *reply, int delay_ms, int hold_ms, int timeout_ms,
+                               eai_status_t *st, eai_inference_output_t *out)
+{
+    int port = 0;
+    cloud_server_t srv;
+    srv.reply = reply;
+    srv.delay_ms = delay_ms;
+    srv.hold_ms = hold_ms;
+    srv.listen_fd = eai_test_start_loopback_listener(&port, 0);
+    if (srv.listen_fd == EAI_TEST_SOCK_INVALID) return -1;
+
+    eai_test_thread_t th;
+    if (eai_test_thread_start(&th, cloud_server, &srv) != 0) {
+        eai_test_sock_close(srv.listen_fd);
+        return -1;
+    }
+
+    char endpoint[64];
+    snprintf(endpoint, sizeof(endpoint), "http://127.0.0.1:%d/v1/chat/completions", port);
+    eai_min_router_t router;
+    eai_min_router_init(&router, EAI_ROUTE_CLOUD);
+    eai_min_router_set_cloud(&router, endpoint, NULL);
+    if (timeout_ms >= 0) router.timeout_ms = (uint32_t)timeout_ms;
+
+    eai_inference_input_t in = {0};
+    in.text = "hi";
+    in.text_len = 2;
+    /* Not zeroed: a caller may reuse the struct, so every field must be set. */
+    memset(out, 0x5A, sizeof(*out));
+    *st = eai_min_router_infer_cloud(&router, &in, out);
+
+    eai_test_thread_join(th);
+    eai_test_sock_close(srv.listen_fd);
+    return 0;
+}
+
+/* The same for a server that closes as soon as it has replied. */
+static int cloud_exchange_raw(const char *reply, int delay_ms, int timeout_ms,
+                              eai_status_t *st, eai_inference_output_t *out)
+{
+    return cloud_exchange_held(reply, delay_ms, 0, timeout_ms, st, out);
+}
+
+/* The same for a well-formed HTTP reply whose JSON body is *body*. */
+static int cloud_exchange(const char *body, eai_status_t *st, eai_inference_output_t *out)
+{
+    static char reply[8192];
+    snprintf(reply, sizeof(reply), "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n%s", body);
+    return cloud_exchange_raw(reply, 0, -1, st, out);
+}
+
+/* An immediate loopback reply; anything near the 5 s default was never set. */
+#define CLOUD_LATENCY_MAX_MS 5000u
+#endif
+
+/* The reply's "content" is a JSON string. It used to be copied raw up to the
+ * first '"', so an escaped quote cut the answer short and every other escape
+ * reached the caller undecoded. */
+static void test_cloud_reply_is_unescaped(void)
+{
+    TEST(cloud_reply_is_unescaped);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static const struct { const char *json; const char *want; } cases[] = {
+        { "plain text",                     "plain text" },
+        { "",                               "" },
+        { "say \\\"hi\\\" now",             "say \"hi\" now" },
+        { "ends in backslash\\\\",          "ends in backslash\\" },
+        { "a\\nb\\tc\\r\\b\\f\\/d",         "a\nb\tc\r\b\f/d" },
+        { "\\u0041 \\u00e9 \\u20AC",        "A \xC3\xA9 \xE2\x82\xAC" },
+        { "\\ud83d\\ude00",                 "\xF0\x9F\x98\x80" },
+        /* Lone surrogates and NUL have no valid C-string form: U+FFFD. */
+        { "x\\ud83dy\\ude00z",              "x\xEF\xBF\xBDy\xEF\xBF\xBDz" },
+        { "a\\u0000b",                      "a\xEF\xBF\xBD" "b" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char body[256];
+        snprintf(body, sizeof(body),
+                 "{\"choices\":[{\"message\":{\"content\": \"%s\"}}],\"id\":\"z\"}",
+                 cases[i].json);
+        eai_status_t st;
+        eai_inference_output_t out;
+        if (cloud_exchange(body, &st, &out) != 0) { FAIL("server setup"); return; }
+        if (st != EAI_OK || strcmp(out.text, cases[i].want) != 0 ||
+            out.text_len != strlen(cases[i].want) || out.confidence != 0.9f ||
+            out.tokens_used != out.text_len / 4 || out.latency_ms >= CLOUD_LATENCY_MAX_MS) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "case %d: status %d, got '%.200s', want '%s'",
+                     (int)i, (int)st, out.text, cases[i].want);
+            FAIL(msg);
+            return;
+        }
+    }
+    PASS();
+#else
+    SKIP("no host sockets");
+#endif
+}
+
+/* JSON allows white space before the colon, and "content" may also be a value. */
+static void test_cloud_reply_finds_the_content_key(void)
+{
+    TEST(cloud_reply_finds_the_content_key);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static const char *const bodies[] = {
+        "{\"content\" : \"a\\nb\"}",
+        "{\"content\"\r\n\t:\r\n\t\"a\\nb\"}",
+        "{\"type\":\"content\",\"content\":\"a\\nb\"}",
+        "{\"\\\"content\" : \"wrong\",\"content\":\"a\\nb\"}",
+    };
+    for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+        eai_status_t st;
+        eai_inference_output_t out;
+        if (cloud_exchange(bodies[i], &st, &out) != 0) { FAIL("server setup"); return; }
+        if (st != EAI_OK || strcmp(out.text, "a\nb") != 0 || out.confidence != 0.9f) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "case %d: status %d, got '%.100s'", (int)i, (int)st, out.text);
+            FAIL(msg);
+            return;
+        }
+    }
+    PASS();
+#else
+    SKIP("no host sockets");
+#endif
+}
+
+static void test_cloud_reply_malformed_falls_back_to_raw_body(void)
+{
+    TEST(cloud_reply_malformed_falls_back);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static const char *const bodies[] = {
+        "{\"content\":\"no closing quote",
+        "{\"content\":\"ends in escape\\",
+        "{\"content\":\"bad \\x escape\"}",
+        "{\"content\":\"short \\u12\"}",
+        /* Not a string: the next key must not be taken for the answer. */
+        "{\"content\":null,\"refusal\":\"x\"}",
+    };
+    for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+        eai_status_t st;
+        eai_inference_output_t out;
+        if (cloud_exchange(bodies[i], &st, &out) != 0) { FAIL("server setup"); return; }
+        if (st != EAI_OK || strcmp(out.text, bodies[i]) != 0 ||
+            out.text_len != strlen(bodies[i]) || out.confidence != 0.5f ||
+            out.tokens_used != 0 || out.latency_ms >= CLOUD_LATENCY_MAX_MS) {
+            FAIL("malformed content should return the raw body at confidence 0.5");
+            return;
+        }
+    }
+    PASS();
+#else
+    SKIP("no host sockets");
+#endif
+}
+
+/* A reply longer than out->text is cut, never in the middle of a character,
+ * whether the character is escaped or raw UTF-8. */
+static void test_cloud_reply_truncates_on_a_character(void)
+{
+    TEST(cloud_reply_truncates_on_a_character);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static eai_inference_output_t out;
+    static char body[8000];
+    static const char *const tails[] = { "\\u00e9b\"}", "\xC3\xA9" "b\"}" };
+    const size_t cap = sizeof(out.text);
+    for (size_t i = 0; i < sizeof(tails) / sizeof(tails[0]); i++) {
+        /* cap - 2 bytes of 'a' leave room for one byte: too few for U+00E9. */
+        size_t n = (size_t)snprintf(body, sizeof(body), "{\"content\":\"");
+        memset(body + n, 'a', cap - 2);
+        n += cap - 2;
+        snprintf(body + n, sizeof(body) - n, "%s", tails[i]);
+
+        eai_status_t st;
+        if (cloud_exchange(body, &st, &out) != 0) { FAIL("server setup"); return; }
+        if (st != EAI_OK || out.text_len != cap - 2 || strspn(out.text, "a") != cap - 2 ||
+            out.text[cap - 2] != '\0') {
+            FAIL("expected the text cut before the character that does not fit");
+            return;
+        }
+    }
+
+    /* The raw-body fallback is cut the same way. */
+    memset(body, 'a', cap - 2);
+    snprintf(body + cap - 2, sizeof(body) - (cap - 2), "\xC3\xA9" "b");
+    eai_status_t st;
+    if (cloud_exchange(body, &st, &out) != 0) { FAIL("server setup"); return; }
+    if (st != EAI_OK || out.confidence != 0.5f || out.text_len != cap - 2 ||
+        strspn(out.text, "a") != cap - 2 || out.text[cap - 2] != '\0') {
+        FAIL("expected the raw body cut before the character that does not fit");
+        return;
+    }
+    PASS();
+#else
+    SKIP("no host sockets");
+#endif
+}
+
+static void test_cloud_reply_reports_latency(void)
+{
+    TEST(cloud_reply_reports_latency);
+#ifdef EAI_HAS_HOST_SOCKETS
+    /* Half the delay as the lower bound: Windows ticks are ~16 ms apart. */
+    eai_status_t st;
+    eai_inference_output_t out;
+    if (cloud_exchange_raw("HTTP/1.1 200 OK\r\n\r\n{\"content\":\"ok\"}", 100, -1,
+                           &st, &out) != 0) { FAIL("server setup"); return; }
+    if (st != EAI_OK || out.latency_ms < 50 || out.latency_ms >= CLOUD_LATENCY_MAX_MS) {
+        FAIL("latency_ms should cover the server's 100 ms delay");
+        return;
+    }
+
+    /* No header terminator: an error, but still with every field set. */
+    if (cloud_exchange_raw("not http", 0, -1, &st, &out) != 0) { FAIL("server setup"); return; }
+    if (st != EAI_ERR_RUNTIME || out.text_len != 0 || out.text[0] != '\0' || out.confidence != 0.0f ||
+        out.tokens_used != 0 || out.latency_ms >= CLOUD_LATENCY_MAX_MS) {
+        FAIL("a malformed response must not leave stale output fields");
+        return;
+    }
+    PASS();
+#else
+    SKIP("no host sockets");
+#endif
+}
+
+/* router->timeout_ms used to be ignored, so a server that accepted and went
+ * silent blocked the caller for good. The server here gives up after 1 s, so
+ * that a regression fails this test instead of hanging it. */
+static void test_cloud_silent_server_times_out(void)
+{
+    TEST(cloud_silent_server_times_out);
+#ifdef EAI_HAS_HOST_SOCKETS
+    eai_status_t st;
+    eai_inference_output_t out;
+    if (cloud_exchange_raw("", 1000, 100, &st, &out) != 0) { FAIL("server setup"); return; }
+    if (st != EAI_ERR_TIMEOUT || out.text_len != 0 || out.latency_ms >= 1000) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "status %d after %u ms, want %d after about 100 ms",
+                 (int)st, (unsigned)out.latency_ms, (int)EAI_ERR_TIMEOUT);
+        FAIL(msg);
+        return;
+    }
+    PASS();
+#else
+    SKIP("no host sockets");
+#endif
+}
+
+/* A reply that stops arriving is a timeout, not a short answer. One whose
+ * content or whole body arrived is an answer, even if the server keeps the
+ * connection open. */
+static void test_cloud_interrupted_reply_times_out(void)
+{
+    TEST(cloud_interrupted_reply_times_out);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static const struct {
+        const char *header; const char *body; eai_status_t want; const char *text;
+    } cases[] = {
+        { "", "",                          EAI_ERR_TIMEOUT, "" },
+        { "", "{\"choi",                   EAI_ERR_TIMEOUT, "" },
+        { "", "{\"content\":\"",           EAI_ERR_TIMEOUT, "" },
+        { "", "{\"content\":\"half an an", EAI_ERR_TIMEOUT, "" },
+        { "", "{\"content\":\"whole\"}",   EAI_OK,          "whole" },
+        { "Content-Length: 16\r\n", "{\"content\":null}", EAI_OK,          "{\"content\":null}" },
+        { "content-length:16\r\n",  "{\"content\":null}", EAI_OK,          "{\"content\":null}" },
+        { "Content-Length: 17\r\n", "{\"content\":null}", EAI_ERR_TIMEOUT, "" },
+        { "Content-Length: x\r\n",  "{\"content\":null}", EAI_ERR_TIMEOUT, "" },
+        { "Content-Length: 1x\r\n", "{\"content\":null}", EAI_ERR_TIMEOUT, "" },
+        { "Content-Length: 16 \r\n", "{\"content\":null}", EAI_OK,         "{\"content\":null}" },
+        { "X-Content-Length: 1\r\n", "{\"content\":null}", EAI_ERR_TIMEOUT, "" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char reply[256];
+        snprintf(reply, sizeof(reply), "HTTP/1.1 200 OK\r\n%s\r\n%s",
+                 cases[i].header, cases[i].body);
+        eai_status_t st;
+        eai_inference_output_t out;
+        if (cloud_exchange_held(reply, 0, 500, 100, &st, &out) != 0) {
+            FAIL("server setup"); return;
+        }
+        if (st != cases[i].want || strcmp(out.text, cases[i].text) != 0 ||
+            out.text_len != strlen(cases[i].text) || out.latency_ms >= 500) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "case %d: status %d, want %d, got '%.100s'",
+                     (int)i, (int)st, (int)cases[i].want, out.text);
+            FAIL(msg);
+            return;
+        }
+    }
+    PASS();
+#else
+    SKIP("no host sockets");
+#endif
+}
+
+/* A reply that does not fit the router's 8 KB buffer is an error, not a short
+ * answer. One whose content fits, or whose whole body does, is an answer. */
+static void test_cloud_oversized_reply_is_an_error(void)
+{
+    TEST(cloud_oversized_reply_is_an_error);
+#ifdef EAI_HAS_HOST_SOCKETS
+    static const struct {
+        const char *start; size_t len; eai_status_t want; const char *text;
+    } cases[] = {
+        { "{\"other\":\"",                    9000, EAI_ERR_RUNTIME, "" },
+        { "{\"content\":\"",                  9000, EAI_ERR_RUNTIME, "" },
+        { "{\"content\":\"ok\",\"other\":\"", 9000, EAI_OK,          "ok" },
+        { "{\"other\":\"",                    7000, EAI_OK,          NULL },
+        /* 8192 bytes with the headers, but Content-Length shows it is whole. */
+        { "{\"other\":\"",                    8151, EAI_OK,          NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        static char body[9001], reply[9200];
+        memset(body, 'a', cases[i].len);
+        memcpy(body, cases[i].start, strlen(cases[i].start));
+        memcpy(body + cases[i].len - 2, "\"}", 3);
+        snprintf(reply, sizeof(reply), "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s",
+                 (int)cases[i].len, body);
+        eai_status_t st;
+        eai_inference_output_t out;
+        if (cloud_exchange_raw(reply, 0, -1, &st, &out) != 0) { FAIL("server setup"); return; }
+        /* NULL: the raw body, cut to the size of the output. */
+        size_t want_len = cases[i].text ? strlen(cases[i].text) : sizeof(out.text) - 1;
+        const char *want = cases[i].text ? cases[i].text : body;
+        if (st != cases[i].want || out.text_len != want_len || strlen(out.text) != want_len ||
+            memcmp(out.text, want, want_len) != 0) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "case %d: status %d, want %d, text_len %zu",
+                     (int)i, (int)st, (int)cases[i].want, out.text_len);
+            FAIL(msg);
+            return;
+        }
+    }
+
+    /* Without a Content-Length, only the close ends the body: 8191 bytes with
+     * the headers still fit, one more does not. */
+    for (int total = 8191; total <= 8192; total++) {
+        static char reply[8193];
+        memset(reply, 'a', (size_t)total);
+        reply[total] = '\0';
+        memcpy(reply, "HTTP/1.1 200 OK\r\n\r\n", 19);
+        eai_status_t st;
+        eai_inference_output_t out;
+        if (cloud_exchange_raw(reply, 0, -1, &st, &out) != 0) { FAIL("server setup"); return; }
+        if (st != (total == 8191 ? EAI_OK : EAI_ERR_RUNTIME) ||
+            out.text_len != (total == 8191 ? sizeof(out.text) - 1 : 0)) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "%d bytes: status %d, text_len %zu",
+                     total, (int)st, out.text_len);
+            FAIL(msg);
+            return;
+        }
+    }
+    PASS();
+#else
+    SKIP("no host sockets");
+#endif
+}
+
+/* Both hold in every build, including one without host sockets. */
+static void test_cloud_checks_arguments_and_clears_output(void)
+{
+    TEST(cloud_checks_arguments_and_clears_output);
+    eai_min_router_t router;
+    eai_min_router_init(&router, EAI_ROUTE_CLOUD);
+    /* https: a build with host sockets refuses the scheme, one without refuses
+     * every call, and both return EAI_ERR_UNSUPPORTED. */
+    eai_min_router_set_cloud(&router, "https://127.0.0.1:1/", NULL);
+    eai_inference_input_t in = {0};
+    in.text = "hi";
+    in.text_len = 2;
+    static eai_inference_output_t out, zero;
+
+    if (eai_min_router_infer_cloud(&router, &in, NULL) != EAI_ERR_INVALID) {
+        FAIL("NULL output accepted"); return;
+    }
+    memset(&out, 0x5A, sizeof(out));
+    if (eai_min_router_infer_cloud(&router, &in, &out) != EAI_ERR_UNSUPPORTED ||
+        memcmp(&out, &zero, sizeof(out)) != 0) {
+        FAIL("output of a refused call not cleared"); return;
+    }
+    memset(&out, 0x5A, sizeof(out));
+    if (eai_min_router_infer_cloud(&router, NULL, &out) != EAI_ERR_INVALID ||
+        memcmp(&out, &zero, sizeof(out)) != 0) {
+        FAIL("NULL input accepted or output not cleared"); return;
+    }
     PASS();
 }
 
@@ -1019,6 +1454,15 @@ int main(void)
     test_sensor_long_name();
     test_router_mode();
     test_cloud_https_not_downgraded();
+    test_cloud_reply_is_unescaped();
+    test_cloud_reply_finds_the_content_key();
+    test_cloud_reply_malformed_falls_back_to_raw_body();
+    test_cloud_reply_truncates_on_a_character();
+    test_cloud_reply_reports_latency();
+    test_cloud_silent_server_times_out();
+    test_cloud_interrupted_reply_times_out();
+    test_cloud_oversized_reply_is_an_error();
+    test_cloud_checks_arguments_and_clears_output();
     test_load_unparseable_model_falls_back();
     test_load_missing_model_falls_back();
     test_load_empty_model_falls_back();
@@ -1037,6 +1481,7 @@ int main(void)
     test_min_runtime_reload_and_stub_ops_guards();
     test_min_runtime_binary_input();
 
-    printf("\nResults: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
+    printf("\nResults: %d/%d passed, %d failed, %d skipped\n",
+           tests_passed, tests_run, tests_failed, tests_skipped);
     return tests_failed > 0 ? 1 : 0;
 }

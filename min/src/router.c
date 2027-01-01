@@ -4,6 +4,7 @@
 
 #include "eai_min/router.h"
 #include "eai/log.h"
+#include <ctype.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,15 +16,20 @@
 typedef SOCKET sock_t;
 #define SOCK_INVALID INVALID_SOCKET
 #define sock_close closesocket
+#define sock_timed_out() (WSAGetLastError() == WSAETIMEDOUT)
 #elif defined(EAI_HAS_HOST_SOCKETS)
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <sys/time.h>
+#include <errno.h>
+#include <time.h>
 #include <unistd.h>
 typedef int sock_t;
 #define SOCK_INVALID (-1)
 #define sock_close close
+#define sock_timed_out() (errno == EAGAIN || errno == EWOULDBLOCK)
 #endif
 
 #define LOG_MOD "min-router"
@@ -105,8 +111,115 @@ eai_route_target_t eai_min_router_decide(const eai_min_router_t *router,
     return EAI_ROUTE_LOCAL;
 }
 
-/* Parse host and port from endpoint URL */
 #ifdef EAI_HAS_HOST_SOCKETS
+/* Value of the four hex digits at s, or -1. Stops at a NUL. */
+static int json_hex4(const char *s)
+{
+    int v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = s[i];
+        int d;
+        if (c >= '0' && c <= '9')      d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return -1;
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+static size_t utf8_encode(uint32_t cp, char out[4])
+{
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+/* Decode the JSON string whose opening quote is just before src, up to its
+ * closing quote. Text that does not fit in dst is dropped, without splitting
+ * a character. Returns false, with dst unspecified, when the string
+ * is not terminated or has an invalid escape. */
+static bool json_unescape(const char *src, char *dst, size_t dst_size, size_t *out_len)
+{
+    size_t di = 0;
+    bool full = false;
+
+    while (*src != '"') {
+        char ch[4];
+        size_t n = 1;
+
+        if (*src == '\0') return false;
+        if (*src != '\\') {
+            ch[0] = *src++;
+            /* Take a raw UTF-8 sequence as one unit, so it is not split. */
+            if ((unsigned char)ch[0] >= 0xC0) {
+                while (n < sizeof(ch) && ((unsigned char)*src & 0xC0) == 0x80)
+                    ch[n++] = *src++;
+            }
+        } else {
+            src++;
+            switch (*src++) {
+            case '"':  ch[0] = '"';  break;
+            case '\\': ch[0] = '\\'; break;
+            case '/':  ch[0] = '/';  break;
+            case 'b':  ch[0] = '\b'; break;
+            case 'f':  ch[0] = '\f'; break;
+            case 'n':  ch[0] = '\n'; break;
+            case 'r':  ch[0] = '\r'; break;
+            case 't':  ch[0] = '\t'; break;
+            case 'u': {
+                int hi = json_hex4(src);
+                if (hi < 0) return false;
+                src += 4;
+                uint32_t cp = (uint32_t)hi;
+                if (cp >= 0xD800 && cp <= 0xDBFF && src[0] == '\\' && src[1] == 'u') {
+                    int lo = json_hex4(src + 2);
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + ((uint32_t)lo - 0xDC00);
+                        src += 6;
+                    }
+                }
+                /* A lone surrogate is not a character, and a NUL would end
+                 * the C string early: use U+FFFD for both. */
+                if (cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+                n = utf8_encode(cp, ch);
+                break;
+            }
+            default:
+                return false;
+            }
+        }
+
+        if (!full && di + n < dst_size) {
+            memcpy(dst + di, ch, n);
+            di += n;
+        } else {
+            full = true;
+        }
+    }
+    dst[di] = '\0';
+    *out_len = di;
+    return true;
+}
+
+/* Parse host and port from endpoint URL */
 static void parse_endpoint(const char *endpoint, char *host, size_t host_size,
                            int *port, char *path, size_t path_size, int *use_https)
 {
@@ -149,10 +262,63 @@ static void parse_endpoint(const char *endpoint, char *host, size_t host_size,
     }
 }
 
+static uint64_t router_now_ms(void)
+{
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+#endif
+}
+
+/* Limit each blocking send and recv to timeout_ms; 0 means no limit. */
+static bool set_socket_timeout(sock_t sock, uint32_t timeout_ms)
+{
+#ifdef _WIN32
+    DWORD tv = (DWORD)timeout_ms;
+#else
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+#endif
+    return setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv)) == 0 &&
+           setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv)) == 0;
+}
+
+/* True if the response has a Content-Length and that much of the body arrived.
+ * A server may keep the connection open after a complete reply. No other
+ * framing is known, chunked included: such a body counts as incomplete. */
+static bool body_complete(const char *response, const char *body, size_t body_len)
+{
+    static const char name[] = "content-length:";
+    const char *p = response;
+    while ((p = strstr(p, "\r\n")) != NULL && p + 2 < body) {
+        p += 2;
+        size_t i = 0;
+        while (name[i] && tolower((unsigned char)p[i]) == name[i]) i++;
+        if (name[i]) continue;
+        p += i;
+        p += strspn(p, " \t");
+        if (!isdigit((unsigned char)*p)) return false;
+        char *end;
+        unsigned long length = strtoul(p, &end, 10);
+        end += strspn(end, " \t");
+        return *end == '\r' && length <= body_len;
+    }
+    return false;
+}
+
 eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
                                          const eai_inference_input_t *in,
                                          eai_inference_output_t *out)
 {
+    if (!out) return EAI_ERR_INVALID;
+    /* The caller may reuse the struct: leave no field from an earlier call. */
+    memset(out, 0, sizeof(*out));
+
+    if (!in) return EAI_ERR_INVALID;
     if (!router || !router->cloud_available) return EAI_ERR_CONNECT;
 
     EAI_LOG_INFO(LOG_MOD, "cloud inference: endpoint=%s, input_len=%zu",
@@ -179,6 +345,8 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
 
+    uint64_t start_ms = router_now_ms();
+
     /* Resolve and connect */
     struct addrinfo hints, *res;
     memset(&hints, 0, sizeof(hints));
@@ -195,6 +363,13 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
 
     sock_t sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (sock == SOCK_INVALID) {
+        freeaddrinfo(res);
+        return EAI_ERR_CONNECT;
+    }
+
+    if (!set_socket_timeout(sock, router->timeout_ms)) {
+        EAI_LOG_ERROR(LOG_MOD, "cannot set the socket timeout");
+        sock_close(sock);
         freeaddrinfo(res);
         return EAI_ERR_CONNECT;
     }
@@ -241,44 +416,59 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
     while (sent < (size_t)req_len) {
         int n = send(sock, request + sent, req_len - (int)sent, 0);
         if (n <= 0) {
+            eai_status_t st = (n < 0 && sock_timed_out()) ? EAI_ERR_TIMEOUT : EAI_ERR_CONNECT;
             sock_close(sock);
-            return EAI_ERR_CONNECT;
+            return st;
         }
         sent += (size_t)n;
     }
 
     /* Read response */
-    char response[8192];
+    enum { RESPONSE_MAX = 8191 };
+    char response[RESPONSE_MAX + 2]; /* one byte more, to see that a reply is too large */
     int total = 0;
+    bool timed_out = false;
     while (total < (int)sizeof(response) - 1) {
         int n = recv(sock, response + total, (int)(sizeof(response) - 1 - total), 0);
-        if (n <= 0) break;
+        if (n <= 0) {
+            timed_out = n < 0 && sock_timed_out();
+            break;
+        }
         total += n;
     }
     response[total] = '\0';
     sock_close(sock);
+    out->latency_ms = (uint32_t)(router_now_ms() - start_ms);
 
     /* Parse HTTP response: find body after \r\n\r\n */
     const char *body_start = strstr(response, "\r\n\r\n");
+    if (!body_start && timed_out) {
+        EAI_LOG_ERROR(LOG_MOD, "no response from %s:%d within %u ms",
+                      host, port, (unsigned)router->timeout_ms);
+        return EAI_ERR_TIMEOUT;
+    }
     if (!body_start) {
-        strncpy(out->text, "[cloud] malformed HTTP response", sizeof(out->text) - 1);
-        out->text_len = strlen(out->text);
+        EAI_LOG_ERROR(LOG_MOD, "malformed HTTP response from %s:%d", host, port);
         return EAI_ERR_RUNTIME;
     }
     body_start += 4;
 
     /* Extract "content" from JSON response (minimal parser) */
-    const char *content = strstr(body_start, "\"content\":");
+    const char *content = body_start;
+    while ((content = strstr(content, "\"content\"")) != NULL) {
+        /* An escaped quote is part of another string, not the start of one. */
+        bool escaped_quote = content > body_start && content[-1] == '\\';
+        content += 9;
+        content += strspn(content, " \t\r\n");
+        if (*content == ':' && !escaped_quote) break; /* the key, not a value */
+    }
     if (content) {
-        content = strchr(content + 10, '"');
-        if (content) {
+        content++;
+        content += strspn(content, " \t\r\n");
+        if (*content == '"') {
             content++;
-            const char *end = strchr(content, '"');
-            if (end) {
-                size_t clen = (size_t)(end - content);
-                if (clen >= sizeof(out->text)) clen = sizeof(out->text) - 1;
-                memcpy(out->text, content, clen);
-                out->text[clen] = '\0';
+            size_t clen = 0;
+            if (json_unescape(content, out->text, sizeof(out->text), &clen)) {
                 out->text_len = clen;
                 out->confidence = 0.9f;
                 out->tokens_used = (uint32_t)(clen / 4);
@@ -288,9 +478,31 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
         }
     }
 
+    bool too_large = total > RESPONSE_MAX;
+    if ((timed_out || too_large) &&
+        !body_complete(response, body_start,
+                       (size_t)total - (size_t)(body_start - response))) {
+        /* The rest of the body is missing: do not pass a part of it on. */
+        out->text[0] = '\0';
+        if (too_large) {
+            EAI_LOG_ERROR(LOG_MOD, "response from %s:%d is larger than %d bytes",
+                          host, port, (int)RESPONSE_MAX);
+            return EAI_ERR_RUNTIME;
+        }
+        EAI_LOG_ERROR(LOG_MOD, "response from %s:%d stopped for %u ms",
+                      host, port, (unsigned)router->timeout_ms);
+        return EAI_ERR_TIMEOUT;
+    }
+
     /* Fallback: return raw body */
     size_t raw_len = strlen(body_start);
-    if (raw_len >= sizeof(out->text)) raw_len = sizeof(out->text) - 1;
+    if (raw_len >= sizeof(out->text)) {
+        raw_len = sizeof(out->text) - 1;
+        /* Back up to the start of a UTF-8 character the limit would split. */
+        for (int i = 0; i < 3 && ((unsigned char)body_start[raw_len] & 0xC0) == 0x80; i++)
+            raw_len--;
+        EAI_LOG_WARN(LOG_MOD, "raw response body cut to %zu bytes", raw_len);
+    }
     memcpy(out->text, body_start, raw_len);
     out->text[raw_len] = '\0';
     out->text_len = raw_len;
@@ -304,8 +516,9 @@ eai_status_t eai_min_router_infer_cloud(eai_min_router_t *router,
                                         eai_inference_output_t *out)
 {
     (void)router;
-    (void)in;
-    (void)out;
+    if (!out) return EAI_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    if (!in) return EAI_ERR_INVALID;
     return EAI_ERR_UNSUPPORTED;
 }
 #endif
