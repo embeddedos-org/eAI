@@ -4,6 +4,7 @@
 
 #include "eai_fw/ekf.h"
 
+#include <math.h>
 #include <string.h>
 
 #define N_MAX EAI_EKF_MAX_STATE
@@ -171,6 +172,16 @@ eai_status_t eai_ekf_update(eai_ekf_t *ekf, const float *z, uint8_t m,
     }
     if (m == 0 || m > EAI_EKF_MAX_MEAS) {
         return EAI_ERR_INVALID;
+    }
+
+    /* A reading that is not a finite number says nothing about the state, but
+     * x + K y would write it into every element: the estimate would be NaN
+     * from this call on, through every later predict and update, each of them
+     * returning EAI_OK. Refuse the whole update and leave the filter alone. */
+    for (uint8_t i = 0; i < m; i++) {
+        if (!isfinite(z[i])) {
+            return EAI_ERR_INVALID;
+        }
     }
 
     const uint8_t n = ekf->n;

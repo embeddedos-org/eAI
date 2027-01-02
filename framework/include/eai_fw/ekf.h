@@ -88,6 +88,9 @@ eai_status_t eai_ekf_predict(eai_ekf_t *ekf, const float *F, const float *Q);
  * @param z  m measurements.
  * @param H  m x n measurement model, row-major.
  * @param R  m x m measurement noise, row-major.
+ * @return EAI_ERR_INVALID if any of the @p m measurements is NaN or infinite
+ *         (a sensor dropout, for example). The state and covariance are left
+ *         as they were, so the next good measurement can be applied.
  * @return EAI_ERR_RUNTIME if the innovation covariance is singular — that
  *         means R is zero or the model claims a measurement carries no
  *         information, and continuing would divide by zero.
