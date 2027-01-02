@@ -154,7 +154,11 @@ static void test_finite_readings_still_accepted(void)
          * zeroed position. */
         const float want = values[i] * (500.0f / 500.25f);
         const float tol = 1e-4f * (fabsf(values[i]) + 1.0f);
-        CHECK(ok && fabsf(eai_ekf_state(&ekf, 0) - want) <= tol, names[i]);
+        /* A reading of 0 leaves the position at 0, so the state alone does not
+         * show that it was applied: the variance falls from 500 to P R / (P + R). */
+        const float want_var = 500.0f * 0.25f / 500.25f;
+        CHECK(ok && fabsf(eai_ekf_state(&ekf, 0) - want) <= tol &&
+              fabsf(eai_ekf_variance(&ekf, 0) - want_var) <= 1e-3f, names[i]);
     }
 }
 
