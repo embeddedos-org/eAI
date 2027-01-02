@@ -214,3 +214,13 @@ if(EAI_BUILD_CLI)
                      -DPROFILE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/../profiles
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_run_options.cmake)
 endif()
+
+# Like the framework tests above, this one needs the framework module.
+if(EAI_BUILD_FRAMEWORK)
+    add_executable(eai_test_ekf_nonfinite test_ekf_nonfinite.c)
+    target_link_libraries(eai_test_ekf_nonfinite PRIVATE eai_common eai_framework)
+    if(UNIX)
+        target_link_libraries(eai_test_ekf_nonfinite PRIVATE m)
+    endif()
+    add_test(NAME eai_ekf_nonfinite_tests COMMAND eai_test_ekf_nonfinite)
+endif()
